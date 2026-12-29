@@ -222,6 +222,13 @@
 // 0264: a Smash Run room's stage select (TestSmashRunRoom0264: 0195 E under Host's Pick, Loser's Pick and Player Random, host and guest:
 // the game's call on every PC, no notice, while the cave's words say a Smash Run room; not Smash Run, no Cemu mark, out of the room and
 // CEMU_SMASH4_SR_ROOM_STAGE=chooser as 0263; the summary line).
+// 0265: the online power-up screen (TestSmashRunRoom0265: CEMU_SMASH4_SR_ROOM_POWERS; 'K' and 'S''s 0xB9 tail made and read (a 0264
+// reader's bytes unchanged); the cave's header v4 sro3 and the mark; Select / Minus in the practice confirms (a press after a release, the
+// stand-in pad left out, only while the practice runs) and a guest's 'K' goes to the host on a change and every 2 s; the host waits for
+// its own and each together guest's unconfirmed record (a guest without 'K' not waited for), its 'S' table (none when a guest sent no 'K'),
+// no 'S' at the states 7 / 8 while one is pending, then 'S' with the table over the room link;
+// two PCs' marks write the same sro3 table from the host's 'S' and the guest's read of its bytes; no table / ok 0; out of the room; the
+// summary line).
 // Build and run against a Cemu tree with patches 0101-0236 applied (cemu/patches/0*.patch): cemu/tests/run_rollback_store_test.sh CEMU_TREE FMT_INCLUDE
 #include "Cafe/Smash4/Smash4Probe.cpp"
 #include "Cafe/Smash4/Smash4NetName.cpp"             // 0183: the player name setting
@@ -42537,6 +42544,384 @@ static void TestSmashRunRoom0264()
 
 #endif
 
+#ifdef SMASH4_SR_ROOM_0265
+// 0265: the online power-up screen (TestSmashRunRoom0265)
+static void TestSmashRunRoom0265()
+{
+	using namespace Smash4RoomMatch;
+	const std::string lp = ActiveSettings::GetUserDataPath("rbtest_0265_srk.log").string();
+	if (s_log.is_open())
+		s_log.close();
+	s_log.open(lp, std::ios::trunc);
+	auto logText = [&] {
+		s_log.flush();
+		std::ifstream f(lp);
+		return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+	};
+	auto has = [&](const std::string& what) { return logText().find(what) != std::string::npos; };
+	// A. the setting
+	unsetenv("CEMU_SMASH4_SR_ROOM_POWERS");
+	SroReadSettings();
+	CHECK(s_srkOn && has("[sro] 0265: the online power-up screen: on"));
+	setenv("CEMU_SMASH4_SR_ROOM_POWERS", "off", 1);
+	SroReadSettings();
+	CHECK(!s_srkOn && has("CEMU_SMASH4_SR_ROOM_POWERS=off: the default sets"));
+	setenv("CEMU_SMASH4_SR_ROOM_POWERS", "maybe", 1);
+	SroReadSettings();
+	CHECK(s_srkOn && has("CEMU_SMASH4_SR_ROOM_POWERS=maybe: not on / off; on"));
+	unsetenv("CEMU_SMASH4_SR_ROOM_POWERS");
+	SroReadSettings();
+	// B. 'K': made and read back; a bad version / size / stage refused
+	SrPicks k0;
+	k0.slot = 2, k0.stage = 3, k0.confirmed = 1, k0.n = 3;
+	const uint8 rows[6] = { 0x05, 0x11, 0x2A, 0xFF, 0xFF, 0xFF }, lvls[6] = { 1, 0, 2, 0, 0, 0 };
+	memcpy(k0.row, rows, 6), memcpy(k0.lvl, lvls, 6);
+	k0.serial = 0x01020304;
+	std::vector<uint8_t> kd = SrPicksMake(k0);
+	SrPicks k1;
+	CHECK(kd.size() == 22 && kd[0] == 'K' && SrPicksRead(kd, k1) && SrPicksSame(k0, k1));
+	std::vector<uint8_t> bad = kd;
+	bad[1] = 2;
+	CHECK(!SrPicksRead(bad, k1));
+	bad = kd, bad[5] = 7;
+	CHECK(!SrPicksRead(bad, k1));
+	bad = kd, bad.resize(21);
+	CHECK(!SrPicksRead(bad, k1));
+	// C. 'S''s tail: after 0262's; a 0264 reader's view unchanged; cut: no table, 0262's still read
+	Start st;
+	st.serial = 9;
+	st.delay = 2;
+	st.srHave = 1, st.srOn = 1, st.srN = 3;
+	const std::vector<uint8_t> s264 = StartMake(st);
+	st.srPkHave = 1, st.srPkOk = 1;
+	st.srPk[2][0] = 3, st.srPk[2][1] = 3;
+	memcpy(st.srPk[2] + 2, rows, 6), memcpy(st.srPk[2] + 8, lvls, 6);
+	st.srPk[0][0] = 1, st.srPk[0][1] = 1, st.srPk[0][2] = 0x07;
+	const std::vector<uint8_t> s265 = StartMake(st);
+	Start g;
+	CHECK(s265.size() == s264.size() + 2 + 64 && std::equal(s264.begin(), s264.end(), s265.begin()));
+	CHECK(StartRead(s265, g) && g.srHave == 1 && g.srN == 3 && g.srPkHave == 1 && g.srPkOk == 1 && !memcmp(g.srPk, st.srPk, sizeof st.srPk));
+	CHECK(StartRead(s264, g) && g.srHave == 1 && g.srPkHave == 0);
+	std::vector<uint8_t> cut(s265.begin(), s265.end() - 1);
+	CHECK(StartRead(cut, g) && g.srHave == 1 && g.srN == 3 && g.srPkHave == 0);
+	// D. the cave (header v4: sro3 at +0x20, its size +0x24): the mark each room frame; off: 0 (the exe's v3 flow)
+	const uint32 head = RB_SRO_HEAD, sro = 0x04E44DE0, sro3 = 0x04E44E5C, dg = 0x04E44C90, mk = 0x04E44D10;
+	for (uint32 a = head; a < head + 0x1000; a += 4)
+		memory_writeU32(a, 0);
+	memory_writeU32(head, RB_SRO_MAGIC);
+	memory_writeU32(head + 4, 4);
+	memory_writeU32(head + 8, sro);
+	memory_writeU32(head + 0xC, dg);
+	memory_writeU32(head + 0x10, 1);
+	memory_writeU32(head + 0x14, mk);
+	memory_writeU32(head + 0x18, 1);
+	memory_writeU32(head + 0x1C, RB_SRO_SIZE);
+	memory_writeU32(head + 0x20, sro3);
+	memory_writeU32(head + 0x24, RB_SRK_SIZE);
+	memory_writeU32(dg, sro + 5), memory_writeU32(dg + 4, 2);
+	memory_writeU32(mk, sro), memory_writeU32(mk + 4, 5);
+	s_sroAt = 0;
+	s_sroNoCaveSaid = false;
+	CHECK(SroFind() == sro && SroPicksFind() == sro3);
+	memory_writeU32(head + 0x24, 0x80);
+	CHECK(SroPicksFind() == 0);                                    // another sro3's size
+	memory_writeU32(head + 0x24, RB_SRK_SIZE);
+	memory_writeU32(head + 4, 3);
+	CHECK(SroPicksFind() == 0);                                    // a v3 cave: none
+	memory_writeU32(head + 4, 4);
+	// the exe's sro3 at a confirm (smashrun_online v4's confirm_step: slot 1, the selection due), the room (a guest)
+	auto mine = [&](uint8 stage, uint8 conf, uint8 train, uint8 n, uint32 serial) {
+		memory_writeU32(sro3, RB_SRK_MAGIC);
+		memory_writeU8(sro3 + 8, 1);
+		memory_writeU8(sro3 + 9, stage);
+		memory_writeU8(sro3 + 0xA, conf);
+		memory_writeU8(sro3 + 0xB, train);
+		memory_writeU32(sro3 + 0xC, serial);
+		memory_writeU8(sro3 + 0x10, n);
+		for (int i = 0; i < 6; i++)
+			memory_writeU8(sro3 + 0x14 + i, i < n ? (uint8)(0x10 + i) : 0xFF), memory_writeU8(sro3 + 0x1A + i, i < n ? (uint8)(i % 3) : 0);
+	};
+	const bool on6 = s_fp6On, room6 = s_fp6Room, alive7 = s_fp7Alive;
+	const uint32 phase6 = s_fp6Phase, my7 = s_fp7MyState, pid6 = s_fp6Pid, host7 = s_fp7RoomHost;
+	const RbFp7Peer peer0 = s_fp7Peer;
+	const uint32 nrp = memory_readU32(RB_FP_NETROOM_PTR);
+	memory_writeU32(RB_FP_NETROOM_PTR, 0);
+	const uint32 me = 0x7E00A0A0, bob = 0x7E00B0B0;
+	{
+		std::unique_lock _l(s_fpMutex);
+		s_fp6On = s_fp6Room = true;
+		s_fp6Phase = 7;
+	}
+	auto asGuest = [&] {
+		std::unique_lock _l7(s_fp7Mu);
+		s_fp6Pid = bob;
+		s_fp7MyState = 2;
+		s_fp7RoomHost = me;
+		s_fp7Alive = true;
+		s_fp7Peer.hello = true;
+		s_fp7Peer.pid = me;
+		s_fp7Peer.state = 1;
+		s_fp7Peer.roomHost = 0;
+	};
+	auto asHost = [&] {
+		std::unique_lock _l7(s_fp7Mu);
+		s_fp6Pid = me;
+		s_fp7MyState = 1;
+		s_fp7RoomHost = me;
+		s_fp7Alive = true;
+		s_fp7Peer.hello = true;
+		s_fp7Peer.pid = bob;
+		s_fp7Peer.state = 2;
+		s_fp7Peer.roomHost = me;
+	};
+	s_rmqClock = [] { return s_rmqTestNow; };
+	s_rmqTestNow = 50000;
+	auto o = std::make_unique<Fp7Other>(me, "HOST", 0xC5C6);
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		s_fp7Link = std::make_unique<Smash4Net::RoomLink>(o->mine, Smash4Net::Mux::CH_ROOM, 0xA5A6);
+	}
+	auto pump = [&] {
+		for (int i = 0; i < 4; i++)
+		{
+			s_fp7TestNow += 20;
+			{
+				std::unique_lock _l7(s_fp7Mu);
+				s_fp7Link->Tick(s_fp7TestNow);
+			}
+			o->link->Tick(s_fp7TestNow);
+			o->Take();
+		}
+	};
+	auto lastK = [&](SrPicks& r) {
+		bool got = false;
+		for (const auto& d : o->raw)
+			if (!d.empty() && d[0] == 'K')
+				got = SrPicksRead(d, r);
+		return got;
+	};
+	asGuest();
+	s_srkOn = false;
+	mine(1, 0, 0, 0, 1);
+	SroFrame();
+	CHECK(memory_readU32(sro3 + 4) == 0);                          // off: no mark (the exe's v3 flow), no 'K'
+	pump();
+	SrPicks r;
+	CHECK(!lastK(r));
+	s_srkOn = true;
+	SroFrame();
+	pump();
+	CHECK(memory_readU32(sro3 + 4) == RB_SRK_CEMU && lastK(r) && r.slot == 1 && r.stage == 1 && !r.confirmed &&
+		has("'K' sent to the room's host (0x7e00a0a0): slot 1, selection due, not confirmed"));
+	// E. the practice: Select / Minus confirms (a press after a release; the stand-in pad left out); 'K' again with the picks
+	const uint32 pads = RB_SRK_PADS, wrap = 0x10F40000, stat = 0x10F40100, wrapS = 0x10F40200, statS = 0x10F40300;
+	uint32 pads0[RB_SRK_NPADS];
+	for (uint32 p = 0; p < RB_SRK_NPADS; p++)
+		pads0[p] = memory_readU32(pads + 4 * p), memory_writeU32(pads + 4 * p, 0);
+	const Smash4Net::PadId standin0 = s_netStandin;
+	s_netStandin = Smash4Net::PadId{ Smash4Net::PAD_KPAD, 1 };     // pad 3
+	memory_writeU32(pads + 4 * 0, wrap), memory_writeU32(wrap + 8, stat), memory_writeU8(stat + 0x87, 1);
+	memory_writeU32(pads + 4 * 3, wrapS), memory_writeU32(wrapS + 8, statS), memory_writeU8(statS + 0x87, 1);
+	mine(3, 0, 1, 3, 5);
+	memory_writeU32(stat, RB_SRK_MINUS);                           // held from before the practice: not a press
+	SroFrame();
+	CHECK(memory_readU8(sro3 + 0xA) == 0);
+	memory_writeU32(stat, 0);
+	memory_writeU32(statS, RB_SRK_MINUS);                          // the stand-in pad's: not this PC's player
+	SroFrame();
+	SroFrame();
+	CHECK(memory_readU8(sro3 + 0xA) == 0);
+	memory_writeU32(statS, 0);
+	mine(3, 0, 0, 3, 5);                                           // (the practice flag off: the exe's practice isn't running)
+	memory_writeU32(stat, RB_SRK_MINUS);
+	SroFrame();
+	CHECK(memory_readU8(sro3 + 0xA) == 0);
+	mine(3, 0, 1, 3, 5);
+	memory_writeU32(stat, 0);
+	SroFrame();
+	memory_writeU32(stat, RB_SRK_MINUS | 0x8000);
+	SroFrame();
+	pump();
+	CHECK(memory_readU8(sro3 + 0xA) == 1 && memory_readU32(sro3 + 0xC) == 6 && s_srkConfirms >= 1 &&
+		has("Select / Minus in the practice: this PC's player's power-ups CONFIRMED (slot 1, practising, confirmed, 3 power(s) [10/1 11/2 12/3])"));
+	CHECK(lastK(r) && r.slot == 1 && r.stage == 3 && r.confirmed == 1 && r.n == 3 && r.row[0] == 0x10 && r.lvl[2] == 2 && r.serial == 6);
+	const std::vector<uint8_t> guestK = SrPicksMake(r);
+	o->raw.clear();
+	SroFrame();
+	pump();
+	CHECK(!lastK(r));                                              // (unchanged: not again before 2 s)
+	s_rmqTestNow += 2100;
+	SroFrame();
+	pump();
+	CHECK(lastK(r) && r.confirmed == 1);                           // (every 2 s)
+	memory_writeU32(stat, 0);
+	// F. the host: its own record and the guest's 'K'; held while one isn't confirmed; the table in 'S'; an older guest (no 'K'): none
+	asHost();
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		s_srkPeers.clear();
+	}
+	mine(3, 0, 1, 2, 2);
+	memory_writeU8(sro3 + 8, 0);                                   // the host's player: room slot 0
+	SroFrame();
+	std::string why;
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		CHECK(SroPicksPendingLocked(why) && why.find("this PC's player") != std::string::npos);
+		Start hs;
+		hs.srHave = 1, hs.srOn = 1, hs.srN = 2;
+		SroPicksFillLocked(hs);
+		CHECK(hs.srPkHave == 1 && hs.srPkOk == 0 && has("'S''s power-up table: none (no 'K' from 0x7e00b0b0"));
+	}
+	memory_writeU8(sro3 + 0xA, 1);                                 // the host's player confirms
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		CHECK(!SroPicksPendingLocked(why));                        // the guest sent nothing yet (an older one): not waited for
+		SrPicks gk;
+		gk.slot = 1, gk.stage = 2;
+		const std::vector<uint8_t> d = SrPicksMake(gk);
+		SroOnPicksMsgLocked(d, bob, true);
+		CHECK(SroPicksPendingLocked(why) && why.find("0x7e00b0b0's player (slot 1, on the power-up screen") != std::string::npos);
+		SroOnPicksMsgLocked(guestK, bob, true);
+		CHECK(!SroPicksPendingLocked(why) && has("'K' from 0x7e00b0b0: slot 1, practising, confirmed"));
+		std::vector<uint8_t> junk = guestK;
+		junk[1] = 9;
+		const uint32 bad0 = s_srkBad;
+		SroOnPicksMsgLocked(junk, bob, true);
+		SroOnPicksMsgLocked(guestK, 0x7E00C0C0, false);            // (not together: not kept)
+		CHECK(s_srkBad == bad0 + 2 && s_srkPeers.size() == 1);
+		s_fp7Peer.state = 0;                                       // the guest gone: its record not waited for, not in the table
+		SroOnPicksMsgLocked(d, bob, true);
+		CHECK(!SroPicksPendingLocked(why));
+		s_fp7Peer.state = 2;
+		CHECK(SroPicksPendingLocked(why));
+		SroOnPicksMsgLocked(guestK, bob, true);
+	}
+	// the host's 'S' (0187's state 7 / 8): not sent while a record is pending; once every one is confirmed, sent with the table
+	{
+		const bool rmmOn0 = s_rmmOn, rrOn0 = s_rrOn, sent0 = s_rmmSentHave;
+		const uint8 away0 = s_rmuAway.load();
+		const uint32 serial0 = s_rmrSerial;
+		const Start sentS0 = s_rmmSent;
+		s_rmmOn = true, s_rrOn = false, s_rmuAway = 0, s_rmmSentHave = false;
+		memory_writeU8(sro + 5, 1), memory_writeU8(sro + 6, 2);
+		memory_writeU8(sro3 + 0xA, 0);                             // the host's player not confirmed
+		auto lastS = [&](Start& w) {
+			bool got = false;
+			for (const auto& d : o->raw)
+				if (!d.empty() && d[0] == 'S')
+					got = StartRead(d, w);
+			return got;
+		};
+		o->raw.clear();
+		RmmWaitState(7);
+		RmmWaitState(8);
+		pump();
+		Start ws;
+		CHECK(!s_rmmSentHave && !lastS(ws));
+		memory_writeU8(sro3 + 0xA, 1);
+		RmmWaitState(7);
+		pump();
+		CHECK(s_rmmSentHave && lastS(ws) && ws.srHave == 1 && ws.srOn == 1 && ws.srPkHave == 1 && ws.srPkOk == 1 && ws.srPk[0][0] == 3 &&
+			ws.srPk[0][1] == 2 && ws.srPk[1][0] == 3 && ws.srPk[1][1] == 3 && ws.srPk[1][2] == 0x10 && ws.srPk[2][0] == 0);
+		s_rmmOn = rmmOn0, s_rrOn = rrOn0, s_rmmSentHave = sent0, s_rmuAway = away0, s_rmrSerial = serial0, s_rmmSent = sentS0;
+		o->raw.clear();
+	}
+	// the start hold's name
+	CHECK(std::string(HoldName(Hold::SrPicks)).find("power-ups aren't confirmed") != std::string::npos);
+	// G. two PCs: the host's 'S' (its table) and the guest's reading of the same bytes give the same sro3 table at the mark
+	Start hs;
+	memory_writeU8(sro + 5, 1), memory_writeU8(sro + 6, 2);        // (the room's Smash Run on: 0262's tail, then 0265's)
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		hs.serial = 0x33;
+		hs.delay = 2;
+		SroStartFillLocked(hs);
+	}
+	CHECK(hs.srHave == 1 && hs.srPkHave == 1 && hs.srPkOk == 1 && hs.srPk[0][0] == 3 && hs.srPk[0][1] == 2 && hs.srPk[1][0] == 3 &&
+		hs.srPk[1][1] == 3 && hs.srPk[1][2] == 0x10 && hs.srPk[2][0] == 0 && hs.srPk[3][0] == 0);
+	const std::vector<uint8_t> wire = StartMake(hs);
+	auto table = [&] {
+		std::vector<uint8> t;
+		for (uint32 a = sro3 + 0x23; a < sro3 + 0x70; a++)
+			t.push_back(memory_readU8(a));
+		return t;
+	};
+	SroAtMark(hs);
+	const std::vector<uint8> hostT = table();
+	CHECK(memory_readU8(sro3 + 0x23) == 1 && memory_readU32(sro3 + 0x24) == 0x33 && memory_readU8(sro3 + 0x28) == 1 &&
+		memory_readU8(sro3 + 0x29) == 1 && memory_readU8(sro3 + 0x2A) == 0 && memory_readU8(sro3 + 0x2C) == 1 && memory_readU8(sro3 + 0x2D) == 1 &&
+		memory_readU8(sro3 + 0x40) == 3 && memory_readU8(sro3 + 0x44) == 0x10 && memory_readU8(sro3 + 0x4A + 2) == 2 &&
+		memory_readU8(sro3 + 0x50) == 0 && memory_readU8(sro3 + 0x54) == 0xFF && has("the mark: the room's power-up table written (the agreed 'S''s"));
+	// the guest PC: its own sro3 (slot 1, its picks), a stale net table; the 'S' it got over the wire
+	mine(3, 1, 1, 3, 6);
+	for (uint32 a = sro3 + 0x23; a < sro3 + 0x70; a++)
+		memory_writeU8(a, 0x5A);
+	Start gs;
+	CHECK(StartRead(wire, gs) && gs.srPkHave == 1);
+	asGuest();
+	SroAtMark(gs);
+	CHECK(table() == hostT && !has("WARNING: this PC's own picks aren't the table's"));
+	// the guest's own picks changed after the host's 'S': the table's used (the same block on both PCs), said
+	memory_writeU8(sro3 + 0x14, 0x22);
+	SroAtMark(gs);
+	CHECK(table() == hostT && has("WARNING: this PC's own picks aren't the table's"));
+	// no table (an older host) / ok 0: every slot not have, ok 0 (the cave's loadout: the default sets, CPUs random)
+	Start os = gs;
+	os.srPkHave = 0;
+	SroAtMark(os);
+	CHECK(memory_readU8(sro3 + 0x23) == 0 && memory_readU8(sro3 + 0x28) == 0 && memory_readU8(sro3 + 0x29) == 0 && memory_readU8(sro3 + 0x40) == 0 &&
+		has("no table in 'S' (an older host)"));
+	os.srPkHave = 1, os.srPkOk = 0;
+	SroAtMark(os);
+	CHECK(memory_readU8(sro3 + 0x23) == 0 && memory_readU8(sro3 + 0x29) == 0 && has("'S' says not every PC sent its picks"));
+	// H. out of the room: the practice flag cleared, the host's records dropped
+	memory_writeU8(sro3 + 0xB, 1);
+	{
+		std::unique_lock _l(s_fpMutex);
+		s_fp6Room = false;
+	}
+	SroFrame();
+	CHECK(memory_readU8(sro3 + 0xB) == 0 && s_srkPeers.empty());
+	// I. the summary line
+	{
+		const std::string sp = ActiveSettings::GetUserDataPath("rbtest_0265_summary.txt").string();
+		{
+			std::ofstream f(sp, std::ios::trunc);
+			SroSummary(f);
+		}
+		std::ifstream f(sp);
+		const std::string t((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+		CHECK(t.find("0265 (the online power-up screen): ") != std::string::npos && t.find("confirm(s) by Select / Minus") != std::string::npos);
+	}
+	// restored
+	for (uint32 p = 0; p < RB_SRK_NPADS; p++)
+		memory_writeU32(pads + 4 * p, pads0[p]);
+	s_netStandin = standin0;
+	s_rmqClock = RmqNowMs;
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		s_fp7Link.reset();
+		s_fp7Peer = peer0;
+		s_fp7MyState = my7, s_fp6Pid = pid6, s_fp7RoomHost = host7, s_fp7Alive = alive7;
+		s_srkPeers.clear();
+	}
+	{
+		std::unique_lock _l(s_fpMutex);
+		s_fp6On = on6, s_fp6Room = room6, s_fp6Phase = phase6;
+	}
+	memory_writeU32(RB_FP_NETROOM_PTR, nrp);
+	for (uint32 a = head; a < head + 0x1000; a += 4)
+		memory_writeU32(a, 0);
+	s_sroAt = 0, s_srkAt = 0;
+	s_srkSent = SrPicks();
+	s_srkSentPid = 0;
+	s_log.close();
+	printf("0265: the online power-up screen ('K' and the 'S' table made and read; Select / Minus confirms in the practice; the host's hold "
+		"for its own and each guest's unconfirmed picks; two PCs' marks the same table; no table / older PCs: the default sets; the summary)\n");
+}
+#endif
+
 static void TestSuddenDeath0240()
 {
 	using Smash4Net::Kind;
@@ -43542,6 +43927,9 @@ int main()
 	TestSmashRunRoom0262();                              // 0262: the room's Smash Run
 #ifdef SMASH4_SR_ROOM_0264
 	TestSmashRunRoom0264();                              // 0264: a Smash Run room's stage select
+#endif
+#ifdef SMASH4_SR_ROOM_0265
+	TestSmashRunRoom0265();                              // 0265: the online power-up screen
 #endif
 	TestHotReload0244();                                 // 0244
 	TestHotReload0245();                                 // 0245

@@ -257,6 +257,12 @@ jobs:
                         b"0264 (a Smash Run room's stage select): "):
                   assert s in b, s.decode() + " isn't in Cemu_release.exe"
               print("Cemu_release.exe: a Smash Run room's stage select skipped on every PC (0264) is in")
+          # 0265: the online power-up screen (the selection before the practice, Select / Minus confirms, the host's hold, the picks in 'S')
+          if int(last) >= 265:
+              for s in (b"CEMU_SMASH4_SR_ROOM_POWERS", b"0265 (the online power-up screen): ",
+                        b"a player's Smash Run power-ups aren't confirmed yet (0265: Select / Minus in the waiting stage)"):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              print("Cemu_release.exe: the online power-up screen (0265) is in")
           PY
 
       - name: Package

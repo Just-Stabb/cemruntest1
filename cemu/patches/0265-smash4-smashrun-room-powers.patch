@@ -1,0 +1,600 @@
+diff --git a/src/Cafe/Smash4/Smash4Probe.cpp b/src/Cafe/Smash4/Smash4Probe.cpp
+index af7650f..5d1a51f 100644
+--- a/src/Cafe/Smash4/Smash4Probe.cpp
++++ b/src/Cafe/Smash4/Smash4Probe.cpp
+@@ -23490,6 +23490,10 @@ namespace Smash4Probe
+ 	// patch 0264 (Smash4SmashRunRoom.inl, below): a Smash Run room's stage select (0195 E): every PC as Player Random
+ 	static bool SroStageSkip();
+ 	static void SroStageSkipped(bool sawChooser);
++	// patch 0265 (Smash4SmashRunRoom.inl): the online power-up screen: a guest's 'K', the host's start hold, the table at the mark
++	static void SroOnPicksMsgLocked(const std::vector<uint8>& d, uint32 pid, bool together);
++	static bool SroPicksPendingLocked(std::string& why);
++	static void SroAtMark(const Smash4RoomMatch::Start& ag);
+ 
+ 	// 0177: Config::rulesTake (the agreement, on the game thread: the battle's first frame, F0 saved, before its first step). The guest,
+ 	// the other side the host, only the rules differing: the host's bytes written (once a battle session); every case returns this
+@@ -34803,6 +34807,8 @@ namespace Smash4Probe
+ 				StOnRoomMsg(d);                       // 0188: the guest's biome request / the host's biome decision
+ 			else if (!d.empty() && d[0] == 'P')
+ 				ScOnPlanMsg(d);                       // 0195: the room host's stage plan
++			else if (!d.empty() && d[0] == 'K')
++				SroOnPicksMsgLocked(d, s_fp7Peer.pid, s_fp7Alive && RbFp7Together());   // 0265: a guest's power-up picks
+ 			else if (!d.empty() && d[0] == 'C')
+ 				RcOnLinkMsgLocked(d);                 // 0197: the other PC's player's name tag and controls
+ 			else if (!d.empty() && d[0] == 'F')
+diff --git a/src/Cafe/Smash4/Smash4RoomMatch.h b/src/Cafe/Smash4/Smash4RoomMatch.h
+index 5030398..ef7ef33 100644
+--- a/src/Cafe/Smash4/Smash4RoomMatch.h
++++ b/src/Cafe/Smash4/Smash4RoomMatch.h
+@@ -4,6 +4,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdint>
++#include <cstring>                                 // 0265: memcmp / memcpy (the picks)
+ #include <cstdio>
+ #include <deque>
+ #include <string>
+@@ -124,6 +125,11 @@ namespace Smash4RoomMatch
+ 		// 0262: the room's Smash Run (the exe's smashrun_online cave, sro.on / sro.n on the host): a tail after the others (0xB8,
+ 		// on, n; a 0261 reader stops before it), sent when the host's exe has the cave (srHave); in rulesHash when on (RoomRulesHashSr)
+ 		uint8_t srHave = 0, srOn = 0, srN = 0;
++		// 0265: the room's power-up picks (the exe's smashrun_online v4 sro3: each PC's player's, by room slot, as the host's table has
++		// them): a tail after 0262's (0xB9, ok, then 4 x 16 bytes: flags (bit 0 picks, bit 1 confirmed), n, rows[6], levels[6], 2 pad;
++		// a 0264 reader stops before it). ok 0: not every PC in the room sent its 'K' (an older Cemu or exe): no PC uses picks this match
++		uint8_t srPkHave = 0, srPkOk = 0;
++		uint8_t srPk[4][16] = {};
+ 	};
+ 	// 0190: 's' says which 'S' (serial) and how the guest's rules check went (RULES_* bits) and how long it held its start for it
+ 	enum : uint8_t { RULES_AGREE = 1, RULES_HELD = 2, RULES_TIMED_OUT = 4, RULES_NO_HOLD = 8 };
+@@ -135,6 +141,35 @@ namespace Smash4RoomMatch
+ 	inline void Put8(std::vector<uint8_t>& d, uint8_t v) { d.push_back(v); }
+ 	// 0262: the room's Smash Run tail of 'S' and 'P' (0xB8, on 0 / 1, n 2 - 4): read at AT when it is there (false: none, or bad)
+ 	constexpr uint8_t SR_TAIL = 0xB8;
++	// 0265: the room's power-up picks: 'S''s tail after 0262's (Start::srPk) and each PC's own record to the host ('K')
++	constexpr uint8_t SR_PICKS_TAIL = 0xB9;
++	constexpr uint8_t MSG_SR_PICKS = 'K', SR_PICKS_VER = 1;
++	struct SrPicks { uint8_t slot = 0xFF, stage = 0, confirmed = 0, n = 0, row[6] = {}, lvl[6] = {}; uint32_t serial = 0; };
++	inline bool SrPicksSame(const SrPicks& a, const SrPicks& b)
++	{
++		return a.slot == b.slot && a.stage == b.stage && a.confirmed == b.confirmed && a.n == b.n && !memcmp(a.row, b.row, 6) &&
++			!memcmp(a.lvl, b.lvl, 6) && a.serial == b.serial;
++	}
++	// 'K', the version, slot, stage, confirmed, n, rows, levels, the serial (22 bytes)
++	inline std::vector<uint8_t> SrPicksMake(const SrPicks& k)
++	{
++		std::vector<uint8_t> d{ MSG_SR_PICKS, SR_PICKS_VER, k.slot, k.stage, k.confirmed, k.n };
++		d.insert(d.end(), k.row, k.row + 6);
++		d.insert(d.end(), k.lvl, k.lvl + 6);
++		for (int i = 3; i >= 0; i--)
++			d.push_back((uint8_t)(k.serial >> (8 * i)));
++		return d;
++	}
++	inline bool SrPicksRead(const std::vector<uint8_t>& d, SrPicks& k)
++	{
++		if (d.size() < 22 || d[0] != MSG_SR_PICKS || d[1] != SR_PICKS_VER || d[5] > 6 || d[3] > 3 || d[4] > 1)
++			return false;
++		k.slot = d[2], k.stage = d[3], k.confirmed = d[4], k.n = d[5];
++		memcpy(k.row, &d[6], 6);
++		memcpy(k.lvl, &d[12], 6);
++		k.serial = (uint32_t)d[18] << 24 | (uint32_t)d[19] << 16 | (uint32_t)d[20] << 8 | d[21];
++		return true;
++	}
+ 	inline bool SrTailRead(const std::vector<uint8_t>& d, size_t at, uint8_t& on, uint8_t& n)
+ 	{
+ 		if (at + 3 > d.size() || d[at] != SR_TAIL || d[at + 1] > 1 || d[at + 2] > 4)
+@@ -244,6 +279,13 @@ namespace Smash4RoomMatch
+ 			Put8(d, SR_TAIL);                      // 0262
+ 			Put8(d, s.srOn);
+ 			Put8(d, s.srN);
++			if (s.srPkHave)
++			{
++				Put8(d, SR_PICKS_TAIL);            // 0265 (after 0262's: a 0264 reader stops before it)
++				Put8(d, s.srPkOk);
++				for (int i = 0; i < 4; i++)
++					d.insert(d.end(), s.srPk[i], s.srPk[i] + 16);
++			}
+ 		}
+ 		return d;
+ 	}
+@@ -295,8 +337,20 @@ namespace Smash4RoomMatch
+ 			}
+ 		}
+ 		s.srHave = s.srOn = s.srN = 0;
++		s.srPkHave = s.srPkOk = 0;
++		memset(s.srPk, 0, sizeof s.srPk);
+ 		if (r.ok && SrTailRead(d, tail, s.srOn, s.srN))
++		{
+ 			s.srHave = 1;
++			const size_t pk = tail + 3;            // 0265
++			if (pk + 2 + 64 <= d.size() && d[pk] == SR_PICKS_TAIL && d[pk + 1] <= 1)
++			{
++				s.srPkHave = 1;
++				s.srPkOk = d[pk + 1];
++				for (int i = 0; i < 4; i++)
++					memcpy(s.srPk[i], &d[pk + 2 + 16 * i], 16);
++			}
++		}
+ 		return r.ok && s.delay >= 1 && s.delay <= 8;
+ 	}
+ 	inline std::vector<uint8_t> StartReplyMake(const StartReply& s)
+@@ -395,7 +449,8 @@ namespace Smash4RoomMatch
+ 	// 0190: the waiting stage's start machine held (its dispatch 0x02FDC2A0 sent to the epilogue, as the game does for an idle state):
+ 	// why, decided each frame from the states and what is known
+ 	// 0194: OtherAway / ResetAway / RulesTake (PerPlayerHold, CEMU_SMASH4_ROOM_QUIT=css)
+-	enum class Hold : uint8_t { None, RulesWait, StartWait, OtherQuit, OtherAway, ResetAway, RulesTake };
++	// 0265: SrPicks (the host, the states 5 - 7: a player in the room hasn't confirmed its Smash Run power-ups)
++	enum class Hold : uint8_t { None, RulesWait, StartWait, OtherQuit, OtherAway, ResetAway, RulesTake, SrPicks };
+ 	inline const char* HoldName(Hold h)
+ 	{
+ 		switch (h)
+@@ -406,6 +461,7 @@ namespace Smash4RoomMatch
+ 		case Hold::OtherAway: return "the other PC went back to the select alone (this PC waits for it in the waiting stage)";
+ 		case Hold::ResetAway: return "the other PC went back to the select alone: the game's own reset (state 5's code: agreed 0x20 is gone)";
+ 		case Hold::RulesTake: return "the room's rules changed (NETROOM +0x137B5) and the game's rules watcher hasn't taken them yet";
++		case Hold::SrPicks: return "a player's Smash Run power-ups aren't confirmed yet (0265: Select / Minus in the waiting stage)";
+ 		default: return "not held";
+ 		}
+ 	}
+diff --git a/src/Cafe/Smash4/Smash4RoomMatch.inl b/src/Cafe/Smash4/Smash4RoomMatch.inl
+index f271735..6e6f44e 100644
+--- a/src/Cafe/Smash4/Smash4RoomMatch.inl
++++ b/src/Cafe/Smash4/Smash4RoomMatch.inl
+@@ -158,6 +158,7 @@ static bool s_rmrReplyDue = false;                  // (s_fp7Mu) the guest: an o
+ static uint64 s_rmrArmHash = 0;                     // the battle's SETTINGS rules hash at its arming seed (in 'E')
+ static uint32 s_rmrArmsAtMark = 0;                  // 0147's arm count at the mark (the match's end says whether the results were armed)
+ static uint32 s_rmrAborts = 0, s_rmrRematches = 0, s_rmrStale = 0, s_rmrRulesHeld = 0, s_rmrRulesTimedOut = 0, s_rmrStartHeld = 0;
++static uint32 s_rmrSrHolds = 0;                    // 0265: the start machine held for a player's Smash Run power-ups
+ static uint32 s_rmrQuitHolds = 0, s_rmrQExtra = 0, s_rmrHeldFrames = 0, s_rmrMidMatchArms = 0;
+ static std::atomic<uint64> s_rmrHeldFramesAt{ 0 };
+ static std::string s_rmrLastRules;
+@@ -1442,6 +1443,9 @@ static void RmmWaitState(uint32 st)
+ 	if (!s_rmmOn || (st != 7 && st != 8) || s_rmuAway.load())
+ 		return;                                    // (0194: not while the other PC is on the select: its own 'S' was dropped)
+ 	std::unique_lock _l7(s_fp7Mu);
++	std::string srWhy;
++	if (s_fp7MyState == 1 && SroPicksPendingLocked(srWhy))
++		return;                                    // 0265: not before every player's power-ups are confirmed (the start is held)
+ 	if (s_fp7MyState == 1 && !s_rmmSentHave && ((s_fp7Alive && RbFp7Together()) || RrAnyTogetherLocked()))   // 0237: any guest of the room
+ 		RmmSendStartLocked(st == 7 ? "the waiting stage's state 7 (agreed 0x800)" : "the waiting stage's state 8");
+ }
+@@ -1584,6 +1588,7 @@ static void RmmEnter9(uint32 seq)
+ 	RrAtMark();                                    // 0237: a room match of the room's mesh (before the players' controls: its ports)
+ 	RcAtMark();                                    // 0197: the players' controls and name tags
+ 	RvAtMark(s_rmmAg.k);                           // 0236: this PC can't run rollback in it: the other PC told now ('v')
++	SroAtMark(s_rmmAg);                            // 0265: the room's power-up table (before the cave's P9, the same phase function)
+ }
+ 
+ // HLE_BattleSeed (before its own override): the marked match's arming seed (from 0x02FF6A10, mode 0x02: 0192) forced to the agreement's
+@@ -2131,6 +2136,16 @@ static void RmrWaitFrame(uint32 obj, uint32 st)
+ 	Hold h = RmuDecide(obj, st, now, uDetail);     // 0194: the other PC on the select alone, the rules watcher's +0x137B5
+ 	if (h == Hold::None)
+ 		h = HoldFor(host, st, haveStart, agree, otherQuit, guestHeld, canHoldGuest ? s_rmrRulesHoldMs : 0);
++	if (h == Hold::None && host && st >= 5 && st <= 7)
++	{
++		std::unique_lock _l7(s_fp7Mu);             // 0265: a player's Smash Run power-ups not confirmed: the start (and 'S') waits
++		std::string why;
++		if (!s_rmmSentHave && SroPicksPendingLocked(why))   // ('S' sent: its table is the match's; not held after it)
++		{
++			h = Hold::SrPicks;
++			uDetail = why;
++		}
++	}
+ 	if (h == Hold::OtherQuit && s_rmrHold == Hold::OtherQuit && s_rmrHoldObj == obj && now - s_rmrHoldSince >= RB_RMR_QUIT_HOLD_MAX_MS)
+ 	{
+ 		s_rmrOtherQuit = false;
+@@ -2150,7 +2165,7 @@ static void RmrWaitFrame(uint32 obj, uint32 st)
+ 	if ((h == Hold::RulesWait || h == Hold::StartWait) && !s_rmrGuestSince)
+ 		s_rmrGuestSince = now;
+ 	uint32 present;
+-	const bool uHold = h == Hold::OtherAway || h == Hold::RulesTake || h == Hold::ResetAway;
++	const bool uHold = h == Hold::OtherAway || h == Hold::RulesTake || h == Hold::ResetAway || h == Hold::SrPicks;
+ 	if (h != s_rmrHold || (h != Hold::None && s_rmrHoldObj != obj))
+ 	{
+ 		s_rmuHoldDetail = uDetail;
+@@ -2159,15 +2174,17 @@ static void RmrWaitFrame(uint32 obj, uint32 st)
+ 			s_rmrHoldSince = now;
+ 			s_rmrHoldLogAt = now;
+ 			(h == Hold::RulesWait ? s_rmrRulesHeld : h == Hold::StartWait ? s_rmrStartHeld : h == Hold::OtherQuit ? s_rmrQuitHolds :
++				h == Hold::SrPicks ? s_rmrSrHolds :
+ 				h == Hold::RulesTake ? s_rmuRulesHolds : h == Hold::ResetAway ? s_rmuResets : s_rmuAwayHolds)++;
+ 			s_rmrLastHold = fmt::format("+{:.1f}: state {} held ({})", RbFpSecs(), st, HoldName(h));
+ 			if (h == Hold::ResetAway)
+ 				Log("[rm] 0194 +{:.1f}: the waiting stage's start machine (0x{:08x}) at state {} RESET: {} (D1 0x02FDC2A0 to 0x02FDC320, state 5's "
+ 					"code: agreed 0x20 is gone, so 0x02FDA6B0(obj, 0, 1): the flags reset, state 1 again){}; {}", RbFpSecs(), obj, st, HoldName(h),
+ 					uDetail.empty() ? std::string() : "; " + uDetail, RmqRoomText(present));
+-			else if (h == Hold::OtherAway || h == Hold::RulesTake)
+-				Log("[rm] 0194 +{:.1f}: the waiting stage's start machine (0x{:08x}) HELD at state {} ({}; D1 0x02FDC2A0 to the epilogue 0x02FDC398){}; {}",
+-					RbFpSecs(), obj, st, HoldName(h), uDetail.empty() ? std::string() : ": " + uDetail, RmqRoomText(present));
++			else if (h == Hold::OtherAway || h == Hold::RulesTake || h == Hold::SrPicks)
++				Log("[rm] {} +{:.1f}: the waiting stage's start machine (0x{:08x}) HELD at state {} ({}; D1 0x02FDC2A0 to the epilogue 0x02FDC398){}; {}",
++					h == Hold::SrPicks ? "0265" : "0194", RbFpSecs(), obj, st, HoldName(h), uDetail.empty() ? std::string() : ": " + uDetail,
++					RmqRoomText(present));
+ 			else
+ 				Log("[rm] 0190 +{:.1f}: the waiting stage's start machine (0x{:08x}) HELD at state {} ({}; D1 0x02FDC2A0 to the epilogue 0x02FDC398){}{}; {}",
+ 				RbFpSecs(), obj, st, HoldName(h), h == Hold::OtherQuit ? fmt::format(": the other PC (0x{:08x}) quit: {}; until this waiting stage "
+@@ -2175,7 +2192,7 @@ static void RmrWaitFrame(uint32 obj, uint32 st)
+ 				fmt::format(": at most {} ms (CEMU_SMASH4_ROOM_RULES_HOLD)", s_rmrRulesHoldMs), rulesHere.empty() ? std::string() : "; the room's rules "
+ 				"here " + rulesHere, RmqRoomText(present));
+ 		}
+-		else if (s_rmrHold == Hold::OtherAway || s_rmrHold == Hold::RulesTake || s_rmrHold == Hold::ResetAway)
++		else if (s_rmrHold == Hold::OtherAway || s_rmrHold == Hold::RulesTake || s_rmrHold == Hold::ResetAway || s_rmrHold == Hold::SrPicks)
+ 			Log("[rm] 0194 +{:.1f}: the waiting stage's start machine released at state {} after {} ms ({} no longer{}): the game's own gates from "
+ 				"here", RbFpSecs(), st, now - s_rmrHoldSince, HoldName(s_rmrHold), uDetail.empty() ? std::string() : ": " + uDetail);
+ 		else if (s_rmrHold != Hold::None)
+diff --git a/src/Cafe/Smash4/Smash4RoomN.inl b/src/Cafe/Smash4/Smash4RoomN.inl
+index d81d50c..a086d0e 100644
+--- a/src/Cafe/Smash4/Smash4RoomN.inl
++++ b/src/Cafe/Smash4/Smash4RoomN.inl
+@@ -881,6 +881,8 @@ static void RrPumpXLocked(RrRemote& x, uint64 nowMs)
+ 			RrOnRvXLocked(x, d);
+ 		else if (t == 'b')
+ 			RrOnBiomeXLocked(x, d);                    // 0188: a guest's biome request (the host)
++		else if (t == 'K')
++			SroOnPicksMsgLocked(d, x.p.pid, x.together);   // 0265: a guest's Smash Run power-up picks (the host)
+ 		else if (t == 'F')
+ 		{
+ 			if (x.together)
+diff --git a/src/Cafe/Smash4/Smash4SmashRunRoom.inl b/src/Cafe/Smash4/Smash4SmashRunRoom.inl
+index e1b028c..576bd67 100644
+--- a/src/Cafe/Smash4/Smash4SmashRunRoom.inl
++++ b/src/Cafe/Smash4/Smash4SmashRunRoom.inl
+@@ -44,6 +44,28 @@
+ // CEMU_SMASH4_SR_ROOM_STAGE = skip (the default) / chooser (as 0263: the Stage Choice's chooser sees the stage select).
+ 
+ #define SMASH4_SR_ROOM_0264 1                         // (the store test's TestSmashRunRoom0264)
++//
++// patch 0265: the online power-up screen (docs/smashrun-online.md 5e; the exe's smashrun_online v4, its sro3 at the header's +0x20).
++// The exe, while this patch's mark is in sro3 +4 (0x0265): at each fighter confirm in a Smash Run room this PC's player's power-up
++// selection is due; the friend sequence's phase 7 pushes the power-up screen (pre-filled with the player's last picks) before the
++// waiting stage's practice, and the practice runs with the picks (the powers cave's taunt use, the HUD's cards). This patch:
++// - each room frame: the mark; in the practice (sro3 stage 3, train 1, not confirmed) Select / Minus on any of this PC's pads (held
++//   0x20000 in the game's pad status, [0x1057581C + 4 pad] + 8; the stand-in pad left out; a press after a release) confirms:
++//   sro3 +0xA = 1. Out of a room the practice flag is cleared (+0xB)
++// - a guest sends its record ('K': its room slot, stage, confirmed, picks, serial) to the room's host when it changes (and every 2 s)
++//   on the room link (remote 0: a guest's link is the host; a room of 3 - 4's host takes its extras' too)
++// - the host holds its waiting stage's start machine at the states 5 - 7 (Hold::SrPicks, D1; and 'S' isn't sent) while a player in
++//   the room has its selection running or hasn't confirmed: its own (sro3) or a guest's ('K'); a guest with no 'K' (an older Cemu or
++//   exe) isn't waited for
++// - the host's 'S' carries the room's table (0xB9: ok, per room slot the picks and the confirm; ok 0 when a PC in the room sent no
++//   'K': no PC uses picks then); at the room match's mark (M1, phase 9's enter, before the cave's P9) every PC writes the agreed 'S''s
++//   table into sro3 (+0x23 ok, +0x24 the serial, +0x28 have, +0x2C confirmed, +0x30 the picks): the cave's room loadout reads only it,
++//   so every PC builds the same block (a slot not confirmed, or no table: the default set; CPUs: the 3DS's random set)
++// Rollback-safe: nothing is written in a battle; the table is the host's 'S''s, the same bytes on every PC; the practice's words are
++// per PC (the S1 mask) and the practice isn't on the rollback session. Older PCs: a 0264 Cemu ignores 'K' (its bad count) and the
++// 0xB9 tail (0262's reader stops before it); its exe flow stays off (no mark), and the 'S' table says ok 0 (no picks on any PC).
++// CEMU_SMASH4_SR_ROOM_POWERS = on (the default) / off (no mark: the exe's v3 flow, no screen; no 'K', no hold, no tail)
++#define SMASH4_SR_ROOM_0265 1                         // (the store test's TestSmashRunRoom0265)
+ 
+ constexpr uint32 RB_SRO_HEAD = 0x04E44000, RB_SRO_END = 0x04E48000, RB_SRO_MAGIC = 0x53524F31;   // 'SRO1'
+ constexpr uint32 RB_SRO_CEMU = 0x0262, RB_SRO_SIZE = 0x7C, RB_SRO_TABLE = 16;
+@@ -59,6 +81,18 @@ static uint8 s_sroGuestOn = 0xFF, s_sroGuestN = 0xFF;
+ static std::string s_sroFrom;
+ static bool s_sroStageSkip = true;                  // 0264: CEMU_SMASH4_SR_ROOM_STAGE
+ static uint32 s_sroStageSkips = 0, s_sroStageChooser = 0;
++// 0265
++constexpr uint32 RB_SRK_CEMU = 0x0265, RB_SRK_MAGIC = 0x53524B31, RB_SRK_SIZE = 0x84;   // 'SRK1'
++constexpr uint32 RB_SRK_PADS = 0x1057581C, RB_SRK_NPADS = 26, RB_SRK_MINUS = 0x20000;
++static bool s_srkOn = true;                         // CEMU_SMASH4_SR_ROOM_POWERS
++static uint32 s_srkAt = 0;                          // sro3 (0: none)
++static bool s_srkArmed = false;                     // a frame without Select / Minus seen in this practice
++static uint32 s_srkConfirms = 0, s_srkSends = 0, s_srkGot = 0, s_srkBad = 0, s_srkMarks = 0, s_srkMarkPicks = 0, s_srkLines = 0;
++static Smash4RoomMatch::SrPicks s_srkSent;          // (s_fp7Mu) the guest's last 'K'
++static uint32 s_srkSentPid = 0;
++static uint64 s_srkSentMs = 0;
++static std::map<uint32, Smash4RoomMatch::SrPicks> s_srkPeers;   // (s_fp7Mu) the host: each guest's last 'K', by its pid
++static std::string s_srkLast;
+ 
+ static void SroReadSettings()
+ {
+@@ -78,6 +112,16 @@ static void SroReadSettings()
+ 		else if (strcmp(v, "skip"))
+ 			Log("[sro] 0264: CEMU_SMASH4_SR_ROOM_STAGE={}: not skip / chooser; skip", v);
+ 	}
++	s_srkOn = true;
++	if (const char* v = Setting("CEMU_SMASH4_SR_ROOM_POWERS"); v && *v)
++	{
++		if (!strcmp(v, "off"))
++			s_srkOn = false;
++		else if (strcmp(v, "on"))
++			Log("[sro] 0265: CEMU_SMASH4_SR_ROOM_POWERS={}: not on / off; on", v);
++	}
++	Log("[sro] 0265: the online power-up screen: {}", s_srkOn ? "on (the selection before the waiting stage's practice, Select / Minus "
++		"confirms, the host waits for every player, the picks in 'S')" : "off (CEMU_SMASH4_SR_ROOM_POWERS=off: the default sets, as 0264)");
+ 	Log("[sro] 0264: a Smash Run room's stage select: {}", s_sroStageSkip ? "skipped on every PC, whatever the Stage Choice (Player Random's "
+ 		"call, no notice)" : "as 0263 (CEMU_SMASH4_SR_ROOM_STAGE=chooser: Loser's / Host's Pick's chooser sees the stage select)");
+ }
+@@ -165,6 +209,7 @@ static void SroPlanFill(Smash4RoomMatch::StagePlan& p)
+ 	p.srN = (std::min<uint8>)(memory_readU8(sro + 6), 4);
+ }
+ // the host (s_fp7Mu held): its choice into 'S'
++static void SroPicksFillLocked(Smash4RoomMatch::Start& st);
+ static void SroStartFillLocked(Smash4RoomMatch::Start& st)
+ {
+ 	const uint32 sro = SroFind();
+@@ -173,6 +218,8 @@ static void SroStartFillLocked(Smash4RoomMatch::Start& st)
+ 	st.srHave = 1;
+ 	st.srOn = memory_readU8(sro + 5) ? 1 : 0;
+ 	st.srN = (std::min<uint8>)(memory_readU8(sro + 6), 4);
++	if (st.srOn)
++		SroPicksFillLocked(st);                    // 0265: the room's power-up table
+ }
+ static std::string SroText(uint8 have, uint8 on, uint8 n)
+ {
+@@ -180,6 +227,258 @@ static std::string SroText(uint8 have, uint8 on, uint8 n)
+ 		fmt::format("Smash Run, {} players", n) : std::string("not Smash Run");
+ }
+ 
++// ---- 0265: the online power-up screen
++// sro3 (the cave's header v4 +0x20, its size +0x24): 0 none
++static uint32 SroPicksFind()
++{
++	const uint32 sro = SroFind();
++	if (!sro || memory_readU32(RB_SRO_HEAD + 4) < 4)
++		return 0;
++	const uint32 a = memory_readU32(RB_SRO_HEAD + 0x20);
++	if (a < RB_SRO_HEAD || a + RB_SRK_SIZE > RB_SRO_END || (a & 3) || memory_readU32(RB_SRO_HEAD + 0x24) != RB_SRK_SIZE)
++		return 0;
++	s_srkAt = a;
++	return a;
++}
++// this PC's record from sro3 (stage 0 until the cave's first confirm wrote its magic)
++static Smash4RoomMatch::SrPicks SroPicksMine(uint32 k)
++{
++	Smash4RoomMatch::SrPicks r;
++	if (!k || memory_readU32(k) != RB_SRK_MAGIC)
++		return r;
++	r.slot = memory_readU8(k + 8);
++	r.stage = (std::min<uint8>)(memory_readU8(k + 9), 3);
++	r.confirmed = memory_readU8(k + 0xA) ? 1 : 0;
++	r.n = (std::min<uint8>)(memory_readU8(k + 0x10), 6);
++	for (int i = 0; i < 6; i++)
++		r.row[i] = memory_readU8(k + 0x14 + i), r.lvl[i] = memory_readU8(k + 0x1A + i);
++	r.serial = memory_readU32(k + 0xC);
++	return r;
++}
++static std::string SroPicksText(const Smash4RoomMatch::SrPicks& r)
++{
++	static const char* const st[] = { "idle", "selection due", "on the power-up screen", "practising" };
++	std::string p;
++	for (int i = 0; i < r.n && i < 6; i++)
++		p += fmt::format("{}{:02x}/{}", i ? " " : "", r.row[i], r.lvl[i] + 1);
++	return fmt::format("slot {}, {}, {}, {} power(s) [{}]", r.slot, st[r.stage & 3], r.confirmed ? "confirmed" : "not confirmed", r.n, p);
++}
++// Select / Minus held on one of this PC's pads now (the game's pad status; the stand-in pad left out)
++static bool SroMinusHeld()
++{
++	const int standin = RbPadIndex(s_netStandin);
++	for (uint32 p = 0; p < RB_SRK_NPADS; p++)
++	{
++		if ((int)p == standin)
++			continue;
++		const uint32 w = memory_readU32(RB_SRK_PADS + 4 * p);
++		if (w < 0x10000000 || w >= 0x80000000 || (w & 3))
++			continue;
++		const uint32 st = memory_readU32(w + 8);
++		if (st < 0x10000000 || st >= 0x80000000 || (st & 3) || !memory_readU8(st + 0x87))
++			continue;
++		if (memory_readU32(st) & RB_SRK_MINUS)
++			return true;
++	}
++	return false;
++}
++// (s_fp7Mu held) the room's PCs other than this one, together now: their pids (remote 0, then a room of 3 - 4's extras)
++static std::vector<uint32> SroPicksPeersLocked()
++{
++	std::vector<uint32> v;
++	if (s_fp7Link && s_fp7Alive && RbFp7Together() && s_fp7Peer.pid)
++		v.push_back(s_fp7Peer.pid);
++	for (const RrRemote& x : s_rrX)
++		if (x.on && x.together && x.p.pid && std::find(v.begin(), v.end(), x.p.pid) == v.end())
++			v.push_back(x.p.pid);
++	return v;
++}
++// each room frame (SroFrame, the game thread, no lock held): the mark, the confirm, a guest's 'K'
++static void SroPicksFrame(bool inRoom, bool room, uint32 my)
++{
++	const uint32 k = s_sroOn ? SroPicksFind() : 0;
++	if (!k)
++		return;
++	const uint32 mark = s_srkOn ? RB_SRK_CEMU : 0;
++	if (memory_readU32(k + 4) != mark)
++	{
++		memory_writeU32(k + 4, mark);
++		s_sroWrites++;
++	}
++	if (!inRoom)
++	{
++		SroPut8(k + 0xB, 0);                         // (out of a room: no practice with the picks)
++		s_srkArmed = false;
++		std::unique_lock _l7(s_fp7Mu);
++		s_srkPeers.clear();                          // (the next room's records only)
++		s_srkSent = Smash4RoomMatch::SrPicks();
++		s_srkSentPid = 0;
++		return;
++	}
++	if (!s_srkOn || !room)
++		return;
++	Smash4RoomMatch::SrPicks me = SroPicksMine(k);
++	if (me.stage == 3 && memory_readU8(k + 0xB) == 1 && !me.confirmed)
++	{
++		const bool held = SroMinusHeld();
++		if (!held)
++			s_srkArmed = true;
++		else if (s_srkArmed)
++		{
++			s_srkArmed = false;
++			memory_writeU8(k + 0xA, 1);
++			memory_writeU32(k + 0xC, me.serial + 1);
++			s_srkConfirms++;
++			me = SroPicksMine(k);
++			if (s_srkLines++ < 3000)
++				Log("[sro] 0265 +{:.1f}: Select / Minus in the practice: this PC's player's power-ups CONFIRMED ({})", RbFpSecs(), SroPicksText(me));
++		}
++	}
++	else
++		s_srkArmed = false;
++	if (my != 2)
++		return;
++	const uint64 now = s_rmqClock();
++	std::unique_lock _l7(s_fp7Mu);
++	if (!s_fp7Link || !s_fp7Alive || !RbFp7Together())
++		return;
++	if (Smash4RoomMatch::SrPicksSame(me, s_srkSent) && s_srkSentPid == s_fp7Peer.pid && now - s_srkSentMs < 2000)
++		return;
++	const bool changed = !Smash4RoomMatch::SrPicksSame(me, s_srkSent) || s_srkSentPid != s_fp7Peer.pid;
++	const std::vector<uint8_t> d = Smash4RoomMatch::SrPicksMake(me);
++	if (!s_fp7Link->Send(d.data(), d.size()))
++		return;
++	s_srkSent = me;
++	s_srkSentPid = s_fp7Peer.pid;
++	s_srkSentMs = now;
++	s_srkSends++;
++	if (changed && s_srkLines++ < 3000)
++		Log("[sro] 0265 +{:.1f}: 'K' sent to the room's host (0x{:08x}): {}", RbFpSecs(), s_fp7Peer.pid, SroPicksText(me));
++}
++// (s_fp7Mu held: the link's pump, remote 0's or an extra's) a guest's 'K' (the host keeps it by the guest's pid)
++static void SroOnPicksMsgLocked(const std::vector<uint8>& d, uint32 pid, bool together)
++{
++	Smash4RoomMatch::SrPicks r;
++	if (!Smash4RoomMatch::SrPicksRead(d, r) || !pid || !together)
++	{
++		s_srkBad++;
++		return;
++	}
++	s_srkGot++;
++	auto it = s_srkPeers.find(pid);
++	const bool changed = it == s_srkPeers.end() || !Smash4RoomMatch::SrPicksSame(it->second, r);
++	s_srkPeers[pid] = r;
++	if (changed && s_srkLines++ < 3000)
++		Log("[sro] 0265 +{:.1f}: 'K' from 0x{:08x}: {}", RbFpSecs(), pid, SroPicksText(r));
++}
++// (s_fp7Mu held; the host) a player in the room whose power-up selection is running or not confirmed: true (WHY says who)
++static bool SroPicksPendingLocked(std::string& why)
++{
++	why.clear();
++	const uint32 k = s_sroOn && s_srkOn ? s_srkAt : 0;
++	if (!k || memory_readU32(k + 4) != RB_SRK_CEMU || s_fp7MyState != 1)
++		return false;
++	const Smash4RoomMatch::SrPicks me = SroPicksMine(k);
++	if (me.stage >= 1 && !me.confirmed)
++		why = "this PC's player (" + SroPicksText(me) + ")";
++	for (uint32 pid : SroPicksPeersLocked())
++	{
++		auto it = s_srkPeers.find(pid);
++		if (it == s_srkPeers.end() || it->second.stage == 0 || it->second.confirmed)
++			continue;
++		why += fmt::format("{}0x{:08x}'s player ({})", why.empty() ? "" : "; ", pid, SroPicksText(it->second));
++	}
++	return !why.empty();
++}
++// (s_fp7Mu held; the host's 'S') the room's table: every PC's record by its room slot; ok only when every PC in the room sent one
++static void SroPicksFillLocked(Smash4RoomMatch::Start& st)
++{
++	const uint32 k = s_srkOn ? s_srkAt : 0;
++	if (!k || memory_readU32(k + 4) != RB_SRK_CEMU)
++		return;
++	st.srPkHave = 1;
++	st.srPkOk = 1;
++	memset(st.srPk, 0, sizeof st.srPk);
++	std::vector<Smash4RoomMatch::SrPicks> rs{ SroPicksMine(k) };
++	std::string missing;
++	for (uint32 pid : SroPicksPeersLocked())
++	{
++		auto it = s_srkPeers.find(pid);
++		if (it == s_srkPeers.end())
++			missing += fmt::format(" 0x{:08x}", pid);
++		else
++			rs.push_back(it->second);
++	}
++	uint8 used = 0;
++	for (const Smash4RoomMatch::SrPicks& r : rs)
++	{
++		if (r.slot >= 4 || r.stage == 0)
++			continue;
++		if (used & (1 << r.slot))
++		{
++			missing += fmt::format(" (two records for slot {})", r.slot);
++			continue;
++		}
++		used |= (uint8)(1 << r.slot);
++		uint8* e = st.srPk[r.slot];
++		e[0] = (uint8)((r.stage == 3 && r.n >= 1 ? 1 : 0) | (r.confirmed ? 2 : 0));
++		e[1] = r.n;
++		memcpy(e + 2, r.row, 6);
++		memcpy(e + 8, r.lvl, 6);
++	}
++	if (!missing.empty())
++	{
++		st.srPkOk = 0;
++		memset(st.srPk, 0, sizeof st.srPk);
++	}
++	if (s_srkLines++ < 3000)
++		Log("[sro] 0265 +{:.1f}: 'S''s power-up table: {}", RbFpSecs(), st.srPkOk ? fmt::format("slots 0x{:x} ({} record(s))", used, rs.size()) :
++			"none (no 'K' from" + missing + ": every PC's humans the default set)");
++}
++// RmmEnter9 (the mark set; the game thread): the agreed 'S''s table into sro3, before the cave's P9 (the same bytes on every PC)
++static void SroAtMark(const Smash4RoomMatch::Start& ag)
++{
++	const uint32 k = s_sroOn ? SroPicksFind() : 0;
++	if (!k || memory_readU32(k + 4) != RB_SRK_CEMU)
++		return;
++	s_srkMarks++;
++	const bool ok = ag.srPkHave && ag.srPkOk;
++	std::string t;
++	for (uint32 i = 0; i < 4; i++)
++	{
++		const uint8* e = ag.srPk[i];
++		const uint8 have = ok && (e[0] & 1) ? 1 : 0, conf = ok && (e[0] & 2) ? 1 : 0;
++		memory_writeU8(k + 0x28 + i, have);
++		memory_writeU8(k + 0x2C + i, conf);
++		memory_writeU8(k + 0x30 + 16 * i, have ? (std::min<uint8>)(e[1], 6) : 0);
++		memory_writeU8(k + 0x31 + 16 * i, 0), memory_writeU8(k + 0x32 + 16 * i, 0), memory_writeU8(k + 0x33 + 16 * i, 0);
++		for (int j = 0; j < 6; j++)
++		{
++			memory_writeU8(k + 0x34 + 16 * i + j, have ? e[2 + j] : 0xFF);
++			memory_writeU8(k + 0x3A + 16 * i + j, have ? e[8 + j] : 0);
++		}
++		if (have)
++			t += fmt::format(" slot {}: {} power(s){}", i, e[1], conf ? "" : " (NOT confirmed: the default)");
++	}
++	memory_writeU32(k + 0x24, ag.serial);
++	memory_writeU8(k + 0x23, ok ? 1 : 0);
++	if (ok)
++		s_srkMarkPicks++;
++	const Smash4RoomMatch::SrPicks me = SroPicksMine(k);
++	std::string mine;
++	if (ok && me.slot < 4 && me.stage == 3)
++	{
++		const uint8* e = ag.srPk[me.slot];
++		if (!(e[0] & 1) || e[1] != me.n || memcmp(e + 2, me.row, 6) || memcmp(e + 8, me.lvl, 6))
++			mine = "; WARNING: this PC's own picks aren't the table's (the table's are used: every PC builds the same block)";
++	}
++	s_srkLast = ok ? fmt::format("'S' {}:{}", ag.serial, t.empty() ? std::string(" no picks") : t) : std::string("no table");
++	if (s_srkLines++ < 3000)
++		Log("[sro] 0265 +{:.1f}: the mark: the room's power-up table written ({}{}){}", RbFpSecs(), ok ? "the agreed 'S''s" : ag.srPkHave ?
++			"'S' says not every PC sent its picks: every human the default set" : "no table in 'S' (an older host): every human the default set",
++			t, mine);
++}
++
+ // each lib::net update (0183's RbFp7Frame, the game thread, after ScFrame; no lock held)
+ static void SroFrame()
+ {
+@@ -208,6 +507,7 @@ static void SroFrame()
+ 	SroPut8(sro + 4, room);
+ 	SroPut8(sro + 7, pcs);
+ 	SroPut8(sro + 0xC, room ? (uint8)my : 0);
++	SroPicksFrame(inRoom, room != 0, my);          // 0265
+ 	if (!room || my != 2 || phase == 9)
+ 	{
+ 		if (!room)
+@@ -286,6 +586,10 @@ static void SroSummary(std::ofstream& f)
+ 			"written, the host's choice taken {} time(s) (the last from {}), {} digests", sro, memory_readU8(sro + 5), memory_readU8(sro + 6),
+ 			memory_readU32(sro + 0x14), memory_readU32(sro + 0x18), memory_readU32(sro + 0x1C), s_sroWrites, s_sroAdopted,
+ 			s_sroFrom.empty() ? std::string("-") : s_sroFrom, s_sroDigests)) << "\n";
++	f << "0265 (the online power-up screen): " << (!s_srkOn ? std::string("off (CEMU_SMASH4_SR_ROOM_POWERS=off)") : !s_srkAt ?
++		std::string("no sro3 in this exe (smashrun_online before v4)") : fmt::format("{} confirm(s) by Select / Minus, {} 'K' sent, {} taken "
++		"({} bad), {} start hold(s), {} mark(s) ({} with the room's table; the last: {})", s_srkConfirms, s_srkSends, s_srkGot, s_srkBad,
++		s_rmrSrHolds, s_srkMarks, s_srkMarkPicks, s_srkLast.empty() ? std::string("-") : s_srkLast)) << "\n";
+ 	f << "0264 (a Smash Run room's stage select): " << (!s_sroStageSkip ? std::string("as 0263 (CEMU_SMASH4_SR_ROOM_STAGE=chooser)") :
+ 		fmt::format("{} stage select(s) skipped as Player Random ({} of them under Loser's / Host's Pick)", s_sroStageSkips, s_sroStageChooser))
+ 		<< "\n";
