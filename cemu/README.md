@@ -4,7 +4,7 @@ Rollback netplay for Smash 4 runs in Cemu (docs/rollback-netplay.md). The Cemu c
 as patches against one pinned Cemu commit; you build Cemu yourself.
 
 - Base: `cemu-project/Cemu` commit `29f2f1fae4631e2317977debd9eacd55cc28dd7d` (2026-10-22).
-- Patches, applied in order: every `patches/0*.patch` at the top level, 0101 - 0265 (phase 3's fold, "The folded stack
+- Patches, applied in order: every `patches/0*.patch` at the top level, 0101 - 0267 (phase 3's fold, "The folded stack
   (0101 - 0119)" below, and GekkoNet, "GekkoNet (0120 - 0121)" below, with run 66's fix 0122, run 67's 0123 and run 68's 0124; stage 2's
   two Cemus, "Two Cemus (0125 - 0127)" below, with run 70's fix 0128, run 71's diagnostics 0129, run 72's replay fix 0130 and run 72's
   N4 crash fix 0131, with run 73's fix for its choppy picture, 0132, and run 74's fix for 0132's crash, 0133, and run 75's fix for its choppy tags and effects and its GPU crash, 0134, and run 76's fix for the fighters a frame behind after the 4-frame batches, 0135, and run 77's fix for its rollback rate (both fighters choppy on both sides), 0136, and run 78's input delay from the link (DK still choppy), 0137, and run 79's fixes to it with the N4K A/B (run 72's draw path), 0138, and run 82's lower delay (Orca's rule), the press-to-use probe and a cheaper heap check per rollback, 0139, and run 83's N7A crash fix (a model's per-bone buffers) with the head / face lag probe, 0140, and run 84's head lag measurement with a wait for the faces' palettes after a batch, 0141, and run 85's N9A crash fix (a model's member in the rendering area) with the rendering heap's frees quarantined and the faces measured on the GPU, 0142, and run 87's less delay (the local input taken at the game's read, the other side's late records caught off a side channel, the display path measured), 0143, and run 86's crash family's fix (run 72's draw path by default for host / join, NU's command manager's update nodes retired once, the faces' measurement at the DMA'd block), 0144, and run 88's countdown without lockstep (the start held until a stable round trip and agreed, the auto delay decided there), 0145, and run 89's N13C crash fix (the effect manager's end marker kept off the pending display lists, the GPU's indirect buffers checked, the GPU waits bounded), 0146, and the friend kit for run 91 (two PCs over a VPN: each side's own controller, the results screen confirming only the local player, the hello's exe and mod files check, run 90's bad GPU call cut at its list's end), 0147; 0148 - 0227 each in its own section below; and two optimizations ported from Cemu-Poyo (`AlephZeroChill/Cemu-Poyo`, MPL 2.0, credited in `THIRD_PARTY_NOTICES.txt`): more of a re-run pass's draw side skipped, 0228, and the main loop's loop-top order, 0229; and R229 run 3's fix for Sudden Death's lost effects (0182's net at a session's start skipped when the battle carries on), 0230; and the stutter at a match's start and end with the slow-pass diagnostic, 0231; and a player who leaves never hanging the other PC, 0232; and the game paced at an even 60 a second on any refresh rate, 0233; and Cemu-Poyo's AX hold stall breaker, 0234; and Mii Fighters the same on both PCs in a room's rollback battle, 0235; and Smash 4 forced onto the single-core recompiler, the two PCs' setups compared in the room before any match and a match whose rollback can't run on one PC ended on both, 0236; and the With Friends room for 3 - 4 players, 0237; and the texture table of 4095 (0196's profile picture and 0199's friend heart on a tex_slots exe), 0238; and only this PC's own controller in netplay (every other controller the user set in Cemu set aside for the session, the stand-ins always virtual and never saved), 0239; and Sudden Death in a With Friends room match played on its own netplay session (it was played on each PC alone), 0240; and the modpack and exe update / sharing system (the sync's core and its `smash4_modsync` tool, 0241; the room host's update offered when the room check finds the files differ, applied at a restart, 0242; `docs/modpack-sync.md`); and hot reload of mod files for local testing (its Cemu-free core, 0243; the
@@ -100,6 +100,8 @@ as patches against one pinned Cemu commit; you build Cemu yourself.
 | `patches/0263-smash4-hotreload-netplay-revert.patch` | The user, after 0262's room refused "the game holds 1 file(s) of the hot reload folder that can't be put back for netplay while it runs: data/param/fighter/fighter_param_vl_toonlink.bin (loaded (node ... flags 0xa008 refs 0 locks 0 ...): put back once the game lets go of it)": "Can you make it so all hot reload files are ignored during netplay?" The file was an override the boot overlay gave the game inside `param/`'s packed folder, which the game keeps loaded all run: 0254 waited for it to be let go of, for ever, and had no modpack bytes for a packed file. `Smash4HotReload.cpp`: `AsideWayOf` (a parameter file in place, 0221's three by their node, another kind the game may keep held), `ModpackBytes` (a loose file, or its packed folder's slice, inflated), `RevertForNetplay` (0261's `ReloadParamFile` with the modpack's bytes: the node's copy and every param object parsed from it; a loose unreferenced node then the modpack's entry again, else Cemu serving the modpack's copy at the node's length). `Smash4HotReload.inl`: the pause's plan reads the modpack's bytes and writes the copies off the game's thread; the scene step puts them back before the pause is done (the match mark waits for it); 0261's record cleared, so the resume reads the folder's bytes back at the next reset / set-up. Held only: a layout not the modpack's, a parameter file parsed and no longer loaded, a step after its parse or a refused reader, a loaded file with no modpack bytes on the PC, a file of another kind read this run. `CEMU_SMASH4_HOTRELOAD_NETREVERT=off`: as 0262. Tests: `hotreload_test` TestNetRevert0263, rollback_store_test TestHotReload0263. `docs/hot-reload-research.md` 13 |
 | `patches/0264-smash4-smashrun-room-stage.patch` | (1229d, the coordinator's 1229 Smash Run online note) In a Smash Run room 0195 E (0x021780A8, the friend sequence's confirm) skipped the game's stage-choice call 0x0301B858 under Loser's / Host's Pick (the chooser to the stage select, the others to the waiting stage with "... is choosing the stage"), so the smashrun_online cave's SS (in 0x0301B858, for the call E makes for Player Random) never ran there and the chooser was sent to the stage select. `Smash4SmashRunRoom.inl` `SroStageSkip`: while the cave's words say this PC is in a Smash Run room (sro +0 0x0262, +4 1, +5 on: the host's own, a guest's the host's choice), `Smash4Stages.inl` E makes the game's call on every PC whatever the Stage Choice, as for Player Random, and shows no "Player Random" notice (the run's stage is the field's). `CEMU_SMASH4_SR_ROOM_STAGE` skip / chooser (as 0263). Summary line "0264 (a Smash Run room's stage select)". Test: rollback_store_test TestSmashRunRoom0264 |
 | `patches/0265-smash4-smashrun-room-powers.patch` | (1230a, the user: "When building the powerup selection menu before the run begins, put that before online training and allow each player to test their powerups before they confirm") The online power-up screen, with the exe's smashrun_online v4 (its sro3 at the cave header's +0x20; docs/smashrun-online.md 5e). `Smash4SmashRunRoom.inl`: each room frame the mark (sro3 +4 0x0265: the exe pushes the power-up screen at the friend sequence's phase 7 before the waiting stage's practice, and the practice runs with the picks); in the practice Select / Minus on one of this PC's pads (the stand-in pad left out; a press after a release) confirms (sro3 +0xA); a guest sends its record ('K': slot, stage, confirmed, picks, serial) to the room's host on a change and every 2 s (remote 0 and a room of 3 - 4's extras); the host holds its start machine at the states 5 - 7 (`Hold::SrPicks`, D1) and sends no 'S' while its own or a together guest's selection is running or unconfirmed (a guest without 'K' isn't waited for); its 'S' carries the room's table (tail 0xB9 after 0262's 0xB8: ok, 4 x 16 bytes by room slot; ok 0 when a PC sent no 'K'); at the mark (`RmmEnter9`, before the cave's P9) every PC writes the agreed 'S''s table into sro3 (the cave's room loadout reads only it). `CEMU_SMASH4_SR_ROOM_POWERS` on / off. Summary line "0265 (the online power-up screen)". Test: rollback_store_test TestSmashRunRoom0265 |
+| `patches/0266-smash4-smashrun-room-start.patch` | (1230, the user after 0265's room never started: "we need to press minus instead of Start?", then "make it so Start begins it") In a Smash Run room's practice Start / Plus confirms the power-ups too. `Smash4SmashRunRoom.inl`'s `SroPadStart`, called by VPADRead / KPADRead(Ex) after Cemu's controller fills the status (as 0227's LobbyDelayPad: Cemu's own controllers, the stand-in channel left out), counts Start and Select presses while this PC's player practises unconfirmed (sro3 stage 3, +0xB 1, +0xA 0; the room frame's gate, honoured 500 ms) and clears Start from what the game gets until the confirm and, on that pad, until its release (no pause from that press; confirmed, Start pauses as the game does). 0265's Select / Minus read of the game's pad status stays. The overlay's hint (Cemu's text, `Smash4_SroHint` in `LatteRenderTarget.cpp`): "Press Start to confirm your power-ups", then "Waiting for the other players' power-ups" with the room slots still unconfirmed (the host's 'k' to the guests: version, the slot mask; on a change and every 2 s). The log: the gate's start and its first 5 frames' inputs (the game's pad words, Cemu's reads, the stand-in), each confirm's source, the practice's power-ups (the powers cave's sp, the damage panel's slots) at its start and on a change. `CEMU_SMASH4_SR_ROOM_START` on / off. Summary line "0266 (Start confirms in the practice)". Test: rollback_store_test TestSmashRunRoom0266 |
+| `patches/0267-smash4-smashrun-room-final.patch` | (1230, the user: "The final run doesn't begin online, it just takes both players back to the CSS", "Final battle*") Smash Run online, phase 3: the final battle in a With Friends room (docs/smashrun-online.md 5g). The exe's smashrun_final cave v4 (tools/smashrun_final_room.c, with smashrun_online's FH / FW hooks on the friend sequence's handler and dispatch) keeps the room match in phase 9 when a room run's field ends by time and makes the carried state's key (the drawn final, its draws' state, each runner's fighter and six points, the power-up loadout, the stage list) in its srf_room ('SRF1' v4 +0x24). `Smash4SmashRunFinal.inl`: each room frame the mark (srf_room +4 = 0x0267); a guest's 'Y' {1, the match k, the serial, its key} to the room's host every 500 ms; the host compares its own and every together PC's key: go, or refused (1 the keys differ, 2 a key not in time), 'y' {1, k, the verdict, the reason, its key} to every PC (again for 3 s); a guest: the host's verdict, or refused (3 no verdict in the wait + 5 s), a match not marked refused (4); the verdict / reason into srf_room. Go: the cave sets the final up and runs phase 9 again; the match's second arming seed gives it its own GekkoNet session (RmmSeed n 1, as 0240's Sudden Death), `srfinal=<key>` in its hello (compared at its agreement), the agreement bounded by the wait + 5 s; not started: "The Smash Run final isn't synced: ..." (0200's R1, 0147's results). Refused: no final on any PC, the field back to the room's select, the reason logged. The final's end: its results, then the room's select (the cave gives D and the players back). 0201's S1 compare leaves srf_room out. `CEMU_SMASH4_SR_FINAL` on / off, `CEMU_SMASH4_SR_FINAL_WAIT` (15000 ms). Summary line "0267 (the room's Smash Run final)". Test: rollback_store_test TestSmashRunFinal0267 |
 
 Phase 2's patches (0001 - 0070) are in `patches/phase2-history/` as text: the workflow doesn't apply them; 0101 - 0106 are the same
 tree. Each one's section below stays as its history:
@@ -3929,6 +3931,9 @@ simulation frame) are agreed at the barrier. A desync writes both checksums, the
 | `CEMU_SMASH4_SR_ROOM` | `on` (default), `off` | 0262: the room's Smash Run (the exe's smashrun_online cave told it runs in a room, the host's choice carried in 'P' / 'S', the run's digest, S1's mask); `off`: nothing written, no tail (the cave stays off: the rooms as before 0262) |
 | `CEMU_SMASH4_SR_ROOM_STAGE` | `skip` (default), `chooser` | 0264: in a Smash Run room every PC skips the stage select whatever the Stage Choice (0195 E makes the game's call as for Player Random; no notice); `chooser`: as 0263 (Loser's / Host's Pick's chooser sees the stage select, the others wait with the notice) |
 | `CEMU_SMASH4_SR_ROOM_POWERS` | `on` (default), `off` | 0265: the online power-up screen in a Smash Run room (the selection before the waiting stage's practice, the practice with the picks, Select / Minus confirms, the host waits for every player's confirm, the picks in 'S'); `off`: no Cemu mark, so the exe's v3 flow (no screen, the default sets; CPUs the 3DS's random sets) |
+| `CEMU_SMASH4_SR_ROOM_START` | `on` (default), `off` | 0266: in a Smash Run room's practice Start / Plus confirms the power-ups (the pause it would open kept from the game until then; Select / Minus too) and the overlay shows "Press Start to confirm your power-ups"; `off`: as 0265 (Select / Minus confirms, Start pauses; the hint names Select) |
+| `CEMU_SMASH4_SR_FINAL` | `on` (default), `off` | 0267: the room's Smash Run final (every PC's carried-state key compared before it, its own netplay session); `off`: no mark, the exe's cave refuses every final (the field back to the room's select, as before 0267) |
+| `CEMU_SMASH4_SR_FINAL_WAIT` | ms, 2000 - 60000 (default 15000) | 0267: how long the room's host waits for every guest's key ('Y') before refusing the final; a guest waits this + 5 s for the host's verdict ('y'); the final session's agreement waits at most this + 5 s |
 | `CEMU_SMASH4_MODSYNC_BOOT` | `online` (default), `menu`, `title` | 0250: after that restart, the game skips its title and presses Online on the main menu; `menu`: the main menu with Online selected; `title`: the title as usual |
 | `CEMU_SMASH4_MODSYNC_REJOIN` | `on` (default), `off` | 0250: then, at the Online menu, the host's room is opened on the With Friends list with the game's Join popup (when the host's room still has space); `off`: the Online menu only |
 | `CEMU_SMASH4_HOTRELOAD` | `on` (default), `log`, `off` | 0244: hot reload of mod files for local testing (changed files at a training reset or the next match). On by default: it acts only when a mod file changes on disk, only in local play, and never places its hooks when netplay / rollback is set at the start (`CEMU_SMASH4_NET`, `CEMU_SMASH4_RB`; 0246: a bat's or smash4_rollback.ini's, not the preset's room netplay of normal play); in a room, a room match or a session its safe points do nothing. 0246: every reason it is off in `smash4_hotreload.log` and on screen once. `log`: watches and logs the plan, applies nothing |
@@ -12066,6 +12071,15 @@ judged from R229's restore timings first. (Judged in 0234's section: R229 run 3'
 - Not yet confirmed in game: the pause's timing in a real room's menus, a node the game holds when the room opens, the game reading
   the modpack's bytes after a put-back, a reload after the resume in the same run.
 
+### Build record: 0265 Actions build, in the build repository (Smash Run room power-up picks)
+
+- The build repository's run 52617804088 (workflow_dispatch, to_release; the push run cancelled) succeeded and published
+  prerelease `cemu-build-0265-52617804088` with `cemu-smash4-0265.zip` 37,198,047 bytes (sha1 551636ea...) and
+  `cemu-smash4-friend-kit-0265.zip` 35,719,117 bytes (sha1 01beaf7d...); both test clean, `build-number.txt` 0265,
+  patches-applied.txt ends with 0265; CEMU_SMASH4_SR_ROOM_POWERS read in both Cemu.exe.
+- Not yet confirmed in game: the 'K' records and the host's hold until every player confirmed (Minus in Online Training),
+  the table at the mark giving every PC the same loadouts (needs smashrun_powsel_online_1230a).
+
 ### Build record: 0264 Actions build, in the build repository (a Smash Run room's stage select)
 
 - The build repository's run 52602956337 (workflow_dispatch, to_release; the push run cancelled) succeeded and published
@@ -14549,6 +14563,100 @@ size at +0x24, in the cave's .bss, in the S1 mask: per PC). The exe does the scr
   player isn't confirmed and sends it, with the table, once it is (read back over the room link); two PCs' marks write the same table from the host's
   'S' and the guest's read of its bytes, the guest's changed picks logged and the table used; no table / ok 0; out of
   the room; the summary line). The exe's side: tools/smashrun_online_test.py section 17. Not yet run on two real PCs.
+
+### 0266: Start confirms in the practice (`CEMU_SMASH4_SR_ROOM_START`; the user: "we need to press minus instead of Start?", "make it so Start begins it")
+
+The user's first 0265 room (logs 173824 host, 173905 guest) never started: both players practised with their picks
+(`'K' ... practising, not confirmed`; the host's `HELD at state 5`), and no `CONFIRMED` line on either PC: they pressed
+Start, which paused, not Select / Minus. The next logs (174847 / 174910) confirm by Minus on both PCs and the match
+ran 18286 frames. So 0265's read worked; nothing told the players which button.
+
+- The read: `SroPadStart(kind, channel, plus, minus)` in VPADRead (the GamePad: VPAD_PLUS 0x8, VPAD_MINUS 0x4) and in
+  `_KPADRead` (a Pro Controller's `ex_status.uc` and a Classic's `ex_status.cl`: Plus 0x400, Minus 0x1000; a Wii
+  Remote's core: Plus 0x10, Minus 0x1000), after Cemu's controller filled the status, before any netplay replacement.
+  Only Cemu's own controllers reach it (the room's stand-ins have no device; 0239's set-aside ones are out of Cemu's
+  input manager); the stand-in channel (`s_netStandin`) is left out as in 0265.
+- The gate: each room frame (`SroPicksFrame`) sets it while sro3 says stage 3, +0xB 1, +0xA 0 (the exe's practice with
+  the picks, not confirmed); the read honours it for 500 ms (no room frames: the game's Start again). While it is on,
+  a read with Start (or Select) after one without it on that pad is a press; the room frame takes the presses and
+  confirms (sro3 +0xA 1, the serial + 1, as 0265). Presses before the gate's first frame are dropped (a START still
+  held from the power-up screen is not a press until released).
+- The pause: while the gate is on, Start is cleared from the status the game gets (hold, trig, release); after the
+  confirm it stays cleared on that pad until released (at most 3 s after the gate), so that press opens no pause.
+  Then Start pauses as the game does: the pause menu's "back to the character select" works, and the fighter's
+  confirm makes the selection due again with the confirm reset (the exe's confirm_step), as in 0265. Before the
+  confirm the pause can't be opened (Start confirms first).
+- Select / Minus: 0265's read of the game's pad status stays, and Cemu's read counts it too (the game still sees it).
+- The overlay's hint (Cemu's own text, not the game's; a box at the top centre of the TV picture in the delay box's
+  style): "Press Start to confirm your power-ups" (`off`: "Press Select (-) to confirm your power-ups") while
+  unconfirmed; once confirmed, "Waiting for the other players' power-ups", followed by the room slots still
+  unconfirmed (": P2") when known, until the practice ends (sro3 +0xB cleared at the run's P9). The host knows every
+  record; it sends each guest 'k' (3 bytes: 'k', version 1, the mask of room slots it waits for) on a change and every
+  2 s; a guest names them from a 'k' younger than 5 s. A 0265 guest counts 'k' among its bad messages.
+- Log: `[sro] 0266: Start in the practice: ...` at the settings' read; `this PC's player practises with power-ups not
+  confirmed (...)` at the gate's start, then `the practice's frame N of the confirm's inputs: the game's pads (valid):
+  pad 2 held 0x...; Cemu's reads: kpad0 (N reads, Start held); the stand-in ...` for 5 frames; `Start / Plus in the
+  practice (kpad0, Cemu's read; kept from the game): ... CONFIRMED (...)` or 0265's Select / Minus line with its source;
+  `the overlay's hint: "..."`; `'k' to N PC(s): the host waits for P2's power-ups` / `'k' from the room's host: ...`;
+  `the practice's power-ups: the powers cave: on 2 (...), battles, frames; entry 0: N slot(s) [row x uses], the pick, used,
+  refused, the last use; the damage panel 0x...: slot 0 entry 0 shown / HIDDEN (fade)` at the practice's start and on
+  a change (each second). Summary line `0266 (Start confirms in the practice): on; N practice(s) unconfirmed, N press(es)
+  seen, confirms: N by Start / Plus, N by Select / Minus (Cemu's read), N by Select / Minus (the game's pad status); N
+  Start read(s) kept from the game; 'k' N sent, N taken`.
+- Rollback-safe: only the practice (not on the rollback session) and the release of a press held into a battle (at most
+  3 s; the read is this PC's own, recorded as the game got it); nothing in the game's memory but sro3's confirm.
+- Test: rollback_store_test TestSmashRunRoom0266 (the setting; the logs' state, slot 1 practising unconfirmed with
+  [07/4 21/1 25/4]: with 0265's behaviour Start reaches the game and nothing confirms, with 0266 it confirms, is kept
+  from the game while held, then pauses; a Start held from before; Select / Minus through Cemu's read; the GamePad's
+  Start; the stand-in channel; the gate's lapse; not in the practice / out of the room; the hint unconfirmed, waiting
+  with and without the host's 'k' (and 'k' through the link's pump, bad ones refused); the host as the 173824 log
+  (held for both players, its Start confirms its own, its 'k' names P2, then nothing pending); the practice's
+  power-ups and the damage panel logged; the summary line). Not yet run on two real PCs.
+
+### 0267: the Smash Run final in a room (`CEMU_SMASH4_SR_FINAL`; the user: "The final run doesn't begin online, it just takes both players back to the CSS")
+
+In a room the field is the friend sequence's battle: the offline final's trigger (smashrun_final's SS, MeleeLocal's
+state 3) never ran, and the field's "no results" at its end by time went to the handler's after-battle and the
+room's select. The exe's 1230a side (smashrun_final v4, docs/smashrun-online.md 5g): the final drawn at the field's
+first frame from the battle's synced generator; at the field's end by time the handler's result-1 path (FH 0x0217889C)
+makes the carried state's key and keeps phase 9; the dispatch's phase-9 case (FW 0x02179AC0) waits for Cemu's
+verdict, then sets the final up and runs phase 9 again (go) or takes the game's after-battle (refused).
+
+- `Smash4SmashRunFinal.inl`: `SrfFind` (the cave's header 'SRF1' at 0x04CC4000, v4 +0x24 &srf_room; an older exe: one
+  log line, no final offered); `SrfFrame` (each lib::net update after SroFrame): the mark at srf_room +4 (0x0267 in a
+  room, with `on`); on stage 1 with a new serial the attempt (the room match's k, this PC's key from +0x10 / +0x14);
+  a guest's 'Y' (18 bytes: 'Y', 1, k, serial, key lo, key hi) to the room's host every 500 ms; the host's records by
+  pid (`SrfOnMsgLocked`, from the room link's pump and from an extra's 'Y' in `Smash4RoomN.inl`); the host's verdict
+  over its own key and each together PC's (remote 0, the extras): go, or refused 1 (a key differs: both keys logged)
+  or 2 (no 'Y' in the wait: who is missing); 'y' (16 bytes: 'y', 1, k, verdict, reason, the host's key) to every PC
+  (s_fp7Link and `RrSendXLocked`), again every 500 ms for 3 s; a guest takes the host's 'y' of this match (a go with
+  another key: refused 1), none in the wait + 5 s: refused 3; the match not marked: refused 4. The verdict at +0xC,
+  the reason at +0x18 (written in the room's frame, never in a battle frame).
+- The final's session: `SrfSessionCfg` (RbNetBoundary, after RbSdSessionCfg) when the go was for this match and the
+  match's arming seed is its second (`s_rmmArms` 2: RmmSeed n 1's own seed, 0240's way): `srfinal=<key hi><key lo>`
+  in the hello (a compared key: a PC whose key isn't the same is refused at the agreement), the agreement bounded by
+  the wait + 5 s. `SrfNotStarted` (from RbSdNotStarted's top): the notice "The Smash Run final isn't synced: <why>"
+  (RbRfRefusedWords), 0200's R1 (`RfrNote`), 0147's results (`RbRresArm`); `SrfNetEnded` (RbSdNetEnded's top): its
+  line. `SrfS1Mask` (0201's S1 compare): srf_room's words left out (this PC's mark and verdict).
+- Log: `[srf] 0267: the room's Smash Run final: on (...)` at the settings' read; `the final cave's srf_room at 0x...`;
+  `the room match K's field is over (time up): the final pending (attempt N), this PC's key ...`; `'Y' sent to the
+  room's host` / `'Y' from 0x...: the match K's final, its key ...`; `'y' from the room's host: the match K's final GO /
+  REFUSED: <reason>`; `the room match K's Smash Run final: GO: every PC's carried state the same (...)` or `REFUSED:
+  <reason> (...): no final; every PC back to the room's select`; `its own netplay session (det session N, ...):
+  "srfinal=..." in its hello`; `its netplay session ... ended at frame N`; `the room's Smash Run final is over`.
+  Summary line `0267 (the room's Smash Run final): srf_room 0x...: finals N, refused N, ended N (the cave's); here: go N,
+  refused N, sessions N (not started N), ends N; 'Y' / 'y' sent N, taken N (bad N); the wait N ms; the last: ...`.
+- Rollback-safe: Cemu writes srf_room only in the room's frames between battles; the final's draw and set-up are the
+  exe's from synced state; the final is a GekkoNet session of its own (its frame count, delay and checksums from its
+  first frame), as 0240's Sudden Death.
+- Test: rollback_store_test TestSmashRunFinal0267 (the settings; the header v4 / v3; off: no mark; a guest: the mark,
+  'Y' with its key, again after 500 ms, another match's 'y' not taken, the host's go (the verdict 1), the cave's
+  stage 2 / 3, the final's session (the field's arming seed: none; the second: `srfinal=` in the hello, the wait
+  9 s for a 4 s setting), the notice's words, its end, the final's end logged; the host's refusal, a go with another key,
+  no 'y' in time, not marked; the host: its own key and the guest's 'Y' (junk, not together and another match's not
+  taken): go and 'y' (resent, then not after 3 s), a key that differs, none in time, a guest gone not waited for; not
+  started; the S1 mask merged; the summary line; out of the room: no mark). The exe's side: tools/smashrun_final_test.py
+  3g, tools/smashrun_online_test.py 18. Not yet run on two real PCs.
 
 ## Updating the base
 

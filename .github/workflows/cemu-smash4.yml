@@ -263,6 +263,18 @@ jobs:
                         b"a player's Smash Run power-ups aren't confirmed yet (0265: Select / Minus in the waiting stage)"):
                   assert s in b, s.decode() + " isn't in Cemu_release.exe"
               print("Cemu_release.exe: the online power-up screen (0265) is in")
+          # 0266: Start / Plus confirms the power-ups in the practice (its pause kept from the game until then), the overlay's hint
+          if int(last) >= 266:
+              for s in (b"CEMU_SMASH4_SR_ROOM_START", b"0266 (Start confirms in the practice): ",
+                        b"Press Start to confirm your power-ups", b"Waiting for the other players' power-ups"):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              print("Cemu_release.exe: Start confirms the power-ups in the practice (0266) is in")
+          # 0267: the Smash Run final in a room (every PC's carried-state key agreed, its own netplay session)
+          if int(last) >= 267:
+              for s in (b"CEMU_SMASH4_SR_FINAL", b"0267 (the room's Smash Run final): ",
+                        b"The Smash Run final isn't synced: "):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              print("Cemu_release.exe: the Smash Run final in a room (0267) is in")
           PY
 
       - name: Package

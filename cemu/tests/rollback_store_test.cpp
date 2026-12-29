@@ -229,6 +229,17 @@
 // no 'S' at the states 7 / 8 while one is pending, then 'S' with the table over the room link;
 // two PCs' marks write the same sro3 table from the host's 'S' and the guest's read of its bytes; no table / ok 0; out of the room; the
 // summary line).
+// 0266: Start confirms in the practice (TestSmashRunRoom0266: CEMU_SMASH4_SR_ROOM_START; the user's logs' state (practising, not
+// confirmed): Start with 0265's behaviour doesn't confirm (the game pauses), with 0266 it confirms and is kept from the game until released,
+// then pauses; a Start held from before not a press; Select / Minus through Cemu's read; the GamePad's; the stand-in channel left out; the
+// gate's lapse; the overlay's hint (unconfirmed, waiting, with the host's 'k' and without); the host's 'k' (its slots, read back); the
+// practice's power-ups and damage panel logged; the summary line).
+// 0267: the room's Smash Run final (TestSmashRunFinal0267: CEMU_SMASH4_SR_FINAL / _WAIT; the cave's header v4 and srf_room; off: no mark;
+// a guest's 'Y' (its key, again every 500 ms) and the host's 'y' of this match: go writes the verdict 1; the host's refusal, a go with
+// another key, no 'y' in the wait + 5 s and a match not marked refused; the host: every guest's 'Y' the same key: go and 'y' to every PC
+// (again for 3 s), a key that differs or none in the wait refused; junk / not together / another match's messages not taken; the final's
+// session (the match's second arming seed): "srfinal=" in its hello, the agreement bounded, its notice's words, its end; the final's end
+// back to the room; not started; the S1 mask; the summary line).
 // Build and run against a Cemu tree with patches 0101-0236 applied (cemu/patches/0*.patch): cemu/tests/run_rollback_store_test.sh CEMU_TREE FMT_INCLUDE
 #include "Cafe/Smash4/Smash4Probe.cpp"
 #include "Cafe/Smash4/Smash4NetName.cpp"             // 0183: the player name setting
@@ -42922,6 +42933,728 @@ static void TestSmashRunRoom0265()
 }
 #endif
 
+#ifdef SMASH4_SR_ROOM_0266
+// 0266: Start / Plus confirms in the practice, the pause kept from the game until then; the overlay's hint; the host's 'k' (TestSmashRunRoom0266)
+static void TestSmashRunRoom0266()
+{
+	using namespace Smash4RoomMatch;
+	const std::string lp = ActiveSettings::GetUserDataPath("rbtest_0266_srs.log").string();
+	if (s_log.is_open())
+		s_log.close();
+	s_log.open(lp, std::ios::trunc);
+	auto logText = [&] {
+		s_log.flush();
+		std::ifstream f(lp);
+		return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+	};
+	auto has = [&](const std::string& what) { return logText().find(what) != std::string::npos; };
+	// A. the setting
+	unsetenv("CEMU_SMASH4_SR_ROOM_START");
+	SroReadSettings();
+	CHECK(s_srsOn && has("[sro] 0266: Start in the practice: confirms the power-ups"));
+	setenv("CEMU_SMASH4_SR_ROOM_START", "off", 1);
+	SroReadSettings();
+	CHECK(!s_srsOn && has("CEMU_SMASH4_SR_ROOM_START=off: Select / Minus confirms, Start pauses"));
+	setenv("CEMU_SMASH4_SR_ROOM_START", "maybe", 1);
+	SroReadSettings();
+	CHECK(s_srsOn && has("CEMU_SMASH4_SR_ROOM_START=maybe: not on / off; on"));
+	unsetenv("CEMU_SMASH4_SR_ROOM_START");
+	unsetenv("CEMU_SMASH4_SR_ROOM_POWERS");
+	SroReadSettings();
+	// the cave (as 0265's test: header v4, sro3)
+	const uint32 head = RB_SRO_HEAD, sro = 0x04E44DE0, sro3 = 0x04E44E5C, dg = 0x04E44C90, mk = 0x04E44D10;
+	for (uint32 a = head; a < head + 0x1000; a += 4)
+		memory_writeU32(a, 0);
+	memory_writeU32(head, RB_SRO_MAGIC);
+	memory_writeU32(head + 4, 4);
+	memory_writeU32(head + 8, sro);
+	memory_writeU32(head + 0xC, dg);
+	memory_writeU32(head + 0x10, 1);
+	memory_writeU32(head + 0x14, mk);
+	memory_writeU32(head + 0x18, 1);
+	memory_writeU32(head + 0x1C, RB_SRO_SIZE);
+	memory_writeU32(head + 0x20, sro3);
+	memory_writeU32(head + 0x24, RB_SRK_SIZE);
+	memory_writeU32(dg, sro + 5), memory_writeU32(dg + 4, 2);
+	memory_writeU32(mk, sro), memory_writeU32(mk + 4, 5);
+	s_sroAt = 0, s_srkAt = 0;
+	CHECK(SroFind() == sro && SroPicksFind() == sro3);
+	// the guest's record as the user's 173905 log has it: slot 1, practising, not confirmed, 3 power(s) [07/4 21/1 25/4]
+	auto mine = [&](uint8 slot, uint8 stage, uint8 conf, uint8 train, uint32 serial) {
+		static const uint8 rows[3] = { 0x07, 0x21, 0x25 }, lvls[3] = { 3, 0, 3 };
+		memory_writeU32(sro3, RB_SRK_MAGIC);
+		memory_writeU8(sro3 + 8, slot);
+		memory_writeU8(sro3 + 9, stage);
+		memory_writeU8(sro3 + 0xA, conf);
+		memory_writeU8(sro3 + 0xB, train);
+		memory_writeU32(sro3 + 0xC, serial);
+		memory_writeU8(sro3 + 0x10, 3);
+		for (int i = 0; i < 6; i++)
+			memory_writeU8(sro3 + 0x14 + i, i < 3 ? rows[i] : 0xFF), memory_writeU8(sro3 + 0x1A + i, i < 3 ? lvls[i] : 0);
+	};
+	const bool on6 = s_fp6On, room6 = s_fp6Room, alive7 = s_fp7Alive;
+	const uint32 phase6 = s_fp6Phase, my7 = s_fp7MyState, pid6 = s_fp6Pid, host7 = s_fp7RoomHost;
+	const RbFp7Peer peer0 = s_fp7Peer;
+	const uint32 nrp = memory_readU32(RB_FP_NETROOM_PTR);
+	memory_writeU32(RB_FP_NETROOM_PTR, 0);
+	const uint32 host = 0x7E247FD9, guest = 0x7E712024;            // (the user's two stations)
+	{
+		std::unique_lock _l(s_fpMutex);
+		s_fp6On = s_fp6Room = true;
+		s_fp6Phase = 7;
+	}
+	auto asGuest = [&] {
+		std::unique_lock _l7(s_fp7Mu);
+		s_fp6Pid = guest;
+		s_fp7MyState = 2;
+		s_fp7RoomHost = host;
+		s_fp7Alive = true;
+		s_fp7Peer.hello = true;
+		s_fp7Peer.pid = host;
+		s_fp7Peer.state = 1;
+		s_fp7Peer.roomHost = 0;
+	};
+	auto asHost = [&] {
+		std::unique_lock _l7(s_fp7Mu);
+		s_fp6Pid = host;
+		s_fp7MyState = 1;
+		s_fp7RoomHost = host;
+		s_fp7Alive = true;
+		s_fp7Peer.hello = true;
+		s_fp7Peer.pid = guest;
+		s_fp7Peer.state = 2;
+		s_fp7Peer.roomHost = host;
+	};
+	s_rmqClock = [] { return s_rmqTestNow; };
+	s_srsClock = [] { return s_rmqTestNow; };
+	s_rmqTestNow = 50000;
+	auto o = std::make_unique<Fp7Other>(host, "HOST", 0xC7C8);
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		s_fp7Link = std::make_unique<Smash4Net::RoomLink>(o->mine, Smash4Net::Mux::CH_ROOM, 0xA7A8);
+	}
+	auto pump = [&] {
+		for (int i = 0; i < 4; i++)
+		{
+			s_fp7TestNow += 20;
+			{
+				std::unique_lock _l7(s_fp7Mu);
+				s_fp7Link->Tick(s_fp7TestNow);
+			}
+			o->link->Tick(s_fp7TestNow);
+			o->Take();
+		}
+	};
+	auto last = [&](char t) {
+		std::vector<uint8> r;
+		for (const auto& d : o->raw)
+			if (!d.empty() && d[0] == (uint8)t)
+				r = d;
+		return r;
+	};
+	// the game's pads as 0265 reads them: the Pro Controller on kpad0 (pad index 2); nothing held
+	const uint32 pads = RB_SRK_PADS, wrap = 0x10F40000, stat = 0x10F40100;
+	uint32 pads0[RB_SRK_NPADS];
+	for (uint32 p = 0; p < RB_SRK_NPADS; p++)
+		pads0[p] = memory_readU32(pads + 4 * p), memory_writeU32(pads + 4 * p, 0);
+	memory_writeU32(pads + 4 * 2, wrap), memory_writeU32(wrap + 8, stat), memory_writeU8(stat + 0x87, 1), memory_writeU32(stat, 0);
+	const Smash4Net::PadId standin0 = s_netStandin;
+	s_netStandin = Smash4Net::PadId{ Smash4Net::PAD_KPAD, 1 };     // the room's stand-in (the user's log: kpad1, pad index 3)
+	auto frame = [&](uint64 ms = 16) {
+		s_rmqTestNow += ms;
+		SroFrame();
+	};
+	auto hint = [&] {
+		std::string t;
+		return SroHintView(t) ? t : std::string("-");
+	};
+	asGuest();
+	// B. the bug (0265, as the user's 173824 / 173905 logs): practising, not confirmed; Start / Plus pressed: the game pauses (its pad
+	// status shows Plus 0x10000, not Minus) and nothing confirms
+	s_srsOn = false;                                               // (CEMU_SMASH4_SR_ROOM_START=off: 0265's behaviour)
+	mine(1, 3, 0, 1, 4);
+	frame();
+	CHECK(!SroPadStart(1, 0, false, false));
+	frame();
+	CHECK(!SroPadStart(1, 0, true, false));                        // Start reaches the game (its pause)
+	memory_writeU32(stat, 0x10000);                                // (the game's pad builder: Pro PLUS 0x400 -> 0x10000)
+	frame();
+	frame();
+	CHECK(memory_readU8(sro3 + 0xA) == 0 && has("'K' sent to the room's host (0x7e247fd9): slot 1, practising, not confirmed, 3 power(s) "
+		"[07/4 21/1 25/4]") && hint() == "Press Select (-) to confirm your power-ups");
+	CHECK(!SroPadStart(1, 0, false, false));
+	memory_writeU32(stat, 0);
+	frame();
+	// C. 0266: Start confirms; that press never reaches the game; held: still kept from it until released; then Start pauses again
+	mine(1, 3, 0, 0, 4);                                           // (the practice again, now with 0266's Start)
+	frame();
+	s_srsOn = true;
+	mine(1, 3, 0, 1, 4);
+	frame();
+	CHECK(hint() == "Press Start to confirm your power-ups" && has("this PC's player practises with power-ups not confirmed (slot 1, practising, "
+		"not confirmed, 3 power(s) [07/4 21/1 25/4]; train 1): Start / Plus (kept from the game: no pause until then) or Select / Minus confirms"));
+	CHECK(has("the practice's frame 1 of the confirm's inputs: the game's pads (valid): pad 2 held 0x0; Cemu's reads: kpad0 (") &&
+		has("the stand-in kpad1 (pad index 3)"));
+	CHECK(!SroPadStart(1, 1, true, false));                        // the stand-in channel: not counted, not kept
+	frame();
+	CHECK(memory_readU8(sro3 + 0xA) == 0);
+	CHECK(SroPadStart(1, 0, true, false));                         // the press: kept from the game
+	CHECK(SroPadStart(1, 0, true, false));                         // (a second read the same frame: still kept, not a second press)
+	frame();
+	pump();
+	CHECK(memory_readU8(sro3 + 0xA) == 1 && memory_readU32(sro3 + 0xC) == 5 && s_srsStartConfirms == 1 &&
+		has("Start / Plus in the practice (kpad0, Cemu's read; kept from the game): this PC's player's power-ups CONFIRMED (slot 1, practising, "
+		"confirmed, 3 power(s) [07/4 21/1 25/4])"));
+	SrPicks r;
+	{
+		const std::vector<uint8> k = last('K');
+		CHECK(SrPicksRead(k, r) && r.slot == 1 && r.stage == 3 && r.confirmed == 1 && r.serial == 5);
+	}
+	frame();
+	CHECK(SroPadStart(1, 0, true, false));                         // still held after the confirm: kept until released
+	frame();
+	CHECK(SroPadStart(1, 0, true, false));
+	CHECK(!SroPadStart(1, 0, false, false));
+	frame();
+	CHECK(!SroPadStart(1, 0, true, false));                        // confirmed: Start pauses as the game does
+	CHECK(!SroPadStart(1, 0, false, false));
+	// the hint once confirmed: the guest without the host's 'k', then with it (its own slot left out)
+	CHECK(hint() == "Waiting for the other players' power-ups");
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		SroOnPendMsgLocked(std::vector<uint8>{ 'k', 1, 0x3 });     // the host waits for P1 (its own) and P2 (this one's, not seen yet)
+		const uint32 bad0 = s_srkBad;
+		SroOnPendMsgLocked(std::vector<uint8>{ 'k', 9, 0x3 });
+		SroOnPendMsgLocked(std::vector<uint8>{ 'k', 1 });
+		CHECK(s_srkBad == bad0 + 2);
+	}
+	frame();
+	CHECK(hint() == "Waiting for the other players' power-ups: P1" && has("'k' from the room's host: it waits for P1, P2's power-ups"));
+	{
+		const std::vector<uint8_t> d{ 'k', 1, 0 };                 // through the link's pump (remote 0: the host)
+		CHECK(o->link->Send(d.data(), d.size()));
+		pump();
+		RbFp7Pump(s_fp7TestNow);
+	}
+	frame();
+	CHECK(hint() == "Waiting for the other players' power-ups" && s_srsPendTaken >= 2);
+	s_rmqTestNow += RB_SRS_PEND_MS + 100;                         // (an old 'k': unknown again)
+	frame();
+	CHECK(hint() == "Waiting for the other players' power-ups");
+	// held from before the practice (the screen's START): not a press until released; Select / Minus (Cemu's read) confirms too, the
+	// game sees it; the GamePad's Start (VPAD) as a Pro Controller's
+	mine(1, 3, 0, 1, 6);
+	CHECK(SroPadStart(0, 0, true, false) == false);                // (before the gate's frame: the game's)
+	frame();
+	CHECK(SroPadStart(0, 0, true, false));                         // the gate: kept from the game, but held since before: no press
+	frame();
+	CHECK(memory_readU8(sro3 + 0xA) == 0);
+	CHECK(!SroPadStart(0, 0, false, false));
+	frame();
+	CHECK(!SroPadStart(1, 0, false, true));                        // Select / Minus: the game sees it (harmless), it confirms
+	frame();
+	CHECK(memory_readU8(sro3 + 0xA) == 1 && s_srsMinusConfirms == 1 && has("Select / Minus in the practice: this PC's player's power-ups CONFIRMED "
+		"(slot 1, practising, confirmed, 3 power(s) [07/4 21/1 25/4]) (0266: Cemu's read of kpad0)"));
+	CHECK(!SroPadStart(1, 0, false, false));
+	mine(1, 3, 0, 1, 8);
+	frame();
+	frame();
+	CHECK(SroPadStart(0, 0, true, false));                         // the GamePad's Start
+	frame();
+	CHECK(memory_readU8(sro3 + 0xA) == 1 && s_srsStartConfirms == 2 && has("Start / Plus in the practice (vpad0, Cemu's read"));
+	CHECK(SroPadStart(0, 0, true, false) && !SroPadStart(0, 0, false, false));
+	// the gate lapses without room frames (the room's flow gone): Start is the game's again
+	mine(1, 3, 0, 1, 9);
+	frame();
+	s_rmqTestNow += RB_SRS_GATE_MS + 50;
+	CHECK(!SroPadStart(1, 0, true, false) && !SroPadStart(1, 0, false, false));
+	frame();
+	// not in the practice (train 0, another stage, out of the room): Start is the game's, no hint
+	mine(1, 3, 0, 0, 9);
+	frame();
+	CHECK(!SroPadStart(1, 0, true, false) && hint() == "-" && memory_readU8(sro3 + 0xA) == 0);
+	CHECK(!SroPadStart(1, 0, false, false));
+	mine(1, 2, 0, 1, 9);
+	frame();
+	CHECK(!SroPadStart(1, 0, true, false) && hint() == "-");
+	CHECK(!SroPadStart(1, 0, false, false));
+	// D. the host as the user's 173824 log: its own player practising unconfirmed, the guest's 'K' practising unconfirmed: the start held;
+	// the host's Start confirms its own; the 'k' it sends names the guest's slot; the guest's confirmed 'K': nothing pending (the start)
+	asHost();
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		s_srkPeers.clear();
+		SrPicks g;
+		g.slot = 1, g.stage = 3, g.n = 3, g.serial = 4;
+		g.row[0] = 0x07, g.row[1] = 0x21, g.row[2] = 0x25, g.lvl[0] = 3, g.lvl[2] = 3;
+		SroOnPicksMsgLocked(SrPicksMake(g), guest, true);
+	}
+	mine(0, 3, 0, 1, 3);
+	o->raw.clear();
+	frame();
+	pump();
+	std::string why;
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		CHECK(SroPicksPendingLocked(why) && why.find("this PC's player (slot 0, practising, not confirmed") != std::string::npos &&
+			why.find("0x7e712024's player (slot 1, practising, not confirmed, 3 power(s) [07/4 21/1 25/4])") != std::string::npos);
+	}
+	{
+		const std::vector<uint8> k = last('k');
+		CHECK(k.size() == 3 && k[1] == 1 && k[2] == 0x3 && has("'k' to 1 PC(s): the host waits for P1, P2's power-ups"));
+	}
+	CHECK(hint() == "Press Start to confirm your power-ups");
+	CHECK(SroPadStart(1, 0, true, false));
+	frame();
+	pump();
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		CHECK(memory_readU8(sro3 + 0xA) == 1 && SroPicksPendingLocked(why) && why.find("this PC's player") == std::string::npos);
+	}
+	CHECK(hint() == "Waiting for the other players' power-ups: P2");
+	{
+		const std::vector<uint8> k = last('k');
+		CHECK(k.size() == 3 && k[2] == 0x2);
+	}
+	CHECK(!SroPadStart(1, 0, false, false));
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		SrPicks g;
+		g.slot = 1, g.stage = 3, g.confirmed = 1, g.n = 3, g.serial = 5;
+		g.row[0] = 0x07, g.row[1] = 0x21, g.row[2] = 0x25, g.lvl[0] = 3, g.lvl[2] = 3;
+		SroOnPicksMsgLocked(SrPicksMake(g), guest, true);
+		CHECK(!SroPicksPendingLocked(why));                        // every player confirmed: the start goes on (0265's hold released)
+	}
+	o->raw.clear();
+	frame();
+	pump();
+	{
+		const std::vector<uint8> k = last('k');
+		CHECK(k.size() == 3 && k[2] == 0 && hint() == "Waiting for the other players' power-ups" && has("the host waits for no one's power-ups"));
+	}
+	// E. the practice's power-ups (the powers cave's sp) and the damage panel, logged at the practice's start and on a change
+	constexpr uint32 SRP = 0x04CB8000, spA = 0x04CBEA18, p0 = 0x04CBEA34, rowsA = 0x04CBF04C;
+	std::vector<uint32> keep(0x2000);
+	for (uint32 i = 0; i < keep.size(); i++)
+		keep[i] = memory_readU32(SRP + 4 * i);
+	memory_writeU32(SRP, 0x53525031), memory_writeU32(SRP + 4, 5), memory_writeU32(SRP + 8, spA), memory_writeU32(SRP + 0xC, p0);
+	memory_writeU32(SRP + 0x10, 0x7C), memory_writeU32(SRP + 0x14, 6), memory_writeU32(SRP + 0x30, rowsA), memory_writeU32(SRP + 0x38, 7);
+	memory_writeU32(spA, 0x53525031), memory_writeU32(spA + 4, 2), memory_writeU32(spA + 8, 1), memory_writeU32(spA + 0xC, 120);
+	const uint8 r5[5] = { 0x1C, 0x1D, 0x09, 0x0A, 0x11 }, u5[5] = { 1, 1, 2, 3, 1 };
+	for (int i = 0; i < 5; i++)
+		memory_writeU8(rowsA + i, r5[i]), memory_writeU8(p0 + i, u5[i]);
+	memory_writeU8(p0 + 6, 1), memory_writeU8(p0 + 7, 5);
+	memory_writeU32(p0 + 0x24, 1), memory_writeU32(p0 + 0x28, 1), memory_writeU32(p0 + 0x30, 1u | 2u << 8 | 0x134u << 16);
+	const uint32 mgr0 = memory_readU32(0x1033BCB4), mgr = 0x10F50000, panel = 0x10F60000;
+	memory_writeU32(0x1033BCB4, mgr);
+	memory_writeU32(mgr + 0x754, panel);
+	for (uint32 i = 0; i < 8; i++)
+		memory_writeU16(panel + 0xC0 + 0x30C0 * i + 8, 2);
+	memory_writeU16(panel + 0xC0, 0), memory_writeU16(panel + 0xC0 + 8, 0);
+	memory_writeU32(panel + 0xC0 + 0x5C, 0x10F90000), memory_writeU32(0x10F90000 + 0xE8, 0x4000);
+	memory_writeU32(panel + 0xC0 + 0x250, std::bit_cast<uint32>(1.0f));
+	mine(0, 3, 0, 1, 7);
+	frame(1100);
+	CHECK(has("the practice's power-ups: the powers cave: on 2 (2: the practice's), battles 1, frames 120; entry 0: 5 slot(s) [1cx1 1dx1 09x2 0ax3 "
+		"11x1] (row x uses), the pick 1, used 1, refused 1, the last: slot 1 kind 0x134 result 2; the damage panel 0x10f60000: slot 0 entry 0 "
+		"shown (fade 1.00)"));
+	memory_writeU32(0x10F90000 + 0xE8, 0);
+	frame(1100);
+	CHECK(has("slot 0 entry 0 HIDDEN (fade 1.00)"));
+	memory_writeU32(0x1033BCB4, mgr0);
+	for (uint32 i = 0; i < keep.size(); i++)
+		memory_writeU32(SRP + 4 * i, keep[i]);
+	// F. out of the room: no gate, no hint; the summary line
+	{
+		std::unique_lock _l(s_fpMutex);
+		s_fp6Room = false;
+	}
+	frame();
+	CHECK(!SroPadStart(1, 0, true, false) && hint() == "-");
+	CHECK(!SroPadStart(1, 0, false, false));
+	{
+		const std::string sp = ActiveSettings::GetUserDataPath("rbtest_0266_summary.txt").string();
+		{
+			std::ofstream f(sp, std::ios::trunc);
+			SroSummary(f);
+		}
+		std::ifstream f(sp);
+		const std::string t((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+		CHECK(t.find("0266 (Start confirms in the practice): on; ") != std::string::npos && t.find("confirms: 3 by Start / Plus, 1 by Select / "
+			"Minus (Cemu's read)") != std::string::npos);
+	}
+	// restored
+	for (uint32 p = 0; p < RB_SRK_NPADS; p++)
+		memory_writeU32(pads + 4 * p, pads0[p]);
+	s_netStandin = standin0;
+	s_rmqClock = RmqNowMs;
+	s_srsClock = [] {
+		return (uint64)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	};
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		s_fp7Link.reset();
+		s_fp7Peer = peer0;
+		s_fp7MyState = my7, s_fp6Pid = pid6, s_fp7RoomHost = host7, s_fp7Alive = alive7;
+		s_srkPeers.clear();
+	}
+	{
+		std::unique_lock _l(s_fpMutex);
+		s_fp6On = on6, s_fp6Room = room6, s_fp6Phase = phase6;
+	}
+	memory_writeU32(RB_FP_NETROOM_PTR, nrp);
+	for (uint32 a = head; a < head + 0x1000; a += 4)
+		memory_writeU32(a, 0);
+	s_sroAt = 0, s_srkAt = 0;
+	s_srkSent = SrPicks();
+	s_srkSentPid = 0;
+	s_log.close();
+	printf("0266: Start confirms in the practice (the bug's state: no confirm before, a confirm after; the press kept from the game until "
+		"released, then the pause; Select / Minus and the GamePad too; the stand-in left out; the gate's lapse); the hint and the host's 'k'; "
+		"the practice's power-ups and panel logged; the summary)\n");
+}
+#endif
+
+#ifdef SMASH4_SR_FINAL_0267
+// 0267: the room's Smash Run final: the key's agreement before it, its own session (TestSmashRunFinal0267)
+static void TestSmashRunFinal0267()
+{
+	using namespace Smash4RoomMatch;
+	const std::string lp = ActiveSettings::GetUserDataPath("rbtest_0267_srf.log").string();
+	if (s_log.is_open())
+		s_log.close();
+	s_log.open(lp, std::ios::trunc);
+	auto logText = [&] {
+		s_log.flush();
+		std::ifstream f(lp);
+		return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+	};
+	auto has = [&](const std::string& what) { return logText().find(what) != std::string::npos; };
+	// A. the settings
+	unsetenv("CEMU_SMASH4_SR_FINAL");
+	unsetenv("CEMU_SMASH4_SR_FINAL_WAIT");
+	SrfReadSettings();
+	CHECK(s_srfOn && s_srfWaitMs == 15000 && has("[srf] 0267: the room's Smash Run final: on"));
+	setenv("CEMU_SMASH4_SR_FINAL", "off", 1);
+	SrfReadSettings();
+	CHECK(!s_srfOn && has("CEMU_SMASH4_SR_FINAL=off: every final refused"));
+	setenv("CEMU_SMASH4_SR_FINAL", "maybe", 1);
+	setenv("CEMU_SMASH4_SR_FINAL_WAIT", "500", 1);
+	SrfReadSettings();
+	CHECK(s_srfOn && s_srfWaitMs == 15000 && has("CEMU_SMASH4_SR_FINAL=maybe: not on / off; on") &&
+		has("CEMU_SMASH4_SR_FINAL_WAIT=500: not 2000 - 60000 ms"));
+	setenv("CEMU_SMASH4_SR_FINAL_WAIT", "4000", 1);
+	SrfReadSettings();
+	CHECK(s_srfWaitMs == 4000);
+	unsetenv("CEMU_SMASH4_SR_FINAL");
+	unsetenv("CEMU_SMASH4_SR_FINAL_WAIT");
+	// B. the cave: the header 'SRF1' v4 (+0x24 &srf_room); an older one (v3): none
+	const uint32 head = RB_SRF_HEAD, room = 0x04EAA500;
+	for (uint32 a = head; a < head + 0x40; a += 4)
+		memory_writeU32(a, 0);
+	for (uint32 a = room; a < room + 0x80; a += 4)
+		memory_writeU32(a, 0);
+	memory_writeU32(head, RB_SRF_MAGIC);
+	memory_writeU32(head + 4, 3);
+	s_srfAt = 0;
+	s_srfNoCaveSaid = false;
+	CHECK(SrfFind() == 0 && has("no smashrun_final cave v4"));
+	memory_writeU32(head + 4, 4);
+	memory_writeU32(head + 0x24, room);
+	CHECK(SrfFind() == room && has("the final cave's srf_room at 0x04eaa500"));
+	// the cave's srf_room at a room field's end by time (smashrun_final_room.c srf_room_fh): stage 1, the key, the attempt
+	auto pending = [&](uint32 serial, uint32 lo, uint32 hi) {
+		memory_writeU32(room, RB_SRF_ROOM_MAGIC);
+		memory_writeU32(room + 8, 1);
+		memory_writeU32(room + 0xC, 0);
+		memory_writeU32(room + 0x10, lo);
+		memory_writeU32(room + 0x14, hi);
+		memory_writeU32(room + 0x18, 0);
+		memory_writeU32(room + 0x1C, serial);
+	};
+	const bool on6 = s_fp6On, room6 = s_fp6Room, alive7 = s_fp7Alive, rmmOn0 = s_rmmOn, mark0 = s_rmmMark.load();
+	const uint32 my7 = s_fp7MyState, pid6 = s_fp6Pid, host7 = s_fp7RoomHost, arms0 = s_rmmArms;
+	const RbFp7Peer peer0 = s_fp7Peer;
+	const Start ag0 = s_rmmAg;
+	const uint32 me = 0x7E00A0A0, bob = 0x7E00B0B0;
+	{
+		std::unique_lock _l(s_fpMutex);
+		s_fp6On = s_fp6Room = true;
+		s_fp6Phase = 9;
+	}
+	auto asGuest = [&] {
+		std::unique_lock _l7(s_fp7Mu);
+		s_fp6Pid = bob;
+		s_fp7MyState = 2;
+		s_fp7RoomHost = me;
+		s_fp7Alive = true;
+		s_fp7Peer.hello = true;
+		s_fp7Peer.pid = me;
+		s_fp7Peer.state = 1;
+		s_fp7Peer.roomHost = 0;
+	};
+	auto asHost = [&] {
+		std::unique_lock _l7(s_fp7Mu);
+		s_fp6Pid = me;
+		s_fp7MyState = 1;
+		s_fp7RoomHost = me;
+		s_fp7Alive = true;
+		s_fp7Peer.hello = true;
+		s_fp7Peer.pid = bob;
+		s_fp7Peer.state = 2;
+		s_fp7Peer.roomHost = me;
+	};
+	s_rmqClock = [] { return s_rmqTestNow; };
+	s_rmqTestNow = 70000;
+	auto o = std::make_unique<Fp7Other>(me, "HOST", 0xC7C8);
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		s_fp7Link = std::make_unique<Smash4Net::RoomLink>(o->mine, Smash4Net::Mux::CH_ROOM, 0xA7A8);
+	}
+	auto pump = [&] {
+		for (int i = 0; i < 4; i++)
+		{
+			s_fp7TestNow += 20;
+			{
+				std::unique_lock _l7(s_fp7Mu);
+				s_fp7Link->Tick(s_fp7TestNow);
+			}
+			o->link->Tick(s_fp7TestNow);
+			o->Take();
+		}
+	};
+	auto last = [&](uint8 t, std::vector<uint8>& r) {
+		bool got = false;
+		for (const auto& d : o->raw)
+			if (!d.empty() && d[0] == t)
+				r = d, got = true;
+		return got;
+	};
+	auto verdict = [&] { return memory_readU32(room + 0xC); };
+	auto why = [&] { return memory_readU32(room + 0x18); };
+	s_rmmOn = true;
+	s_rmmMark = true;
+	s_rmmAg.k = 7;
+	s_srfPeers.clear();
+	s_srfYHave = false;
+	s_srfPend = false;
+	s_srfGoHave = false;
+	s_srfYSent.clear();
+	// C. off: no mark (the cave refuses alone: "Cemu 0267 isn't running")
+	asGuest();
+	s_srfOn = false;
+	pending(1, 0x11112222, 0x33334444);
+	SrfFrame();
+	pump();
+	std::vector<uint8> d;
+	CHECK(memory_readU32(room + 4) == 0 && verdict() == 0 && !last('Y', d));
+	s_srfOn = true;
+	// D. a guest: the mark, 'Y' with its key to the host (again every 500 ms), the host's go: the verdict 1
+	SrfFrame();
+	pump();
+	CHECK(memory_readU32(room + 4) == RB_SRF_CEMU && verdict() == 0 && last('Y', d) && d.size() == 18 && SrfRd32(d, 2) == 7 &&
+		SrfRd32(d, 6) == 1 && SrfRd32(d, 10) == 0x11112222 && SrfRd32(d, 14) == 0x33334444 &&
+		has("'Y' sent to the room's host (0x7e00a0a0): the match 7's key 3333444411112222"));
+	o->raw.clear();
+	SrfFrame();
+	pump();
+	CHECK(!last('Y', d));                                            // (not again before 500 ms)
+	s_rmqTestNow += 600;
+	SrfFrame();
+	pump();
+	CHECK(last('Y', d));
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		SrfOnMsgLocked(SrfVMake(6, 1, 0, 0x11112222, 0x33334444), me, true);   // (another match's: not this one's)
+	}
+	SrfFrame();
+	CHECK(verdict() == 0);
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		SrfOnMsgLocked(SrfVMake(7, 1, 0, 0x11112222, 0x33334444), me, true);
+	}
+	SrfFrame();
+	CHECK(verdict() == 1 && why() == 0 && s_srfGoHave && s_srfGoK == 7 && has("'y' from the room's host: the match 7's final GO") &&
+		has("the room match 7's Smash Run final: GO: every PC's carried state the same"));
+	// the cave took it (stage 2, its phase 9; 3 the final's battle): the final's session: the key in its hello, the agreement bounded
+	memory_writeU32(room + 8, 2);
+	memory_writeU32(room + 0xC, 0);
+	SrfFrame();
+	memory_writeU32(room + 8, 3);
+	SrfFrame();
+	Smash4Net::Config cfg;
+	cfg.barrierTimeoutMs = 60000;
+	s_rmmArms = 1;                                                   // (the field's session: not the final's)
+	SrfSessionCfg(cfg);
+	CHECK(!s_srfSession && cfg.hello.find("srfinal=") == std::string::npos);
+	s_rmmArms = 2;
+	SrfSessionCfg(cfg);
+	CHECK(s_srfSession && SrfSessionNow() && cfg.hello.find("srfinal=3333444411112222\n") != std::string::npos &&
+		cfg.barrierTimeoutMs == 9000 && has("its own netplay session"));
+	CHECK(RbRfRefusedWords("no agreement").find("The Smash Run final isn't synced: ") == 0);
+	SrfNetEnded(true, "the battle's end");
+	CHECK(!s_srfSession && !s_srfGoHave && has("its netplay session (det session") && has("ended at frame"));
+	CHECK(RbRfRefusedWords("no agreement").find("This match isn't synced: ") == 0);
+	// the final over: the cave's stage 3 -> 0 (D and the players given back): said
+	memory_writeU32(room + 8, 0);
+	SrfFrame();
+	CHECK(has("the room's Smash Run final is over"));
+	// E. a guest: the host's 'y' refuses (the keys differ); a go with another key than this PC's: refused too
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		s_srfYHave = false;
+	}
+	pending(2, 0x55556666, 0x77778888);
+	SrfFrame();
+	CHECK(verdict() == 0);
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		SrfOnMsgLocked(SrfVMake(7, 2, 1, 0x11112222, 0x33334444), me, true);
+	}
+	SrfFrame();
+	CHECK(verdict() == 2 && why() == 1 && has("REFUSED: the PCs' carried states differ (their keys) (the room's host's 'y'"));
+	pending(3, 0x55556666, 0x77778888);
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		SrfOnMsgLocked(SrfVMake(7, 1, 0, 0x11112222, 0x33334444), me, true);
+	}
+	SrfFrame();
+	CHECK(verdict() == 2 && why() == 1 && has("the host's 'y' says go with its key 3333444411112222, not this PC's"));
+	// no 'y' in the wait + 5 s: refused (3)
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		s_srfYHave = false;
+	}
+	pending(4, 0x55556666, 0x77778888);
+	SrfFrame();
+	s_rmqTestNow += s_srfWaitMs + 4000;
+	SrfFrame();
+	CHECK(verdict() == 0);
+	s_rmqTestNow += 1500;
+	SrfFrame();
+	CHECK(verdict() == 2 && why() == 3 && has("no 'y' from the room's host in 9000 ms"));
+	// not marked: refused (4)
+	s_rmmMark = false;
+	pending(5, 0x55556666, 0x77778888);
+	SrfFrame();
+	CHECK(verdict() == 2 && why() == 4 && has("REFUSED: the room match isn't on the rollback session (not marked)"));
+	s_rmmMark = true;
+	// F. the host: its own key and the guest's 'Y'; the same: go, 'y' to the guest (again for 3 s); a junk message counted
+	asHost();
+	o->raw.clear();
+	pending(6, 0xAAAA0001, 0xBBBB0002);
+	SrfFrame();
+	CHECK(verdict() == 0 && has("the room's host: every guest's 'Y' awaited"));
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		const uint32 bad0 = s_srfBad;
+		std::vector<uint8> junk = SrfYMake(7, 1, 0xAAAA0001, 0xBBBB0002);
+		junk[1] = 9;
+		SrfOnMsgLocked(junk, bob, true);
+		SrfOnMsgLocked(SrfYMake(7, 1, 0xAAAA0001, 0xBBBB0002), bob, false);   // (not together)
+		CHECK(s_srfBad == bad0 + 2 && s_srfPeers.empty());
+		SrfOnMsgLocked(SrfYMake(6, 1, 0xAAAA0001, 0xBBBB0002), bob, true);    // (an older match's)
+	}
+	SrfFrame();
+	CHECK(verdict() == 0);
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		SrfOnMsgLocked(SrfYMake(7, 1, 0xAAAA0001, 0xBBBB0002), bob, true);
+	}
+	SrfFrame();
+	pump();
+	CHECK(verdict() == 1 && has("'Y' from 0x7e00b0b0: the match 7's final, its key bbbb0002aaaa0001") && last('y', d) && d.size() == 16 &&
+		SrfRd32(d, 2) == 7 && d[6] == 1 && SrfRd32(d, 8) == 0xAAAA0001);
+	memory_writeU32(room + 8, 2);                                    // (the cave took it)
+	o->raw.clear();
+	s_rmqTestNow += 600;
+	SrfFrame();
+	pump();
+	CHECK(last('y', d) && d[6] == 1);                                // (resent: a guest that missed it)
+	s_rmqTestNow += 3000;
+	o->raw.clear();
+	SrfFrame();
+	pump();
+	CHECK(!last('y', d));                                            // (3 s: no more)
+	// the guest's key differs: refused (1) to every PC
+	pending(7, 0xAAAA0001, 0xBBBB0002);
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		SrfOnMsgLocked(SrfYMake(7, 7, 0xAAAA0001, 0xBBBB0003), bob, true);
+	}
+	SrfFrame();
+	pump();
+	CHECK(verdict() == 2 && why() == 1 && last('y', d) && d[6] == 2 && d[7] == 1 && has("0x7e00b0b0's bbbb0003aaaa0001"));
+	// no 'Y' in the wait: refused (2)
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		s_srfPeers.clear();
+	}
+	pending(8, 0xAAAA0001, 0xBBBB0002);
+	SrfFrame();
+	CHECK(verdict() == 0);
+	s_rmqTestNow += s_srfWaitMs;
+	SrfFrame();
+	pump();
+	CHECK(verdict() == 2 && why() == 2 && last('y', d) && d[7] == 2 && has("no 'Y' in 4000 ms from 0x7e00b0b0"));
+	// the guest gone (not together): not waited for, the host's own key alone decides
+	pending(9, 0xAAAA0001, 0xBBBB0002);
+	s_fp7Peer.state = 0;
+	SrfFrame();
+	s_fp7Peer.state = 2;
+	CHECK(verdict() == 1 && has("every PC's 'Y' the host's key"));
+	// G. not started: the notice, said; the S1 mask's range; the summary line
+	s_srfSession = true;
+	SrfNotStarted("no agreement");
+	CHECK(s_srfNotStarted >= 1 && has("did NOT start (no agreement)"));
+	s_srfSession = false;
+	std::vector<std::pair<uint32, uint32>> mv{ { 0x04EAA540, 0x04EAA600 }, { 0x04000000, 0x04000010 } };
+	SrfS1Mask(mv);
+	CHECK(mv.size() == 2 && mv[0].first == 0x04000000 && mv[1].first == room && mv[1].second == 0x04EAA600);
+	{
+		const std::string sp = ActiveSettings::GetUserDataPath("rbtest_0267_summary.txt").string();
+		{
+			std::ofstream f(sp, std::ios::trunc);
+			SrfSummary(f);
+		}
+		std::ifstream f(sp);
+		const std::string t((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+		CHECK(t.find("0267 (the room's Smash Run final): srf_room 0x04eaa500") != std::string::npos && t.find("'Y' / 'y' sent") != std::string::npos);
+	}
+	// H. out of the room: no mark, the host's records dropped
+	{
+		std::unique_lock _l(s_fpMutex);
+		s_fp6Room = false;
+	}
+	SrfFrame();
+	CHECK(memory_readU32(room + 4) == 0 && s_srfPeers.empty());
+	// restored
+	s_rmqClock = RmqNowMs;
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		s_fp7Link.reset();
+		s_fp7Peer = peer0;
+		s_fp7MyState = my7, s_fp6Pid = pid6, s_fp7RoomHost = host7, s_fp7Alive = alive7;
+		s_srfPeers.clear();
+	}
+	{
+		std::unique_lock _l(s_fpMutex);
+		s_fp6On = on6, s_fp6Room = room6;
+	}
+	s_rmmOn = rmmOn0, s_rmmMark = mark0, s_rmmArms = arms0, s_rmmAg = ag0;
+	for (uint32 a = head; a < head + 0x40; a += 4)
+		memory_writeU32(a, 0);
+	for (uint32 a = room; a < room + 0x80; a += 4)
+		memory_writeU32(a, 0);
+	s_srfAt = 0;
+	s_srfPend = s_srfGoHave = s_srfSession = s_srfYHave = false;
+	s_srfYSent.clear();
+	s_log.close();
+	printf("0267: the room's Smash Run final (the mark; a guest's 'Y' and the host's 'y'; the same keys go, differing keys / no key / no verdict / "
+		"not marked refused; the final's session: the key in its hello, the agreement bounded, its notice; the end back to the room; the summary)\n");
+}
+#endif
+
 static void TestSuddenDeath0240()
 {
 	using Smash4Net::Kind;
@@ -43930,6 +44663,12 @@ int main()
 #endif
 #ifdef SMASH4_SR_ROOM_0265
 	TestSmashRunRoom0265();                              // 0265: the online power-up screen
+#endif
+#ifdef SMASH4_SR_ROOM_0266
+	TestSmashRunRoom0266();                              // 0266: Start confirms in the practice, the hint, the host's 'k'
+#endif
+#ifdef SMASH4_SR_FINAL_0267
+	TestSmashRunFinal0267();                             // 0267: the room's Smash Run final: the key's agreement, its own session
 #endif
 	TestHotReload0244();                                 // 0244
 	TestHotReload0245();                                 // 0245

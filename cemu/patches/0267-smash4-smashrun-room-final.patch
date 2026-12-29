@@ -1,0 +1,550 @@
+diff --git a/src/Cafe/CMakeLists.txt b/src/Cafe/CMakeLists.txt
+index 4b51d27..fa2e7ea 100644
+--- a/src/Cafe/CMakeLists.txt
++++ b/src/Cafe/CMakeLists.txt
+@@ -42,6 +42,7 @@ add_library(CemuCafe
+   Smash4/Smash4RoomLoad.inl
+   Smash4/Smash4SmashRun.inl
+   Smash4/Smash4SmashRunRoom.inl
++  Smash4/Smash4SmashRunFinal.inl
+   Smash4/Smash4RoomOf3.inl
+   Smash4/Smash4NetPads.h
+   Smash4/Smash4NetPads.inl
+diff --git a/src/Cafe/Smash4/Smash4Probe.cpp b/src/Cafe/Smash4/Smash4Probe.cpp
+index b875151..0754dd3 100644
+--- a/src/Cafe/Smash4/Smash4Probe.cpp
++++ b/src/Cafe/Smash4/Smash4Probe.cpp
+@@ -176,6 +176,16 @@ namespace Smash4Probe
+ 	static void RbSdAtRoomEnd(const std::string& why);                    // the room match's end (RmmEndMatch)
+ 	static void RbSdBeat();                                               // each main-loop pass: the watchdog's heartbeat
+ 	static void RbSdDog();                                                // the watchdog thread: no main-loop pass since Sudden Death
++	// patch 0267 (Smash4SmashRunFinal.inl, below): the room's Smash Run final, its own netplay session after the field's
++	static bool SrfSessionNow();                                          // this det session is the room final's
++	static void SrfSessionCfg(Smash4Net::Config& cfg);                    // its GekkoNet config: the key in the hello, the wait bounded
++	static void SrfNotStarted(const std::string& why);                    // its session couldn't start: the notice, R1
++	static void SrfNetEnded(bool started, const std::string& why);        // its session ended
++	static void SrfReadSettings();
++	static void SrfFrame();                                               // each room frame: the mark, 'Y' / 'y', the verdict
++	static void SrfOnMsgLocked(const std::vector<uint8>& d, uint32 pid, bool together);
++	static void SrfS1Mask(std::vector<std::pair<uint32, uint32>>& v);
++	static void SrfSummary(std::ofstream& f);
+ 	// patch 0236 (Smash4RoomCheck.inl, below): the room's check ('V'), a match whose rollback can't run on one PC ended on both ('v')
+ 	static void RvPumpLocked(uint64 nowMs);
+ 	static bool RvCpuOk(std::string& why);
+@@ -29645,8 +29655,9 @@ namespace Smash4Probe
+ 		for (size_t i = 0; i < w.size(); i++)
+ 			t += (i == 0 ? "" : i + 1 == w.size() ? " and " : ", ") + w[i];
+ 		if (t.empty())
+-			t = s_sdSession ? "its netplay session didn't start on every PC" : "the two games' matches differ";
+-		const std::string what = s_sdSession ? "Sudden Death isn't synced: " : "This match isn't synced: ";   // 0240: Sudden Death's session
++			t = s_sdSession || SrfSessionNow() ? "its netplay session didn't start on every PC" : "the two games' matches differ";
++		const std::string what = s_sdSession ? "Sudden Death isn't synced: " : SrfSessionNow() ? "The Smash Run final isn't synced: " :
++			"This match isn't synced: ";   // 0240: Sudden Death's session; 0267: the room's Smash Run final's
+ 		if (RfrWillError())
+ 			return what + t + ". The room closes (the game's communication error): make the room again.";   // 0200
+ 		return what + t + ". Leave the match (pause, then press L + R + A + Start together) and start again from the "
+@@ -29768,6 +29779,7 @@ namespace Smash4Probe
+ 				}
+ 				RmmSessionCfg(cfg);                   // 0189: the room match: the room's round trip, no hold when it is stable
+ 				RbSdSessionCfg(cfg);                  // 0240: Sudden Death's agreement waits CEMU_SMASH4_NET_SD_WAIT at most
++				SrfSessionCfg(cfg);                   // 0267: the room's Smash Run final: its key in the hello
+ 				s_netLastLog.clear();
+ 				if (cfg.kind != Smash4Net::Kind::Replay)
+ 					RbNetResult(fmt::format("waiting for the other side ({}) at battle frame {}", cfg.peer, K + 1), false);
+@@ -29995,6 +30007,7 @@ namespace Smash4Probe
+ 		RbNetReadSettingsBase();
+ 		SrReadSettings();                             // 0259
+ 		SroReadSettings();                            // 0262
++		SrfReadSettings();                            // 0267
+ 		RmmAfterNetSettings();                        // 0189: the room's matches (level 7): the F2 - F4 menu features off
+ 	}
+ 	static void RbPgReadSetting();                    // 0232 (Smash4PeerGone.inl)
+@@ -34219,6 +34232,7 @@ namespace Smash4Probe
+ 		BmSummary(f);                                 // 0209
+ 		SrSummary(f);                                 // 0259
+ 		SroSummary(f);                                // 0262
++		SrfSummary(f);                                // 0267
+ 		if (s_fpLevel >= 7)
+ 			DsSummary(f);                             // 0227
+ 		if (s_fpLevel >= 7)
+@@ -34818,6 +34832,8 @@ namespace Smash4Probe
+ 				MfOnLinkMsgLocked(d);                 // 0235: the other PC's player's PLAYERINFO entry (its Mii Fighter)
+ 			else if (!d.empty() && (d[0] == 'V' || d[0] == 'v'))
+ 				RvOnLinkMsgLocked(d);                 // 0236: the other PC's room check; it can't run rollback this match
++			else if (!d.empty() && (d[0] == 'Y' || d[0] == 'y'))
++				SrfOnMsgLocked(d, s_fp7Peer.pid, s_fp7Alive && RbFp7Together());   // 0267: the room final's key / verdict
+ 			else if (!d.empty() && d[0] == 'X')
+ 				RrOnRefusalLocked(d);                 // 0237: the host of a room of 3 - 4 didn't take this PC (its reason)
+ 			else if (!d.empty() && d[0] == 'G' && RbFp7GameRead(d, m))
+@@ -36449,6 +36465,7 @@ namespace Smash4Probe
+ 		RmmFrame();                                   // 0189: the room match's phase, its end on a link loss
+ 		ScFrame();                                    // 0195: the room's stage choice (the host's plan, 'P', the phases)
+ 		SroFrame();                                   // 0262: the room's Smash Run (the cave's words, a guest's the host's choice)
++		SrfFrame();                                   // 0267: the room's Smash Run final (the verdict before it)
+ 		std::deque<RbFp7Msg> in;
+ 		RbFp7Leave lv;
+ 		// 0237: a room match of 3 - 4 on the rollback session: every PC's messages and leaves wait for its end (NETROOM is restored)
+@@ -39119,6 +39136,7 @@ namespace Smash4Probe
+ #include "Cafe/Smash4/Smash4SuddenDeathNet.inl"    // patch 0240: Sudden Death in a room match a netplay session of its own
+ #include "Cafe/Smash4/Smash4SmashRun.inl"         // patch 0259: Smash Run online, phase 1: this PC's own player for the Smash Run caves
+ #include "Cafe/Smash4/Smash4SmashRunRoom.inl"     // patch 0262: Smash Run online, phases 4 and 2: Smash Run as a room's battle type
++#include "Cafe/Smash4/Smash4SmashRunFinal.inl"    // patch 0267: Smash Run online, phase 3: the final battle in a room
+ #include "Cafe/Smash4/Smash4ModSync.inl"           // patch 0242: the room's modpack sync (the host's update offered when the files differ)
+ #include "Cafe/Smash4/Smash4BootOnline.inl"        // patch 0250: the boot to the Online menu after an update's restart, the room offered again
+ 
+diff --git a/src/Cafe/Smash4/Smash4RoomMatch.inl b/src/Cafe/Smash4/Smash4RoomMatch.inl
+index 6e6f44e..78c67d1 100644
+--- a/src/Cafe/Smash4/Smash4RoomMatch.inl
++++ b/src/Cafe/Smash4/Smash4RoomMatch.inl
+@@ -4474,6 +4474,7 @@ static std::string SgBlockText()
+ 	const sint64 t0 = NowNs();
+ 	RbExMerge();
+ 	std::vector<std::pair<uint32, uint32>> exv = s_rbExM;
++	SrfS1Mask(exv);                                // 0267: the room final's srf_room (this PC's words between battles)
+ 	SroS1Mask(exv);                                // 0262: the Smash Run caves' per-PC words (the compare only: the store restores them)
+ 	const std::vector<std::pair<uint32, uint32>>& ex = exv;
+ 	std::string s;
+diff --git a/src/Cafe/Smash4/Smash4RoomN.inl b/src/Cafe/Smash4/Smash4RoomN.inl
+index a086d0e..70f9200 100644
+--- a/src/Cafe/Smash4/Smash4RoomN.inl
++++ b/src/Cafe/Smash4/Smash4RoomN.inl
+@@ -873,6 +873,8 @@ static void RrPumpXLocked(RrRemote& x, uint64 nowMs)
+ 			RmmOnStartReplyX(x, d);
+ 		else if (t == 'E')
+ 			RmmOnEndX(x, d);
++		else if (t == 'Y')
++			SrfOnMsgLocked(d, x.p.pid, x.together);    // 0267: a guest's key for the room's Smash Run final (the host)
+ 		else if (t == 'Q')
+ 			RrOnQuitXLocked(x, d);
+ 		else if (t == 'C')
+diff --git a/src/Cafe/Smash4/Smash4SmashRunFinal.inl b/src/Cafe/Smash4/Smash4SmashRunFinal.inl
+new file mode 100644
+index 0000000..19accd4
+--- /dev/null
++++ b/src/Cafe/Smash4/Smash4SmashRunFinal.inl
+@@ -0,0 +1,405 @@
++// ============================================================================================================================================
++// patch 0267: Smash Run online, phase 3: the final battle in a room (docs/smashrun-online.md 5f). The exe's smashrun_final cave (v4, its
++// room code tools/smashrun_final_room.c) keeps the room match in phase 9 when a room run's field ends by time: no results, no select. Its
++// srf_room (the header 'SRF1' at 0x04CC4000, v4 +0x24) holds +4 this patch's mark, +8 the stage (1 pending), +0xC the verdict, +0x10 /
++// +0x14 the PC's carried-state key (the drawn final, its draws' state, each runner's fighter and six points, the power-up loadout, the
++// stage list), +0x18 the reason, +0x1C the attempt's serial. The final plays only when every PC of the room holds the same key:
++// - a guest sends 'Y' {1, the room match k, the serial, the key} to the room's host (every 500 ms until the host's 'y');
++// - the host compares its own key and every guest's (the room's PCs together now, remote 0 and a room of 3 - 4's extras): all the same:
++//   go; one differs: refused (1); one missing after CEMU_SMASH4_SR_FINAL_WAIT ms (15 s): refused (2); 'y' {1, k, verdict, reason, its key}
++//   to every PC (again every 500 ms for 3 s);
++// - a guest writes the host's verdict (a 'y' of this match); none after the wait + 5 s: refused (3); the match not marked (not on the
++//   rollback session): refused (4).
++// The cave then sets the final up (go: phase 9 again, the match's second arming seed: RmmSeed's n 1, a GekkoNet session of its own, as
++// 0240's Sudden Death has) or goes to the room's select (refused, with its log line). The final's session: "srfinal=<key>" in its hello
++// (compared: a PC whose key changed after the agreement is refused at the session's agreement), the agreement bounded by the wait + 5 s;
++// not started: the notice ("The Smash Run final isn't synced"), 0200's R1 and 0147's results, as 0240's. CEMU_SMASH4_SR_FINAL=off: no mark
++// (the cave refuses every final: the field back to the room's select, as before 0267).
++// No word of the game is hooked here; srf_room's words are written between battles only (the S1 compare leaves them out: SrfS1Mask).
++// ============================================================================================================================================
++#define SMASH4_SR_FINAL_0267 1                        // (the store test's TestSmashRunFinal0267)
++constexpr uint32 RB_SRF_HEAD = 0x04CC4000, RB_SRF_MAGIC = 0x53524631, RB_SRF_ROOM_MAGIC = 0x53524652, RB_SRF_CEMU = 0x0267;
++constexpr uint32 RB_SRF_ROOM_SIZE = 0x78;           // sizeof(struct srf_room_t)
++constexpr uint32 RB_SRF_RESEND_MS = 500, RB_SRF_Y_FOR_MS = 3000, RB_SRF_GUEST_EXTRA_MS = 5000;
++static bool s_srfOn = true;
++static uint32 s_srfWaitMs = 15000;
++static uint32 s_srfAt = 0;
++static bool s_srfNoCaveSaid = false;
++struct SrfKey
++{
++	uint32 k = 0, serial = 0, lo = 0, hi = 0;
++};
++// (s_fp7Mu) the host's records of its guests' keys, by pid; a guest's: the host's last 'y'
++static std::map<uint32, SrfKey> s_srfPeers;
++static bool s_srfYHave = false;
++static uint32 s_srfYK = 0, s_srfYLo = 0, s_srfYHi = 0;
++static uint8 s_srfYVerdict = 0, s_srfYWhy = 0;
++static std::vector<uint8_t> s_srfYSent;              // (the host) its last 'y', resent until s_srfYUntil
++static uint64 s_srfYUntil = 0, s_srfYLast = 0;
++// this PC's attempt (the game thread)
++static bool s_srfPend = false;
++static uint32 s_srfSerial = 0, s_srfK = 0, s_srfLo = 0, s_srfHi = 0;
++static uint64 s_srfPendAt = 0, s_srfSentAt = 0;
++static bool s_srfGoHave = false, s_srfSession = false;
++static uint32 s_srfGoK = 0, s_srfGoLo = 0, s_srfGoHi = 0, s_srfLastStage = 0;
++static uint32 s_srfSent = 0, s_srfGot = 0, s_srfBad = 0, s_srfGos = 0, s_srfRefusals = 0, s_srfSessions = 0, s_srfNotStarted = 0,
++	s_srfEnds = 0, s_srfWrites = 0;
++static std::string s_srfLast;
++
++static const char* SrfWhyText(uint32 why)
++{
++	switch (why)
++	{
++	case 1: return "the PCs' carried states differ (their keys)";
++	case 2: return "a PC's key didn't come in time";
++	case 3: return "no verdict from the room's host in time";
++	case 4: return "the room match isn't on the rollback session (not marked)";
++	case 0x10: return "Cemu 0267 isn't running on this PC";
++	case 0x11: return "no verdict in 60 s (the cave's own wait)";
++	default: return "refused";
++	}
++}
++
++static bool SrfSessionNow() { return s_srfSession; }
++
++static void SrfReadSettings()
++{
++	s_srfOn = true;
++	if (const char* v = Setting("CEMU_SMASH4_SR_FINAL"); v && *v)
++	{
++		if (!strcmp(v, "off"))
++			s_srfOn = false;
++		else if (strcmp(v, "on"))
++			Log("[srf] 0267: CEMU_SMASH4_SR_FINAL={}: not on / off; on", v);
++	}
++	s_srfWaitMs = 15000;
++	if (const char* v = Setting("CEMU_SMASH4_SR_FINAL_WAIT"); v && *v)
++	{
++		const long n = strtol(v, nullptr, 10);
++		if (n >= 2000 && n <= 60000)
++			s_srfWaitMs = (uint32)n;
++		else
++			Log("[srf] 0267: CEMU_SMASH4_SR_FINAL_WAIT={}: not 2000 - 60000 ms; 15000", v);
++	}
++	Log("[srf] 0267: the room's Smash Run final: {}", s_srfOn ? fmt::format("on (every PC's carried state compared before it: the host "
++		"waits {} ms for the keys, a guest {} ms for the verdict; its own netplay session)", s_srfWaitMs, s_srfWaitMs + RB_SRF_GUEST_EXTRA_MS) :
++		std::string("off (CEMU_SMASH4_SR_FINAL=off: every final refused, the field back to the room's select)"));
++}
++
++// the cave's srf_room (its header 'SRF1' v4 +0x24), 0 none
++static uint32 SrfFind()
++{
++	if (s_srfAt && memory_readU32(RB_SRF_HEAD) == RB_SRF_MAGIC && memory_readU32(RB_SRF_HEAD + 0x24) == s_srfAt)
++		return s_srfAt;
++	s_srfAt = 0;
++	if (!memory_isAddressRangeAccessible(RB_SRF_HEAD, 0x30) || memory_readU32(RB_SRF_HEAD) != RB_SRF_MAGIC ||
++		memory_readU32(RB_SRF_HEAD + 4) < 4)
++	{
++		if (!s_srfNoCaveSaid)
++			Log("[srf] 0267: no smashrun_final cave v4 at 0x{:08x} (an older exe): the room's final isn't offered", RB_SRF_HEAD);
++		s_srfNoCaveSaid = true;
++		return 0;
++	}
++	const uint32 r = memory_readU32(RB_SRF_HEAD + 0x24);
++	if (r < 0x04000000 || r >= 0x10000000 || (r & 3) || !memory_isAddressRangeAccessible(r, RB_SRF_ROOM_SIZE))
++		return 0;
++	s_srfAt = r;
++	s_srfNoCaveSaid = false;
++	Log("[srf] 0267: the final cave's srf_room at 0x{:08x}", r);
++	return r;
++}
++
++static std::vector<uint8_t> SrfYMake(uint32 k, uint32 serial, uint32 lo, uint32 hi)
++{
++	std::vector<uint8_t> d{ 'Y', 1 };
++	for (uint32 w : { k, serial, lo, hi })
++		for (int i = 0; i < 4; i++)
++			d.push_back((uint8)(w >> (8 * i)));
++	return d;
++}
++static std::vector<uint8_t> SrfVMake(uint32 k, uint8 verdict, uint8 why, uint32 lo, uint32 hi)
++{
++	std::vector<uint8_t> d{ 'y', 1 };
++	for (int i = 0; i < 4; i++)
++		d.push_back((uint8)(k >> (8 * i)));
++	d.push_back(verdict);
++	d.push_back(why);
++	for (uint32 w : { lo, hi })
++		for (int i = 0; i < 4; i++)
++			d.push_back((uint8)(w >> (8 * i)));
++	return d;
++}
++static uint32 SrfRd32(const std::vector<uint8>& d, size_t at)
++{
++	return (uint32)d[at] | ((uint32)d[at + 1] << 8) | ((uint32)d[at + 2] << 16) | ((uint32)d[at + 3] << 24);
++}
++
++// (s_fp7Mu held) the room's PCs other than this one, together now
++static std::vector<uint32> SrfPeersLocked()
++{
++	std::vector<uint32> v;
++	if (s_fp7Link && s_fp7Alive && RbFp7Together() && s_fp7Peer.pid)
++		v.push_back(s_fp7Peer.pid);
++	for (const RrRemote& x : s_rrX)
++		if (x.on && x.together && x.p.pid && std::find(v.begin(), v.end(), x.p.pid) == v.end())
++			v.push_back(x.p.pid);
++	return v;
++}
++
++// (s_fp7Mu held: the link's pump, remote 0's or an extra's) 'Y' (the host keeps it by pid) / 'y' (a guest keeps the host's)
++static void SrfOnMsgLocked(const std::vector<uint8>& d, uint32 pid, bool together)
++{
++	if (d.size() == 18 && d[0] == 'Y' && d[1] == 1 && pid && together)
++	{
++		SrfKey r;
++		r.k = SrfRd32(d, 2), r.serial = SrfRd32(d, 6), r.lo = SrfRd32(d, 10), r.hi = SrfRd32(d, 14);
++		s_srfGot++;
++		auto it = s_srfPeers.find(pid);
++		const bool changed = it == s_srfPeers.end() || it->second.k != r.k || it->second.lo != r.lo || it->second.hi != r.hi;
++		s_srfPeers[pid] = r;
++		if (changed)
++			Log("[srf] 0267 +{:.1f}: 'Y' from 0x{:08x}: the match {}'s final, its key {:08x}{:08x} (attempt {})", RbFpSecs(), pid, r.k, r.hi, r.lo,
++				r.serial);
++		return;
++	}
++	if (d.size() == 16 && d[0] == 'y' && d[1] == 1 && together && s_fp7MyState == 2 && pid == s_fp7Peer.pid)
++	{
++		s_srfGot++;
++		const uint32 k = SrfRd32(d, 2);
++		const bool changed = !s_srfYHave || s_srfYK != k || s_srfYVerdict != d[6];
++		s_srfYHave = true;
++		s_srfYK = k, s_srfYVerdict = d[6], s_srfYWhy = d[7], s_srfYLo = SrfRd32(d, 8), s_srfYHi = SrfRd32(d, 12);
++		if (changed)
++			Log("[srf] 0267 +{:.1f}: 'y' from the room's host: the match {}'s final {} (its key {:08x}{:08x})", RbFpSecs(), k, s_srfYVerdict == 1 ?
++				std::string("GO") : fmt::format("REFUSED: {}", SrfWhyText(s_srfYWhy)), s_srfYHi, s_srfYLo);
++		return;
++	}
++	s_srfBad++;
++}
++
++// the verdict into the cave (the game thread)
++static void SrfVerdict(uint32 r, uint8 verdict, uint8 why, const std::string& text)
++{
++	memory_writeU32(r + 0x18, why);
++	memory_writeU32(r + 0xC, verdict);
++	s_srfWrites++;
++	s_srfPend = false;
++	if (verdict == 1)
++	{
++		s_srfGos++;
++		s_srfGoHave = true;
++		s_srfGoK = s_srfK, s_srfGoLo = s_srfLo, s_srfGoHi = s_srfHi;
++	}
++	else
++		s_srfRefusals++;
++	s_srfLast = fmt::format("the match {}: {}", s_srfK, verdict == 1 ? std::string("go") : std::string("refused: ") + SrfWhyText(why));
++	Log("[srf] 0267 +{:.1f}: the room match {}'s Smash Run final: {} ({}; this PC's key {:08x}{:08x}, {} ms after its field's end){}",
++		RbFpSecs(), s_srfK, verdict == 1 ? "GO: every PC's carried state the same" : std::string("REFUSED: ") + SrfWhyText(why), text,
++		s_srfHi, s_srfLo, s_rmqClock() - s_srfPendAt, verdict == 1 ? ": the final's set-up, then its own netplay session" :
++		": no final; every PC back to the room's select");
++}
++
++// each lib::net update (0183's RbFp7Frame, the game thread, after SroFrame; no lock held)
++static void SrfFrame()
++{
++	const uint32 r = SrfFind();
++	if (!r)
++		return;
++	bool inRoom;
++	{
++		std::unique_lock _l(s_fpMutex);
++		inRoom = s_fp6On && s_fp6Room;
++	}
++	const uint32 my = ScMyState();
++	const uint32 mark = s_srfOn && inRoom && (my == 1 || my == 2) ? RB_SRF_CEMU : 0;
++	if (memory_readU32(r + 4) != mark)
++	{
++		memory_writeU32(r + 4, mark);
++		s_srfWrites++;
++	}
++	const uint64 now = s_rmqClock();
++	if (!mark)
++	{
++		s_srfPend = false;
++		std::unique_lock _l7(s_fp7Mu);
++		if (!inRoom)
++			s_srfPeers.clear(), s_srfYHave = false, s_srfYUntil = 0;
++		return;
++	}
++	if (memory_readU32(r) != RB_SRF_ROOM_MAGIC)
++		return;
++	const uint32 stage = memory_readU32(r + 8), serial = memory_readU32(r + 0x1C);
++	if (stage != s_srfLastStage)
++	{
++		if (s_srfLastStage == 3 && stage == 0)
++		{
++			s_srfEnds++;
++			Log("[srf] 0267 +{:.1f}: the room's Smash Run final is over (the cave gave D and the players back): the room's select next", RbFpSecs());
++		}
++		s_srfLastStage = stage;
++	}
++	{
++		std::unique_lock _l7(s_fp7Mu);
++		if (my == 1 && !s_srfYSent.empty() && now < s_srfYUntil && now - s_srfYLast >= RB_SRF_RESEND_MS)
++		{
++			if (s_fp7Link)
++				s_fp7Link->Send(s_srfYSent.data(), s_srfYSent.size());
++			RrSendXLocked(s_srfYSent);
++			s_srfYLast = now;
++			s_srfSent++;
++		}
++	}
++	if (stage != 1 || memory_readU32(r + 0xC) != 0)
++	{
++		s_srfPend = false;
++		return;
++	}
++	if (!s_srfPend || serial != s_srfSerial)
++	{
++		s_srfPend = true;
++		s_srfSerial = serial;
++		s_srfPendAt = now;
++		s_srfSentAt = 0;
++		s_srfLo = memory_readU32(r + 0x10), s_srfHi = memory_readU32(r + 0x14);
++		s_srfK = s_rmmMark.load() ? s_rmmAg.k : 0;
++		Log("[srf] 0267 +{:.1f}: the room match {}'s field is over (time up): the final pending (attempt {}), this PC's key {:08x}{:08x}; {}",
++			RbFpSecs(), s_srfK, serial, s_srfHi, s_srfLo, !s_rmmMark.load() ? std::string("the match isn't marked") : my == 1 ?
++			"the room's host: every guest's 'Y' awaited" : "a guest: 'Y' to the room's host, its 'y' awaited");
++	}
++	if (!s_rmmMark.load())
++	{
++		SrfVerdict(r, 2, 4, "this PC's room match has no rollback session");
++		return;
++	}
++	std::unique_lock _l7(s_fp7Mu);
++	if (my == 2)
++	{
++		if (s_srfYHave && s_srfYK == s_srfK)
++		{
++			const uint8 v = s_srfYVerdict == 1 ? 1 : 2, why = v == 1 ? 0 : s_srfYWhy ? s_srfYWhy : 1;
++			if (v == 1 && (s_srfYLo != s_srfLo || s_srfYHi != s_srfHi))
++			{
++				SrfVerdict(r, 2, 1, fmt::format("the host's 'y' says go with its key {:08x}{:08x}, not this PC's", s_srfYHi, s_srfYLo));
++				return;
++			}
++			SrfVerdict(r, v, why, "the room's host's 'y'");
++			return;
++		}
++		if (now - s_srfPendAt >= s_srfWaitMs + RB_SRF_GUEST_EXTRA_MS)
++		{
++			SrfVerdict(r, 2, 3, fmt::format("no 'y' from the room's host in {} ms", s_srfWaitMs + RB_SRF_GUEST_EXTRA_MS));
++			return;
++		}
++		if (!s_srfSentAt || now - s_srfSentAt >= RB_SRF_RESEND_MS)
++		{
++			const std::vector<uint8_t> d = SrfYMake(s_srfK, s_srfSerial, s_srfLo, s_srfHi);
++			if (s_fp7Link && s_fp7Link->Send(d.data(), d.size()))
++			{
++				if (!s_srfSentAt)
++					Log("[srf] 0267 +{:.1f}: 'Y' sent to the room's host (0x{:08x}): the match {}'s key {:08x}{:08x}", RbFpSecs(), s_fp7Peer.pid,
++						s_srfK, s_srfHi, s_srfLo);
++				s_srfSent++;
++			}
++			s_srfSentAt = now;
++		}
++		return;
++	}
++	// the host: every PC's key
++	std::string missing, differ;
++	for (uint32 pid : SrfPeersLocked())
++	{
++		auto it = s_srfPeers.find(pid);
++		if (it == s_srfPeers.end() || it->second.k != s_srfK)
++			missing += fmt::format("{}0x{:08x}", missing.empty() ? "" : ", ", pid);
++		else if (it->second.lo != s_srfLo || it->second.hi != s_srfHi)
++			differ += fmt::format("{}0x{:08x}'s {:08x}{:08x}", differ.empty() ? "" : ", ", pid, it->second.hi, it->second.lo);
++	}
++	uint8 v, why;
++	std::string text;
++	if (!differ.empty())
++		v = 2, why = 1, text = "here " + fmt::format("{:08x}{:08x}", s_srfHi, s_srfLo) + ", " + differ;
++	else if (missing.empty())
++		v = 1, why = 0, text = "every PC's 'Y' the host's key";
++	else if (now - s_srfPendAt >= s_srfWaitMs)
++		v = 2, why = 2, text = fmt::format("no 'Y' in {} ms from {}", s_srfWaitMs, missing);
++	else
++		return;
++	s_srfYSent = SrfVMake(s_srfK, v, why, s_srfLo, s_srfHi);
++	if (s_fp7Link)
++		s_fp7Link->Send(s_srfYSent.data(), s_srfYSent.size());
++	const uint32 nx = RrSendXLocked(s_srfYSent);
++	s_srfYLast = now;
++	s_srfYUntil = now + RB_SRF_Y_FOR_MS;
++	s_srfSent++;
++	SrfVerdict(r, v, why, text + fmt::format("; 'y' sent to every PC ({} extra)", nx));
++}
++
++// RbNetBoundary's config: the final's session (the marked match's second arming seed after a go): its key in the hello, the agreement bounded
++static void SrfSessionCfg(Smash4Net::Config& cfg)
++{
++	s_srfSession = false;
++	if (!s_srfOn || !s_rmmOn || !s_rmmMark.load() || s_rmmArms < 2 || !s_srfGoHave || s_srfGoK != s_rmmAg.k)
++		return;
++	s_srfSession = true;
++	s_srfSessions++;
++	cfg.hello += fmt::format("srfinal={:08x}{:08x}\n", s_srfGoHi, s_srfGoLo);
++	const uint32 was = cfg.barrierTimeoutMs;
++	cfg.barrierTimeoutMs = (std::min)(was, s_srfWaitMs + RB_SRF_GUEST_EXTRA_MS);
++	Log("[srf] 0267: the room match {}'s Smash Run final: its own netplay session (det session {}, the match's arming seed {}): \"srfinal={:08x}"
++		"{:08x}\" in its hello (a PC holding another key is refused at the agreement), the agreement waits at most {} s (the match's {} s)",
++		s_rmmAg.k, s_sessionIndex, s_rmmArms, s_srfGoHi, s_srfGoLo, cfg.barrierTimeoutMs / 1000, was / 1000);
++}
++
++// RbSdNotStarted's caller sites (RbNetBoundary): the final's session couldn't start: the notice, 0200's R1, 0147's results (as 0240's)
++static void SrfNotStarted(const std::string& why)
++{
++	if (!s_srfSession)
++		return;
++	s_srfNotStarted++;
++	s_srfLast = "the final's netplay session didn't start: " + why;
++	Log("[srf] 0267: the room match {}'s Smash Run final: its netplay session (det session {}) did NOT start ({}): said on screen; {}", s_rmmAg.k,
++		s_sessionIndex, why, RfrWillError() ? "the room closes on every PC (0200's R1)" : "each PC plays it alone");
++	RbRfNoticeSet(why);
++	RfrNote(why);
++	RbRresArm("the Smash Run final's session not started: " + why);
++}
++
++// RbSdNetEnded's callers: a GekkoNet session ended (the final's: its line)
++static void SrfNetEnded(bool started, const std::string& why)
++{
++	if (!s_srfSession)
++		return;
++	s_srfSession = false;
++	s_srfGoHave = false;
++	Log("[srf] 0267: the room match {}'s Smash Run final: its netplay session (det session {}) {} at frame {}: {}; desyncs {}; {}", s_rmmAg.k,
++		s_sessionIndex, started ? "ended" : "NEVER STARTED", s_frame, why, s_netSt.desyncs, started ? "its results next, then the room's select" :
++		"its notice on screen");
++}
++
++// 0201's S1 compare: srf_room's words are this PC's (written between battles; none read in a battle frame but +8, the same on every PC)
++static void SrfS1Mask(std::vector<std::pair<uint32, uint32>>& v)
++{
++	if (!s_srfAt)
++		return;
++	v.push_back({ s_srfAt, s_srfAt + RB_SRF_ROOM_SIZE });
++	std::sort(v.begin(), v.end());
++	std::vector<std::pair<uint32, uint32>> m;
++	for (auto& r : v)
++	{
++		if (!m.empty() && r.first <= m.back().second)
++			m.back().second = (std::max)(m.back().second, r.second);
++		else
++			m.push_back(r);
++	}
++	v.swap(m);
++}
++
++static void SrfSummary(std::ofstream& f)
++{
++	f << "0267 (the room's Smash Run final): " << (!s_srfOn ? std::string("off (CEMU_SMASH4_SR_FINAL=off)") : !s_srfAt ?
++		std::string("no smashrun_final cave v4 seen") : fmt::format("srf_room 0x{:08x}: finals {}, refused {}, ended {} (the cave's); here: go {}, "
++		"refused {}, sessions {} (not started {}), ends {}; 'Y' / 'y' sent {}, taken {} (bad {}); the wait {} ms{}", s_srfAt,
++		memory_readU32(s_srfAt + 0x2C), memory_readU32(s_srfAt + 0x30), memory_readU32(s_srfAt + 0x34), s_srfGos, s_srfRefusals, s_srfSessions,
++		s_srfNotStarted, s_srfEnds, s_srfSent, s_srfGot, s_srfBad, s_srfWaitMs, s_srfLast.empty() ? std::string() : "; the last: " + s_srfLast))
++		<< "\n";
++}
+diff --git a/src/Cafe/Smash4/Smash4SuddenDeathNet.inl b/src/Cafe/Smash4/Smash4SuddenDeathNet.inl
+index 7eb230c..17af487 100644
+--- a/src/Cafe/Smash4/Smash4SuddenDeathNet.inl
++++ b/src/Cafe/Smash4/Smash4SuddenDeathNet.inl
+@@ -256,6 +256,7 @@ static void RbSdSessionCfg(Smash4Net::Config& cfg)
+ // RbNetBoundary: Sudden Death's session couldn't start (its config: the mesh, a link; GekkoNet's Start)
+ static void RbSdNotStarted(const std::string& why)
+ {
++	SrfNotStarted(why);                            // 0267: the room's Smash Run final's session (said the same way)
+ 	if (!s_sdSession)
+ 		return;
+ 	s_sdNotStarted++;
+@@ -275,6 +276,7 @@ static void RbSdNotStarted(const std::string& why)
+ // RbNetEnd / RbNetBoundary's end: a GekkoNet session ended (Sudden Death's: its line)
+ static void RbSdNetEnded(bool started, const std::string& why)
+ {
++	SrfNetEnded(started, why);                     // 0267: the room's Smash Run final's session
+ 	if (!s_sdSession)
+ 		return;
+ 	s_sdNetEnds++;
