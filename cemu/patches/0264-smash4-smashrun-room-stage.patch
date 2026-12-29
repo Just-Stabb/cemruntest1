@@ -1,0 +1,119 @@
+diff --git a/src/Cafe/Smash4/Smash4Probe.cpp b/src/Cafe/Smash4/Smash4Probe.cpp
+index 8991ac0..af7650f 100644
+--- a/src/Cafe/Smash4/Smash4Probe.cpp
++++ b/src/Cafe/Smash4/Smash4Probe.cpp
+@@ -23487,6 +23487,9 @@ namespace Smash4Probe
+ 	static std::string SroText(uint8 have, uint8 on, uint8 n);
+ 	static void SroS1Mask(std::vector<std::pair<uint32, uint32>>& v);
+ 	static void SroSummary(std::ofstream& f);
++	// patch 0264 (Smash4SmashRunRoom.inl, below): a Smash Run room's stage select (0195 E): every PC as Player Random
++	static bool SroStageSkip();
++	static void SroStageSkipped(bool sawChooser);
+ 
+ 	// 0177: Config::rulesTake (the agreement, on the game thread: the battle's first frame, F0 saved, before its first step). The guest,
+ 	// the other side the host, only the rules differing: the host's bytes written (once a battle session); every case returns this
+diff --git a/src/Cafe/Smash4/Smash4SmashRunRoom.inl b/src/Cafe/Smash4/Smash4SmashRunRoom.inl
+index 29de0e1..e1b028c 100644
+--- a/src/Cafe/Smash4/Smash4SmashRunRoom.inl
++++ b/src/Cafe/Smash4/Smash4SmashRunRoom.inl
+@@ -32,6 +32,18 @@
+ // An exe without the cave (an older build): nothing written, said once; 'P' / 'S' without the tail.
+ //
+ // CEMU_SMASH4_SR_ROOM = on (the default) / off (nothing written, no tail: the cave stays off, the rooms as before 0262).
++//
++// patch 0264: a Smash Run room's stage select. 0195 E (0x021780A8, the friend sequence's confirm) skipped the game's
++// stage-choice call 0x0301B858 for Loser's / Host's Pick (the chooser to the stage select, the others to the waiting
++// stage), so the cave's SS (in 0x0301B858, for the call 0195 makes for Player Random) never ran there: the chooser was
++// sent to the stage select and the others got "... is choosing the stage". Now, while the cave's words say this PC is
++// in a room (+4 1) and the room's type is Smash Run (+5 on: the host's own, a guest's the host's choice through 'P' /
++// 'S'), E makes the game's call on every PC whatever the Stage Choice, as for Player Random, and shows no "Player
++// Random" notice: the cave answers it (no stage select; the waiting stage, the field's pick posted) and the run's
++// stage is the field's. Rollback-safe: before any battle, the same call the game makes for Player Random.
++// CEMU_SMASH4_SR_ROOM_STAGE = skip (the default) / chooser (as 0263: the Stage Choice's chooser sees the stage select).
++
++#define SMASH4_SR_ROOM_0264 1                         // (the store test's TestSmashRunRoom0264)
+ 
+ constexpr uint32 RB_SRO_HEAD = 0x04E44000, RB_SRO_END = 0x04E48000, RB_SRO_MAGIC = 0x53524F31;   // 'SRO1'
+ constexpr uint32 RB_SRO_CEMU = 0x0262, RB_SRO_SIZE = 0x7C, RB_SRO_TABLE = 16;
+@@ -45,6 +57,8 @@ static bool s_sroNoCaveSaid = false;
+ static uint32 s_sroWrites = 0, s_sroAdopted = 0, s_sroDigests = 0, s_sroLines = 0;
+ static uint8 s_sroGuestOn = 0xFF, s_sroGuestN = 0xFF;
+ static std::string s_sroFrom;
++static bool s_sroStageSkip = true;                  // 0264: CEMU_SMASH4_SR_ROOM_STAGE
++static uint32 s_sroStageSkips = 0, s_sroStageChooser = 0;
+ 
+ static void SroReadSettings()
+ {
+@@ -56,8 +70,19 @@ static void SroReadSettings()
+ 		else if (strcmp(v, "on"))
+ 			Log("[sro] 0262: CEMU_SMASH4_SR_ROOM={}: not on / off; on", v);
+ 	}
++	s_sroStageSkip = true;
++	if (const char* v = Setting("CEMU_SMASH4_SR_ROOM_STAGE"); v && *v)
++	{
++		if (!strcmp(v, "chooser"))
++			s_sroStageSkip = false;
++		else if (strcmp(v, "skip"))
++			Log("[sro] 0264: CEMU_SMASH4_SR_ROOM_STAGE={}: not skip / chooser; skip", v);
++	}
++	Log("[sro] 0264: a Smash Run room's stage select: {}", s_sroStageSkip ? "skipped on every PC, whatever the Stage Choice (Player Random's "
++		"call, no notice)" : "as 0263 (CEMU_SMASH4_SR_ROOM_STAGE=chooser: Loser's / Host's Pick's chooser sees the stage select)");
+ }
+ 
++
+ static bool SroRangesRead(uint32 table, uint32 n, std::vector<SroRange>& out)
+ {
+ 	out.clear();
+@@ -107,6 +132,19 @@ static uint32 SroFind()
+ 	return sro;
+ }
+ 
++// 0264: 0195 E in a Smash Run room (the cave's words as its SS reads them: this patch's mark, +4 1 in a room, +5 on)
++static bool SroStageSkip()
++{
++	const uint32 sro = s_sroOn && s_sroStageSkip ? SroFind() : 0;
++	return sro && memory_readU32(sro) == RB_SRO_CEMU && memory_readU8(sro + 4) == 1 && memory_readU8(sro + 5) != 0;
++}
++static void SroStageSkipped(bool sawChooser)
++{
++	s_sroStageSkips++;
++	if (sawChooser)
++		s_sroStageChooser++;
++}
++
+ static void SroPut8(uint32 a, uint8 v)
+ {
+ 	if (memory_readU8(a) != v)
+@@ -248,4 +286,7 @@ static void SroSummary(std::ofstream& f)
+ 			"written, the host's choice taken {} time(s) (the last from {}), {} digests", sro, memory_readU8(sro + 5), memory_readU8(sro + 6),
+ 			memory_readU32(sro + 0x14), memory_readU32(sro + 0x18), memory_readU32(sro + 0x1C), s_sroWrites, s_sroAdopted,
+ 			s_sroFrom.empty() ? std::string("-") : s_sroFrom, s_sroDigests)) << "\n";
++	f << "0264 (a Smash Run room's stage select): " << (!s_sroStageSkip ? std::string("as 0263 (CEMU_SMASH4_SR_ROOM_STAGE=chooser)") :
++		fmt::format("{} stage select(s) skipped as Player Random ({} of them under Loser's / Host's Pick)", s_sroStageSkips, s_sroStageChooser))
++		<< "\n";
+ }
+diff --git a/src/Cafe/Smash4/Smash4Stages.inl b/src/Cafe/Smash4/Smash4Stages.inl
+index 7717126..3f66474 100644
+--- a/src/Cafe/Smash4/Smash4Stages.inl
++++ b/src/Cafe/Smash4/Smash4Stages.inl
+@@ -1707,6 +1707,20 @@ static void HLE_ScSelect(PPCInterpreter_t* hCPU)
+ 				"this PC isn't in a room over the link";
+ 	}
+ 	s_scE++;
++	if (SroStageSkip())
++	{
++		// 0264: a Smash Run room: Player Random whatever the Stage Choice (Loser's / Host's Pick too), the game's call, so the
++		// smashrun_online cave's SS answers it on every PC (no stage select: the waiting stage, the field's pick posted);
++		// no "Player Random" notice (the run's stage is the field's, not a draw of the picks)
++		s_scEGame++;
++		StCall(hCPU, site, RB_SC_E_FN);
++		s_scNotifyAt = 0;
++		SroStageSkipped(have && p.chooser != STAGE_CHOOSER_ALL);
++		if (s_scLines++ < 3000)
++			Log("[sc] 0195 E: 0264: a Smash Run room: the game's call as Player Random for every PC (the smashrun_online cave skips the stage "
++				"select): {}", have ? ScPlanText(p) : why);
++		return;
++	}
+ 	if (have && local >= 4)
+ 	{
+ 		have = false;

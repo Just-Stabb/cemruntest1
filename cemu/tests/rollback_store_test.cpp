@@ -219,6 +219,9 @@
 // 0263: every hot-reloaded file set aside for netplay (TestHotReload0263: the user's held packed fighter_param_vl_toonlink.bin refused as in
 // 0262 with CEMU_SMASH4_HOTRELOAD_NETREVERT=off, then put back in place with a parameter file read at the start, the modpack's bytes in the
 // game's copies and served at the nodes' lengths; only a kind the game may keep named; the folder's bytes back after the room).
+// 0264: a Smash Run room's stage select (TestSmashRunRoom0264: 0195 E under Host's Pick, Loser's Pick and Player Random, host and guest:
+// the game's call on every PC, no notice, while the cave's words say a Smash Run room; not Smash Run, no Cemu mark, out of the room and
+// CEMU_SMASH4_SR_ROOM_STAGE=chooser as 0263; the summary line).
 // Build and run against a Cemu tree with patches 0101-0236 applied (cemu/patches/0*.patch): cemu/tests/run_rollback_store_test.sh CEMU_TREE FMT_INCLUDE
 #include "Cafe/Smash4/Smash4Probe.cpp"
 #include "Cafe/Smash4/Smash4NetName.cpp"             // 0183: the player name setting
@@ -42332,6 +42335,208 @@ static void TestSmashRunRoom0262()
 		"adoption ('S' first, never in phase 9), Cemu's words, the run's digest the same for two PCs' own words and history, S1's mask, off)\n");
 }
 
+#ifdef SMASH4_SR_ROOM_0264
+// 0264: a Smash Run room's stage select: 0195 E (0x021780A8) makes the game's call 0x0301B858 on every PC, whatever the Stage Choice, while
+// the smashrun_online cave's words say this PC is in a Smash Run room (+0 0x0262, +4 1, +5 on), so the cave's SS skips the stage select on
+// every PC (the user's room under Loser's / Host's Pick: the chooser was sent to the stage select); no "Player Random" notice
+static void TestSmashRunRoom0264()
+{
+	using namespace Smash4RoomMatch;
+	const std::string lp = ActiveSettings::GetUserDataPath("rbtest_0264_sro.log").string();
+	if (s_log.is_open())
+		s_log.close();
+	s_log.open(lp, std::ios::trunc);
+	auto logText = [&] {
+		s_log.flush();
+		std::ifstream f(lp);
+		return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+	};
+	auto has = [&](const std::string& what) { return logText().find(what) != std::string::npos; };
+	// the setting
+	unsetenv("CEMU_SMASH4_SR_ROOM_STAGE");
+	SroReadSettings();
+	CHECK(s_sroStageSkip && has("[sro] 0264: a Smash Run room's stage select: skipped on every PC"));
+	setenv("CEMU_SMASH4_SR_ROOM_STAGE", "maybe", 1);
+	SroReadSettings();
+	CHECK(s_sroStageSkip && has("CEMU_SMASH4_SR_ROOM_STAGE=maybe: not skip / chooser; skip"));
+	unsetenv("CEMU_SMASH4_SR_ROOM_STAGE");
+	SroReadSettings();
+	// the cave (as the exe's step writes its header), the room (NETROOM: the host station 0, two stations), With Friends, 0195 on (Rules)
+	const uint32 head = RB_SRO_HEAD, sro = 0x04E44DE0, dg = 0x04E44C90, mk = 0x04E44D10;
+	for (uint32 a = head; a < head + 0x1000; a += 4)
+		memory_writeU32(a, 0);
+	memory_writeU32(head, RB_SRO_MAGIC);
+	memory_writeU32(head + 4, 3);
+	memory_writeU32(head + 8, sro);
+	memory_writeU32(head + 0xC, dg);
+	memory_writeU32(head + 0x10, 1);
+	memory_writeU32(head + 0x14, mk);
+	memory_writeU32(head + 0x18, 1);
+	memory_writeU32(head + 0x1C, RB_SRO_SIZE);
+	memory_writeU32(dg, sro + 5), memory_writeU32(dg + 4, 2);
+	memory_writeU32(mk, sro), memory_writeU32(mk + 4, 5);
+	s_sroAt = 0;
+	s_sroNoCaveSaid = false;
+	CHECK(SroFind() == sro);
+	const bool scOn0 = s_scOn, on6 = s_fp6On, room6 = s_fp6Room;
+	const ScSet scSet0 = s_scSet;
+	const uint32 my7 = s_fp7MyState, nrp = memory_readU32(RB_FP_NETROOM_PTR), menu0 = memory_readU32(RB_F2_MENU);
+	const uint8 mode5 = memory_readU8(RB_RMQ_MODE + 5);
+	const StagePlan plan0 = s_scPlan, got0 = s_scGot;
+	const bool planHave0 = s_scPlanHave, gotHave0 = s_scGotHave, gotFresh0 = s_scGotFresh;
+	s_scOn = true;
+	s_scSet = ScSet::Rules;
+	{
+		std::unique_lock _l(s_fpMutex);
+		s_fp6On = s_fp6Room = true;
+	}
+	Fp4Room();
+	const uint32 nr = FP4_NETROOM;
+	memory_writeU32(nr + RB_FP_REC + 4 + 0 * RB_FP_REC_SIZE + 4, 2);
+	memory_writeU32(nr + RB_FP_REC + 4 + 1 * RB_FP_REC_SIZE + 4, 2);
+	memory_writeU8(nr + 0x48, 0);
+	memory_writeU32(RB_F2_MENU, 0x17);
+	PPCInterpreter_t cpu{};
+	auto select = [&] {
+		cpu.gpr[3] = 0x10E80000;
+		cpu.spr.LR = 0x2222;
+		cpu.instructionPointer = RB_SC_E;
+		HLE_ScSelect(&cpu);
+	};
+	auto gameCall = [&] { return cpu.instructionPointer == RB_SC_E_FN && cpu.spr.LR == RB_SC_E + 4; };
+	auto words = [&](uint32 mark, uint8 room, uint8 on) {
+		memory_writeU32(sro, mark);
+		memory_writeU8(sro + 4, room);
+		memory_writeU8(sro + 5, on);
+		memory_writeU8(sro + 6, 3);
+	};
+	auto asHost = [&](uint8 mode) {
+		memory_writeU8(RB_RMQ_MODE + 5, mode);         // the Rules menu's Stage Choice (MODE +5): 4 Loser's, 5 Host's Pick
+		memory_writeU8(nr + 0x49, 0);
+		std::unique_lock _l7(s_fp7Mu);
+		s_fp7MyState = 1;
+		s_scPlanHave = false;
+	};
+	auto asGuest = [&](uint8 mode, uint8 chooser) {
+		memory_writeU8(nr + 0x49, 1);
+		std::unique_lock _l7(s_fp7Mu);
+		s_fp7MyState = 2;
+		s_scGot = StagePlan();
+		s_scGot.mode = mode;
+		s_scGot.chooser = chooser;
+		s_scGot.srHave = 1, s_scGot.srOn = 1, s_scGot.srN = 3;
+		s_scGotHave = s_scGotFresh = true;
+	};
+	// A. Host's Pick, the host: not Smash Run, the stage select (the chooser, as 0263); Smash Run: the game's call, no notice
+	asHost(5);
+	words(RB_SRO_CEMU, 1, 0);
+	g_notes.clear();
+	select();
+	CHECK(cpu.gpr[3] == 1 && cpu.instructionPointer == RB_SC_E + 4 && g_notes.size() == 1 && g_notes.back() ==
+		"Room: Stage choice: Host's Pick: you pick the stage");
+	words(RB_SRO_CEMU, 1, 1);
+	g_notes.clear();
+	cpu.gpr[3] = 0x10E80000;
+	select();
+	CHECK(gameCall() && cpu.gpr[3] == 0x10E80000 && g_notes.empty() && s_scNotifyAt == 0 &&
+		has("0195 E: 0264: a Smash Run room: the game's call as Player Random for every PC") && s_sroStageSkips == 1 && s_sroStageChooser == 1);
+	// B. Host's Pick, the guest (not the chooser): not Smash Run, the waiting stage with the notice; Smash Run: the game's call, no notice
+	asGuest((uint8)StageMode::Host, 0);
+	words(RB_SRO_CEMU, 1, 0);
+	g_notes.clear();
+	select();
+	CHECK(cpu.gpr[3] == 0 && cpu.instructionPointer == RB_SC_E + 4 && g_notes.size() == 1 &&
+		g_notes.back().find("is choosing the stage") != std::string::npos && s_scNotifyAt != 0);
+	words(RB_SRO_CEMU, 1, 1);
+	g_notes.clear();
+	select();
+	CHECK(gameCall() && g_notes.empty() && s_scNotifyAt == 0 && s_sroStageSkips == 2);
+	// C. Loser's Pick with a known chooser (the guest the loser): the guest, the host; both the game's call in a Smash Run room
+	asGuest((uint8)StageMode::Loser, 1);
+	g_notes.clear();
+	select();
+	CHECK(gameCall() && g_notes.empty());
+	asGuest((uint8)StageMode::Loser, 0);
+	memory_writeU8(nr + 0x49, 0);
+	select();
+	CHECK(gameCall() && g_notes.empty() && s_sroStageSkips == 4 && s_sroStageChooser == 4);
+	// D. Player Random: the game's call either way; in a Smash Run room no "Player Random" notice (the stage is the field's)
+	asGuest((uint8)StageMode::Random, STAGE_CHOOSER_ALL);
+	words(RB_SRO_CEMU, 1, 0);
+	g_notes.clear();
+	select();
+	CHECK(gameCall() && g_notes.size() == 1 && g_notes.back().find("Player Random") != std::string::npos);
+	words(RB_SRO_CEMU, 1, 1);
+	g_notes.clear();
+	select();
+	CHECK(gameCall() && g_notes.empty() && s_sroStageSkips == 5 && s_sroStageChooser == 4);
+	// E. as 0263: no Cemu mark (0262 off / another build's word), out of the room (+4 0), CEMU_SMASH4_SR_ROOM_STAGE=chooser, 0262 off
+	asGuest((uint8)StageMode::Host, 0);
+	for (int k = 0; k < 4; k++)
+	{
+		words(k == 0 ? 0u : RB_SRO_CEMU, k == 1 ? 0 : 1, 1);
+		if (k == 2)
+		{
+			setenv("CEMU_SMASH4_SR_ROOM_STAGE", "chooser", 1);
+			SroReadSettings();
+			CHECK(!s_sroStageSkip && has("CEMU_SMASH4_SR_ROOM_STAGE=chooser"));
+		}
+		if (k == 3)
+		{
+			setenv("CEMU_SMASH4_SR_ROOM", "off", 1);
+			SroReadSettings();
+		}
+		g_notes.clear();
+		select();
+		CHECK(cpu.gpr[3] == 0 && cpu.instructionPointer == RB_SC_E + 4 && g_notes.size() == 1);
+		if (k == 2)
+		{
+			unsetenv("CEMU_SMASH4_SR_ROOM_STAGE");
+			SroReadSettings();
+		}
+	}
+	unsetenv("CEMU_SMASH4_SR_ROOM");
+	SroReadSettings();
+	CHECK(s_sroStageSkips == 5);
+	// F. the summary line
+	{
+		const std::string sp = ActiveSettings::GetUserDataPath("rbtest_0264_summary.txt").string();
+		{
+			std::ofstream f(sp, std::ios::trunc);
+			s_sroAt = sro;
+			SroSummary(f);
+		}
+		std::ifstream f(sp);
+		const std::string t((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+		CHECK(t.find("0264 (a Smash Run room's stage select): 5 stage select(s) skipped as Player Random (4 of them under Loser's / Host's "
+			"Pick)") != std::string::npos);
+	}
+	s_scOn = scOn0, s_scSet = scSet0;
+	{
+		std::unique_lock _l(s_fpMutex);
+		s_fp6On = on6, s_fp6Room = room6;
+	}
+	{
+		std::unique_lock _l7(s_fp7Mu);
+		s_fp7MyState = my7;
+		s_scPlan = plan0, s_scGot = got0, s_scPlanHave = planHave0, s_scGotHave = gotHave0, s_scGotFresh = gotFresh0;
+	}
+	memory_writeU32(RB_FP_NETROOM_PTR, nrp);
+	memory_writeU32(RB_F2_MENU, menu0);
+	memory_writeU8(RB_RMQ_MODE + 5, mode5);
+	s_scNotifyAt = 0;
+	s_sroStageSkips = s_sroStageChooser = 0;
+	for (uint32 a = head; a < head + 0x1000; a += 4)
+		memory_writeU32(a, 0);
+	s_sroAt = 0;
+	s_log.close();
+	printf("0264: a Smash Run room's stage select (Host's / Loser's Pick and Player Random, host and guest: the game's call on every PC, no "
+		"notice; not Smash Run, no Cemu mark, out of the room, CEMU_SMASH4_SR_ROOM_STAGE=chooser and 0262 off as 0263; the summary): without "
+		"the fix the Host's Pick chooser saw the stage select in a Smash Run room\n");
+}
+
+#endif
+
 static void TestSuddenDeath0240()
 {
 	using Smash4Net::Kind;
@@ -43335,6 +43540,9 @@ int main()
 	TestSuddenDeath0240();                               // 0240
 	TestSmashRunSlot0259();                              // 0259: Smash Run's local player word
 	TestSmashRunRoom0262();                              // 0262: the room's Smash Run
+#ifdef SMASH4_SR_ROOM_0264
+	TestSmashRunRoom0264();                              // 0264: a Smash Run room's stage select
+#endif
 	TestHotReload0244();                                 // 0244
 	TestHotReload0245();                                 // 0245
 	TestHotReload0246();                                 // 0246: hot reload in normal play (0215's preset)

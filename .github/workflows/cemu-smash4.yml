@@ -251,6 +251,12 @@ jobs:
                         b"; 0263: {} of them put back in place"):
                   assert s in b, s.decode() + " isn't in Cemu_release.exe"
               print("Cemu_release.exe: every hot-reloaded file set aside for netplay (0263) is in")
+          # 0264: a Smash Run room's stage select skipped on every PC (0195 E as Player Random, no notice)
+          if int(last) >= 264:
+              for s in (b"CEMU_SMASH4_SR_ROOM_STAGE", b"0264: a Smash Run room: the game's call as Player Random for every PC",
+                        b"0264 (a Smash Run room's stage select): "):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              print("Cemu_release.exe: a Smash Run room's stage select skipped on every PC (0264) is in")
           PY
 
       - name: Package
