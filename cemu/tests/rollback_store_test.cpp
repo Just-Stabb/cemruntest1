@@ -216,6 +216,9 @@
 // 0254: netplay ignores the hot reload folder (TestHotReload0254: paused in a room, the folder's files put back to the modpack's at the scene
 // step, 0147's hashes a clean PC's, the room check clean; a file the game holds for the run or still holds named; resumed after the room,
 // the folder taken again at the next match).
+// 0263: every hot-reloaded file set aside for netplay (TestHotReload0263: the user's held packed fighter_param_vl_toonlink.bin refused as in
+// 0262 with CEMU_SMASH4_HOTRELOAD_NETREVERT=off, then put back in place with a parameter file read at the start, the modpack's bytes in the
+// game's copies and served at the nodes' lengths; only a kind the game may keep named; the folder's bytes back after the room).
 // Build and run against a Cemu tree with patches 0101-0236 applied (cemu/patches/0*.patch): cemu/tests/run_rollback_store_test.sh CEMU_TREE FMT_INCLUDE
 #include "Cafe/Smash4/Smash4Probe.cpp"
 #include "Cafe/Smash4/Smash4NetName.cpp"             // 0183: the player name setting
@@ -40834,6 +40837,283 @@ static void TestHotReload0254()
 }
 #endif
 
+#ifdef SMASH4_HOTRELOAD_0263
+// 0263: every hot-reloaded file set aside for netplay (the user's 0262 room: "the game holds 1 file(s) of the hot reload folder that can't
+// be put back ...: data/param/fighter/fighter_param_vl_toonlink.bin (loaded (... flags 0xa008 refs 0 locks 0 ...): put back once the game
+// lets go of it)"). The modpack's param/ one packed folder (data/param/packed), the folder's fighter_param_vl_toonlink.bin and itemparam.bin
+// given at the start as overrides in it (the game holds them loaded: flags 0xa008), a camera file of another kind read this run:
+//  A. CEMU_SMASH4_HOTRELOAD_NETREVERT=off (0262's way): the user's refusal, named as on their screen;
+//  B. 0263: the room joined again: both put back in place (the modpack's bytes over the game's copies, their nodes' sizes kept, Cemu
+//     serving the modpack's bytes at that length), the camera file the only one named (a kind the game may keep);
+//  C. the room left: resumed; the next battle's set-up loads the folder's bytes again (0261's own reload).
+static void TestHotReload0263()
+{
+	namespace HRn = Smash4HotReload;
+	const uint32 rbMode0 = s_rbMode, my0 = s_fp7MyState;
+	const bool session0 = s_rbSession, det0 = s_session, atRoom0 = s_npAtRoom.load();
+	const char* envs[] = { "CEMU_SMASH4_NET", "CEMU_SMASH4_RB", "CEMU_SMASH4_HOTRELOAD", "CEMU_SMASH4_HOTRELOAD_DIR", "CEMU_SMASH4_HOTRELOAD_DROP",
+		"CEMU_SMASH4_HOTRELOAD_POLL_MS", "CEMU_SMASH4_HOTRELOAD_SETTLE_MS", "CEMU_SMASH4_NET_FRIENDS_ROLE", "CEMU_SMASH4_HOTRELOAD_NETREVERT" };
+	std::map<std::string, std::string> envWas;
+	for (const char* e : envs)
+	{
+		if (const char* v = getenv(e))
+			envWas[e] = v;
+		unsetenv(e);
+	}
+	s_rbMode = RB_OFF;
+	s_rbSession = s_session = false;
+	s_rmmMark.store(false);
+	s_npAtRoom = false;
+	auto setMy = [](uint32 v) {
+		std::unique_lock _l(s_fp7Mu);
+		s_fp7MyState = v;
+	};
+	setMy(0);
+	{
+		std::unique_lock _l(s_npRoomMu);
+		s_npInRoom = false;
+	}
+	const fs::path tmp = fs::temp_directory_path() / "smash4_test_0263";
+	std::error_code ec;
+	fs::remove_all(tmp, ec);
+	const fs::path title = tmp / "title" / "content" / "patch", drop = tmp / "drop";
+	const std::string VL = "data/param/fighter/fighter_param_vl_toonlink.bin", IP = "data/param/item/itemparam.bin",
+		ZL = "data/param/item/zlast.bin", CA = "data/camera/fighter/j02.bin";
+	// parameter files as the game's typed stream reads them: a float, a group of 2 {u32}, a text; the folder's: only values differ
+	auto pf = [](float f, uint32 v, const std::string& text) {
+		std::string b;
+		auto u32 = [&](uint32 x) { for (int k = 3; k >= 0; k--) b.push_back((char)(uint8)(x >> (8 * k))); };
+		u32(0xFFFF0000), u32(0);
+		uint32 fb;
+		memcpy(&fb, &f, 4);
+		b.push_back(7), u32(fb);
+		b.push_back(0x20), u32(2);
+		b.push_back(5), u32(v), b.push_back(5), u32(v + 1);
+		b.push_back(8), u32((uint32)text.size());
+		b += text;
+		return b;
+	};
+	const std::string vlMod = pf(1.1f, 7, "toonlink"), vlHot = pf(1.9f, 70, "toonlink"), ipMod = pf(2.0f, 5, "item"), ipHot = pf(8.5f, 50, "item"),
+		zl = std::string(32, 'z');
+	std::string pack = vlMod;
+	const uint32 ipOff = (uint32)pack.size();
+	pack += ipMod;
+	const uint32 zlOff = (uint32)pack.size();
+	pack += zl;
+	auto E = [](const std::string& p, uint32 off, uint32 cmp, uint32 fl) {
+		HRn::Entry e;
+		e.path = p, e.off = off, e.cmp = e.dec = cmp, e.flags = fl;
+		return e;
+	};
+	const std::vector<HRn::Entry> en = { E("data/camera/", 0, 0, 0x200), E("data/camera/fighter/", 0, 0, 0x200), E(CA, 0, 24, 0x400),
+		E("data/param/", 0, (uint32)pack.size(), 0x600), E("data/param/fighter/", 0, 0, 0x200), E(VL, 0, (uint32)vlMod.size(), 0),
+		E("data/param/item/", 0, 0, 0x200), E(IP, ipOff, (uint32)ipMod.size(), 0), E(ZL, zlOff, (uint32)zl.size(), 0) };
+	auto put = [&](const fs::path& f, const std::string& b) {
+		fs::create_directories(f.parent_path(), ec);
+		std::ofstream(f, std::ios::binary).write(b.data(), (std::streamsize)b.size());
+	};
+	{
+		const HRn::Bytes t = HRn::BuildGameTable(en, 0, true);
+		put(title / "resource(us_en)", std::string(t.begin(), t.end()));
+		HRn::PatchList pl;
+		pl.header.assign(0x80, 0);
+		pl.header[0] = 1, pl.header[2] = 'P', pl.header[3] = 'L';
+		const HRn::Bytes b = HRn::BuildPatchList(pl);
+		put(title / "patchlist", std::string(b.begin(), b.end()));
+	}
+	put(title / "data" / "param" / "packed", pack);
+	put(title / "data" / "camera" / "fighter" / "j02.bin", std::string(24, 'c'));
+	put(drop / "param" / "fighter" / "fighter_param_vl_toonlink.bin", vlHot);
+	put(drop / "param" / "item" / "itemparam.bin", ipHot);
+	put(drop / "camera" / "fighter" / "j02.bin", std::string(24, 'C'));
+	for (const RbF2Word& w : s_hrWords)
+		memory_writeU32(w.a, w.w);
+	for (const RbF2Word& w : s_hrP2Words)
+		memory_writeU32(w.a, w.w);
+	memory_writeU32(HR::A::CALL_LOCK, 0x48000001 | ((0x04B80698 - HR::A::CALL_LOCK) & 0x03FFFFFC));
+	memory_writeU32(HR::A::CALL_UNLOCK, 0x48000001 | ((0x04B80A68 - HR::A::CALL_UNLOCK) & 0x03FFFFFC));
+	memory_writeU32(HR::A::PARAM_LIST_HEAD, 0);       // (no param object parsed from these: the test's guest calls do nothing)
+	setenv("CEMU_SMASH4_HOTRELOAD_DIR", _pathToUtf8(drop).c_str(), 1);
+	setenv("CEMU_SMASH4_HOTRELOAD_POLL_MS", "100", 1);
+	setenv("CEMU_SMASH4_HOTRELOAD_SETTLE_MS", "200", 1);
+	setenv("CEMU_SMASH4_HOTRELOAD_NETREVERT", "off", 1);
+	const fs::path hrLog = ActiveSettings::GetUserDataPath("smash4_hotreload.log");
+	auto hrText = [&] {
+		{
+			std::unique_lock _l(LogMutex());
+			s_hrLog.flush();
+		}
+		std::ifstream f(hrLog);
+		return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+	};
+	g_redirects.clear();
+	g_redirectTree.clear();
+	g_notes.clear();
+	HrInstall();
+	CHECK(s_hrPlaced && s_hrP2On && !s_hrRevertOn);
+	const std::vector<HotReloadRoot> roots = { { _pathToUtf8(title), std::numeric_limits<int>::min(), false, "title update" } };
+	OnHotReloadRoots(roots);
+	CHECK(s_hrDropBootFiles == 3 && s_hrRun);
+	uint32 vlServed = 0, ipServed = 0;
+	{
+		std::unique_lock _l(s_hrMu);
+		CHECK(s_hrDropCopy.count(VL) && s_hrDropCopy.count(IP) && s_hrDropCopy.count(CA));
+		vlServed = s_hrDropCopy.count(VL) ? s_hrDropCopy[VL].served : 0;
+		ipServed = s_hrDropCopy.count(IP) ? s_hrDropCopy[IP].served : 0;
+	}
+	CHECK(vlServed >= vlHot.size() && ipServed >= ipHot.size());
+	// the game as it booted on the overlay: param/ kept loaded (its block), the two overrides read on their own and kept loaded (0xa008)
+	HrTree0254 t;
+	for (const char* f : { "data/camera/", "data/camera/fighter/", "data/param/", "data/param/fighter/", "data/param/item/" })
+		t.Folder(f);
+	memory_writeU16(t.nodes["data/param/"] + 0x10, 0x118);
+	const uint32 vlData = 0x30400000, ipData = 0x30401000, zlData = 0x30402000;
+	auto block = [&](uint32 at, const std::string& b, uint32 n) {
+		for (uint32 k = 0; k < n; k++)
+			memory_writeU8(at + k, k < b.size() ? (uint8)b[k] : 0);
+	};
+	block(vlData, vlHot, vlServed);
+	block(ipData, ipHot, ipServed);
+	block(zlData, zl, (uint32)zl.size());
+	const uint32 nVL = t.File(VL, 1, vlServed, 0xa008), nIP = t.File(IP, 1, ipServed, 0xa008), nZL = t.File(ZL, 1, (uint32)zl.size(), 0x108),
+		nCA = t.File(CA, 1, 24, 0x2100);
+	memory_writeU32(nVL + 0x14, vlData);
+	memory_writeU32(nIP + 0x14, ipData);
+	memory_writeU32(nZL + 0x14, zlData);
+	(void)nCA;
+	auto mem = [](uint32 at, size_t n) {
+		std::string b(n, 0);
+		for (size_t k = 0; k < n; k++)
+			b[k] = (char)memory_readU8(at + (uint32)k);
+		return b;
+	};
+	auto servedOf = [&](const std::string& gp) {
+		auto h = g_redirectTree.find("vol/content/patch/" + gp);
+		if (h == g_redirectTree.end())
+			return std::string("(none)");
+		std::ifstream in(h->second, std::ios::binary);
+		return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+	};
+	CHECK(servedOf(VL).substr(0, vlHot.size()) == vlHot);
+	fscDeviceRedirect_onOpen.load()(g_redirectTree["vol/content/patch/" + CA]);   // (the game read the camera file this run)
+	auto waitFor = [](const std::function<bool()>& f, int ms) {
+		for (int k = 0; k < ms / 20 && !f(); k++)
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		return f();
+	};
+	auto steps = [](int n) {
+		for (int k = 0; k < n; k++)
+			HrSceneStep(nullptr);
+	};
+	CHECK(waitFor([] { std::unique_lock _l(s_hrMu); return s_hrBoot.count("resource(us_en)") != 0; }, 3000));
+	std::string why;
+	// A. 0262's way: the user's refusal (the held packed file waits for ever)
+	setMy(2);
+	steps(6);
+	CHECK(waitFor([] { return s_hrAside == HA_RESTORE; }, 3000));
+	steps(6);
+	CHECK(s_hrAside == HA_PAUSED);
+	CHECK(HrDirty(why, false) && why.find("the game holds 3 file(s) of the hot reload folder") != std::string::npos && why.find(VL + " (loaded (node ") !=
+		std::string::npos && why.find("flags 0xa008 refs 0 locks 0") != std::string::npos && why.find("put back once the game lets go of it") !=
+		std::string::npos);
+	CHECK(mem(vlData, vlHot.size()) == vlHot);
+	setMy(0);
+	CHECK(waitFor([&] { steps(6); return s_hrAside == HA_ACTIVE; }, 6000));
+	// B. 0263: the room joined again: put back in place; only the camera file named
+	s_hrRevertOn = true;
+	{
+		std::unique_lock _l(s_hrMu);
+		s_hrPlan = HRn::Plan();                      // (the resume's retake: nothing loaded in between)
+		s_hrPlanReady = false;
+	}
+	setMy(1);
+	steps(6);
+	CHECK(waitFor([] { return s_hrAside == HA_RESTORE; }, 3000));
+	steps(6);
+	CHECK(s_hrAside == HA_PAUSED && s_hrAsideLeft == 0);
+	CHECK(mem(vlData, vlMod.size()) == vlMod && mem(vlData + (uint32)vlMod.size(), vlServed - vlMod.size()) == std::string(vlServed - vlMod.size(), 0));
+	CHECK(mem(ipData, ipMod.size()) == ipMod);
+	CHECK(memory_readU16(nVL + 0x10) == 0xa008 && memory_readU32(nVL + 0x28) == vlServed && memory_readU32(nVL + 0x14) == vlData);
+	CHECK(mem(zlData, zl.size()) == zl);              // (its neighbour untouched)
+	{
+		// what Cemu serves for them: the modpack's bytes at the length the game's nodes say (a read later gets the same bytes)
+		const std::string sv = servedOf(VL), si = servedOf(IP);
+		CHECK(sv.size() == vlServed && sv.substr(0, vlMod.size()) == vlMod && si.size() == ipServed && si.substr(0, ipMod.size()) == ipMod);
+	}
+	CHECK(HrDirty(why, false) && why.find("the game holds 1 file(s)") != std::string::npos && why.find(CA) != std::string::npos &&
+		why.find(VL) == std::string::npos && why.find(IP) == std::string::npos && why.find(_pathToUtf8(tmp)) == std::string::npos);
+	std::string log = hrText();
+	CHECK(log.find("0263: " + VL + ": put back in place") != std::string::npos && log.find("each fighter's creation reads it (0x02EA6BC4)") !=
+		std::string::npos && log.find("0263: " + IP + ": put back in place") != std::string::npos);
+	CHECK(log.find("2 of them put back in place") != std::string::npos);
+	{
+		std::unique_lock _l(s_hrMu);
+		CHECK(s_hrDropCopy.count(VL) && s_hrDropCopy[VL].reverted && s_hrP2Applied.empty());
+	}
+	// the camera file let go of by the folder (deleted there) and Cemu restarted would clear it; here: the only refusal left is it
+	// C. the room left: resumed; the next battle's set-up gives the folder's bytes back (0261's reload of the packed files)
+	setMy(0);
+	CHECK(waitFor([&] { steps(6); return s_hrAside == HA_ACTIVE; }, 6000));
+	CHECK(waitFor([] { std::unique_lock _l(s_hrMu); return s_hrPlanReady; }, 4000));
+	HrSafePoint(false);
+	CHECK(mem(vlData, vlHot.size()) == vlHot && mem(ipData, ipHot.size()) == ipHot);
+	CHECK(servedOf(VL).substr(0, vlHot.size()) == vlHot);
+	{
+		std::unique_lock _l(s_hrMu);
+		CHECK(s_hrDropCopy.count(VL) && !s_hrDropCopy[VL].reverted && s_hrP2Applied.count(VL) && s_hrP2Applied.count(IP));
+	}
+	// ... and the next room puts them back again (0261's files: the reverse of its own reload)
+	setMy(2);
+	steps(6);
+	CHECK(waitFor([] { return s_hrAside == HA_RESTORE; }, 3000));
+	steps(6);
+	CHECK(s_hrAside == HA_PAUSED && mem(vlData, vlMod.size()) == vlMod && mem(ipData, ipMod.size()) == ipMod);
+	CHECK(HrDirty(why, false) && why.find(CA) != std::string::npos && why.find(VL) == std::string::npos);
+	setMy(0);
+	CHECK(waitFor([&] { steps(6); return s_hrAside == HA_ACTIVE; }, 6000));
+	HrStop();
+	fscDeviceRedirect_onOpen = nullptr;
+	memory_writeU32(HR_RESET, HR_RESET_WORD);
+	memory_writeU32(HR_SETUP, HR_SETUP_WORD);
+	memory_writeU32(HR::A::CTX_PTR, 0);
+	s_hrPlaced = false;
+	s_hrDropBootFiles = 0;
+	s_hrServing = s_hrGhosts = 0;
+	s_hrRevertOn = true;
+	{
+		std::unique_lock _l(s_hrMu);
+		s_hrRootsSet = false;
+		s_hrRoots.clear();
+		s_hrDropCopy.clear();
+		s_hrP2Applied.clear();
+	}
+	{
+		std::unique_lock _l(s_hrViewMu);
+		s_hrViewPaths.clear();
+	}
+	{
+		std::unique_lock _l(LogMutex());
+		s_hrLog.close();
+	}
+	g_redirectTree.clear();
+	fs::remove_all(ActiveSettings::GetUserDataPath("smash4_hotreload_work"), ec);
+	fs::remove_all(tmp, ec);
+	for (const char* e : envs)
+		unsetenv(e);
+	for (auto& [k, v] : envWas)
+		setenv(k.c_str(), v.c_str(), 1);
+	s_rbMode = rbMode0;
+	setMy(my0);
+	s_rbSession = session0;
+	s_session = det0;
+	s_npAtRoom = atRoom0;
+	g_notes.clear();
+	std::printf("0263: every hot-reloaded file set aside for netplay (the user's held packed fighter_param_vl and a parameter file read at the "
+		"start put back in place with the modpack's bytes, the room check naming only a kind the game may keep; the folder's bytes back after "
+		"the room, put back again at the next)\n");
+}
+#endif
+
 // 0246: normal play (the user: "hotreload doesn't seem to work": an empty smash4_hotreload.log, no message). 0215's preset (Cemu.exe on
 // its own, no bat, no smash4_rollback.ini) sets up the With Friends room's netplay at the install (s_rbMode RB_NET, s_frOn, RmmNet, an atRoom
 // run), which 0244 / 0245 read as "netplay set": nothing placed, the folder not used, said in the probe log only. Now hot reload is on there;
@@ -43063,6 +43343,9 @@ int main()
 #endif
 #ifdef SMASH4_HOTRELOAD_0254
 	TestHotReload0254();                                 // 0254: netplay ignores the hot reload folder
+#endif
+#ifdef SMASH4_HOTRELOAD_0263
+	TestHotReload0263();                                 // 0263: every hot-reloaded file set aside for netplay
 #endif
 	TestBootOnline0250();                                // 0250: the boot to the Online menu after an update's restart, the rejoin
 	TestAutoRestart0260();                               // 0260: the automatic restart as soon as no match runs

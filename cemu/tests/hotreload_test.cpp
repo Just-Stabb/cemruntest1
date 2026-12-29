@@ -1594,6 +1594,201 @@ static void TestParams0261()
 }
 #endif
 
+
+#ifdef SMASH4_HOTRELOAD_0263
+// 0263: netplay sets aside every hot-reloaded file. The ways (a parameter file in place, 0221's by their node once let go, a kind the game
+// may keep named); the modpack's bytes (a loose file, a packed folder's slice raw and compressed, a region's package, none on the PC); two
+// PCs on fake memory: A booted on the hot reload folder (the user's fighter_param_vl_toonlink.bin an override in the packed param/, loaded,
+// flags 0xa008, refs 0) and with item_common_param.bin read again by 0261 (its two param objects parsed with the folder's values), B clean:
+// after A's put-back both games hold the same bytes and the same parsed values; the folder's values back at the resume (0261's own reload);
+// a refusal only for what can't be put back (a layout that isn't the modpack's, a parameter file parsed and no longer loaded, a loaded file
+// with no modpack bytes on the PC), and a wait for what the game is reading or 0221 edited
+static void TestNetRevert0263(const fs::path& out)
+{
+	std::string why;
+	CHECK(HR::AsideWayOf("data/param/fighter/fighter_param_vl_toonlink.bin", true, why) == HR::AsideWay::Param);
+	CHECK(HR::AsideWayOf("data/param/fighter/fighter_param.bin", false, why) == HR::AsideWay::Param);
+	CHECK(HR::AsideWayOf("data/param/item/itemparam.bin", true, why) == HR::AsideWay::Param);
+	CHECK(HR::AsideWayOf("data(us_en)/param/ui/ui_character_db.bin", true, why) == HR::AsideWay::Param);
+	CHECK(HR::AsideWayOf("data/param/ui/ui_button_sequence.bin", true, why) == HR::AsideWay::Af0221);
+	CHECK(HR::AsideWayOf("data(us_en)/ui/message/menu.msbt", false, why) == HR::AsideWay::Af0221);
+	CHECK(HR::AsideWayOf("data/ui/lumen/wifi/wifi.lm", true, why) == HR::AsideWay::Af0221);
+	CHECK(HR::AsideWayOf("data/fighter/kirby/model/body/c00/model.nud", true, why) == HR::AsideWay::Node);
+	CHECK(HR::AsideWayOf("data/camera/fighter/kirby/j02.bin", true, why) == HR::AsideWay::Held && why.find("isn't a kind") != std::string::npos);
+	CHECK(HR::AsideWayOf("data/camera/fighter/kirby/j02.bin", false, why) == HR::AsideWay::Node);
+
+	// the modpack's bytes
+	const HR::Bytes vlMod = ParamFile(1.1f, 2, 7, "tl"), vlHot = ParamFile(1.9f, 2, 70, "tl"), icMod = ParamFile(2.0f, 3, 5, "abc"),
+		icHot = ParamFile(8.5f, 3, 50, "abc"), looseMod = ParamFile(3.0f, 1, 1, "x");
+	HR::Bytes icZ(compressBound(icMod.size()));
+	uLongf zn = (uLongf)icZ.size();
+	CHECK(compress2(icZ.data(), &zn, icMod.data(), (uLong)icMod.size(), 9) == Z_OK);
+	icZ.resize(zn);
+	const fs::path m = out / "m0263";
+	auto put = [&](const fs::path& f, const HR::Bytes& b) {
+		fs::create_directories(f.parent_path());
+		std::ofstream(f, std::ios::binary).write((const char*)b.data(), (std::streamsize)b.size());
+	};
+	HR::Bytes pack(0x40, 0xEE);                       // (another file's bytes first)
+	const uint32_t vlOff = (uint32_t)pack.size();
+	pack.insert(pack.end(), vlMod.begin(), vlMod.end());
+	const uint32_t icOff = (uint32_t)pack.size();
+	pack.insert(pack.end(), icZ.begin(), icZ.end());
+	pack.insert(pack.end(), 0x20, 0xDD);
+	put(m / "data" / "param" / "packed", pack);
+	put(m / "data(us_en)" / "param" / "packed", HR::Bytes(pack.size(), 0x11));   // (a region's package: its own bytes)
+	put(m / "data" / "stage" / "x.bin", looseMod);
+	HR::Table mod;
+	const std::string VL = "data/param/fighter/fighter_param_vl_toonlink.bin", IC = "data/param/item/item_common_param.bin",
+		LO = "data/stage/x.bin";
+	mod.e = { E("data/", 0, 0, 0, 0x200), E("data/param/", 0, (uint32_t)pack.size(), (uint32_t)pack.size(), 0x600),
+		E("data/param/fighter/", 0, 0, 0, 0x200), E(VL, vlOff, (uint32_t)vlMod.size(), (uint32_t)vlMod.size(), 0x2),
+		E("data/param/item/", 0, 0, 0, 0x200), E(IC, icOff, (uint32_t)icZ.size(), (uint32_t)icMod.size(), 0x2),
+		E("data/param/item/gone.bin", 0x10000, 16, 16, 0x2), E("data/stage/", 0, 0, 0, 0x200),
+		E(LO, 0, (uint32_t)looseMod.size(), (uint32_t)looseMod.size(), 0x400), E("data/stage/y.bin", 0, 9, 9, 0x400) };
+	mod.Index();
+	HR::Listing disk;
+	auto df = [&](const std::string& k, const fs::path& h, bool drop = false) {
+		HR::DiskFile f;
+		f.host = h, f.size = fs::file_size(h), f.drop = drop;
+		disk[k] = f;
+	};
+	df("data/param/packed", m / "data" / "param" / "packed");
+	df("data(us_en)/param/packed", m / "data(us_en)" / "param" / "packed");
+	df(LO, m / "data" / "stage" / "x.bin");
+	HR::Bytes b;
+	CHECK(HR::ModpackBytes(mod, VL, VL, disk, b, why) && b == vlMod);
+	CHECK(HR::ModpackBytes(mod, IC, std::string(), disk, b, why) && b == icMod);           // (inflated)
+	CHECK(HR::ModpackBytes(mod, LO, LO, disk, b, why) && b == looseMod);
+	CHECK(HR::ModpackBytes(mod, VL, "data(us_en)/param/fighter/fighter_param_vl_toonlink.bin", disk, b, why) && b == HR::Bytes(vlMod.size(), 0x11));
+	CHECK(!HR::ModpackBytes(mod, "data/param/item/gone.bin", std::string(), disk, b, why) && why.find("shorter") != std::string::npos);
+	CHECK(!HR::ModpackBytes(mod, "data/stage/y.bin", std::string(), disk, b, why) && why.find("the game's own") != std::string::npos);
+	CHECK(!HR::ModpackBytes(mod, "data/nothing.bin", std::string(), disk, b, why) && b.empty());
+	df(LO, m / "data" / "param" / "packed");          // (its size isn't the table's)
+	CHECK(!HR::ModpackBytes(mod, LO, LO, disk, b, why) && why.find("bytes, the modpack's table says") != std::string::npos);
+	disk.erase("data/param/packed");
+	disk.erase("data(us_en)/param/packed");
+	df("data/param/packed", m / "data" / "param" / "packed", true);   // (the hot reload folder's: never the modpack's)
+	CHECK(!HR::ModpackBytes(mod, VL, VL, disk, b, why) && why.find("isn't in the modpack on this PC") != std::string::npos);
+
+	// two PCs. served: the folder's copy's length (max of the file and its packed copy, zeros after)
+	using namespace HR::A;
+	const uint32_t served = (uint32_t)vlHot.size() + 24;
+	struct Pc
+	{
+		FakeGuest g;
+		Tree t{ g };
+		uint32_t vl = 0, ic = 0, vlData = 0x10450000, icData = 0x10451000, o1 = 0x10460000, o2 = 0x10460100, o3 = 0x10460200;
+	};
+	auto make = [&](Pc& pc, bool hot) {
+		pc.t.Folder("data/param/");
+		pc.t.Folder("data/param/fighter/");
+		pc.t.Folder("data/param/item/");
+		HR::Bytes v = hot ? vlHot : vlMod;
+		if (hot)
+			v.resize(served, 0);
+		pc.g.Write(pc.vlData, v.data(), v.size());
+		pc.vl = pc.t.File(VL, 1, (uint32_t)v.size(), pc.vlData, hot ? 0xa008 : 0x0108, 0);
+		pc.g.Write(pc.icData, (hot ? icHot : icMod).data(), icMod.size());
+		pc.ic = pc.t.File(IC, 1, (uint32_t)icMod.size(), pc.icData, hot ? 0xa008 : 0x0108, 0);
+		pc.g.resNodes["param/item/item_common_param.bin"] = pc.ic;
+		auto obj = [&](uint32_t o, uint32_t cb, uint32_t next) {
+			pc.g.W32(o + PARAM_CB, cb), pc.g.W32(o + PARAM_NEXT, next), pc.g.W32(o + PARAM_POST, 0);
+		};
+		obj(pc.o1, 0x03078998, pc.o2), obj(pc.o2, 0x03078994, pc.o3), obj(pc.o3, 0x03078998, 0);
+		pc.g.W32(PARAM_LIST_HEAD, pc.o1);
+		for (uint32_t o : { pc.o1, pc.o3 })                // the boot's parse: the node at +0, a value read
+			pc.g.W32(o + PARAM_NODE, pc.ic), pc.g.W32(o + 0x24, pc.g.R32(pc.icData + 9));
+	};
+	Pc a, c;
+	make(a, true);
+	make(c, false);
+	CHECK(a.g.R32(a.o1 + 0x24) != c.g.R32(c.o1 + 0x24));
+	auto item = [&](const std::string& path, const HR::Bytes& data, bool inPack) {
+		HR::Item it;
+		it.path = it.vpath = path;
+		it.kind = HR::KindOf(path);
+		it.data = data;
+		it.inPack = inPack;
+		it.package = inPack ? "data/param/" : "";
+		it.fromDrop = true;
+		return it;
+	};
+	// A: the held packed fighter_param_vl (the user's): its bytes the modpack's, its node's sizes and flags kept (served the modpack's copy)
+	HR::NetRevert r = HR::RevertForNetplay(a.g, a.t.ctx, item(VL, vlMod, true), HR::AsideWay::Param, true, true, true, std::string());
+	CHECK(r.result == HR::NetRevert::InPlace && !r.clean && r.pr.result == HR::ParamReload::Written);
+	CHECK(HR::ReadNode(a.g, a.vl).flags == 0xa008 && HR::ReadNode(a.g, a.vl).dec == served && a.g.parsedObjs.empty());
+	// ... and 0261's item_common_param.bin: its two objects parsed again from the modpack's bytes
+	r = HR::RevertForNetplay(a.g, a.t.ctx, item(IC, icMod, true), HR::AsideWay::Param, true, true, true, std::string());
+	CHECK(r.result == HR::NetRevert::InPlace && r.pr.result == HR::ParamReload::Reloaded && r.pr.parsed == 2);
+	CHECK((a.g.parsedObjs == std::vector<uint32_t>{ a.o1, a.o3 }));
+	// the two PCs: the same bytes in the game's copies, the same values in its objects
+	auto bytes = [](FakeGuest& g, uint32_t at, size_t n) {
+		HR::Bytes x(n);
+		for (size_t k = 0; k < n; k++)
+			x[k] = g.R8(at + (uint32_t)k);
+		return x;
+	};
+	CHECK(bytes(a.g, a.vlData, vlMod.size()) == bytes(c.g, c.vlData, vlMod.size()));
+	CHECK(bytes(a.g, a.vlData + (uint32_t)vlMod.size(), served - vlMod.size()) == HR::Bytes(served - vlMod.size(), 0));   // (zeros after)
+	CHECK(bytes(a.g, a.icData, icMod.size()) == bytes(c.g, c.icData, icMod.size()));
+	CHECK(a.g.R32(a.o1 + 0x24) == c.g.R32(c.o1 + 0x24) && a.g.R32(a.o3 + 0x24) == c.g.R32(c.o3 + 0x24));
+	// the resume: 0261's own reload with the folder's bytes gives the folder's values back
+	HR::ParamReload pr = HR::ReloadParamFile(a.g, a.t.ctx, IC, icHot, true);
+	CHECK(pr.result == HR::ParamReload::Reloaded && a.g.R32(a.o1 + 0x24) == a.g.R32(a.icData + 9) && a.g.R32(a.o1 + 0x24) != c.g.R32(c.o1 + 0x24));
+	pr = HR::ReloadParamFile(a.g, a.t.ctx, VL, vlHot, false);
+	CHECK(pr.result == HR::ParamReload::Written && bytes(a.g, a.vlData, vlHot.size()) == vlHot);
+	// put back again (a second room): the same bytes again
+	CHECK(HR::RevertForNetplay(a.g, a.t.ctx, item(IC, icMod, true), HR::AsideWay::Param, true, true, true, std::string()).result ==
+		HR::NetRevert::InPlace && a.g.R32(a.o1 + 0x24) == c.g.R32(c.o1 + 0x24));
+
+	// what can't be put back, and what waits
+	HR::Bytes grown = ParamFile(2.0f, 4, 5, "abc");                  // (the modpack's has a group of 4: the game's copy 3)
+	r = HR::RevertForNetplay(a.g, a.t.ctx, item(IC, grown, true), HR::AsideWay::Param, true, true, true, std::string());
+	CHECK(r.result == HR::NetRevert::Held && r.why.find("its layout isn't the modpack's") != std::string::npos);
+	r = HR::RevertForNetplay(a.g, a.t.ctx, item(VL, HR::Bytes(), true), HR::AsideWay::Param, true, true, true, "its packed folder data/param/ "
+		"isn't in the modpack on this PC (the game's own, in its archives)");
+	CHECK(r.result == HR::NetRevert::Held && r.why.find("the game's own") != std::string::npos);
+	r = HR::RevertForNetplay(a.g, a.t.ctx, item(VL, vlMod, true), HR::AsideWay::Param, true, true, false, std::string());
+	CHECK(r.result == HR::NetRevert::Held && r.why.find("couldn't be written") != std::string::npos);   // (no copy for a node kept as it is)
+	a.g.W16(a.ic + 0x10, 0xa00A);
+	CHECK(HR::RevertForNetplay(a.g, a.t.ctx, item(IC, icMod, true), HR::AsideWay::Param, true, true, true, std::string()).result ==
+		HR::NetRevert::Wait);                         // being read
+	a.g.W16(a.ic + 0x10, 0xa000);                     // not loaded, its objects still parsed from it: only a restart
+	r = HR::RevertForNetplay(a.g, a.t.ctx, item(IC, icMod, true), HR::AsideWay::Param, true, true, true, std::string());
+	CHECK(r.result == HR::NetRevert::Held && r.why.find("2 param object(s)") != std::string::npos && r.why.find("restart") != std::string::npos);
+	a.g.W32(a.o1 + PARAM_NODE, 0), a.g.W32(a.o3 + PARAM_NODE, 0);   // (no object parsed from it now: its node, as 0254's)
+	CHECK(HR::RevertForNetplay(a.g, a.t.ctx, item(IC, icMod, true), HR::AsideWay::Param, true, true, true, std::string()).result == HR::NetRevert::Node);
+	a.g.W16(a.vl + 0x10, 0xa000);                     // a fighter_param*.bin not loaded: its node (the next set-up reads it)
+	CHECK(HR::RevertForNetplay(a.g, a.t.ctx, item(VL, vlMod, true), HR::AsideWay::Param, true, true, true, std::string()).result == HR::NetRevert::Node);
+	// a loose one the game doesn't reference: in place, then its node brought back too (clean)
+	a.t.Folder("data/param/ui/");
+	const uint32_t uiData = 0x10452000;
+	const HR::Bytes uiHot = ParamFile(5.0f, 1, 9, "u"), uiMod = ParamFile(6.0f, 1, 8, "u");
+	a.g.Write(uiData, uiHot.data(), uiHot.size());
+	a.t.File("data/param/ui/ui_character_db.bin", 1, (uint32_t)uiHot.size(), uiData, 0x2108, 0);
+	r = HR::RevertForNetplay(a.g, a.t.ctx, item("data/param/ui/ui_character_db.bin", uiMod, false), HR::AsideWay::Param, true, true, false,
+		std::string());
+	CHECK(r.result == HR::NetRevert::InPlace && r.clean && bytes(a.g, uiData, uiMod.size()) == uiMod);
+	// 0221's: loaded (edited as it loaded): wait; let go of: its node
+	const uint32_t lm = a.t.File("data/param/ui/ui_button_sequence.bin", 1, 64, 0x10453000, 0x2108, 0);
+	CHECK(HR::RevertForNetplay(a.g, a.t.ctx, item("data/param/ui/ui_button_sequence.bin", HR::Bytes(), false), HR::AsideWay::Af0221, true, true,
+		true, std::string()).result == HR::NetRevert::Wait);
+	a.g.W16(lm + 0x10, 0x2100);
+	CHECK(HR::RevertForNetplay(a.g, a.t.ctx, item("data/param/ui/ui_button_sequence.bin", HR::Bytes(), false), HR::AsideWay::Af0221, true, true,
+		true, std::string()).result == HR::NetRevert::Node);
+	// 0261's words not this exe's: a parameter file the game parsed (read this run) can't be read again
+	a.g.W16(a.ic + 0x10, 0xa008);
+	r = HR::RevertForNetplay(a.g, a.t.ctx, item(IC, icMod, true), HR::AsideWay::Param, false, true, true, std::string());
+	CHECK(r.result == HR::NetRevert::Held && r.why.find("0261's words") != std::string::npos);
+	CHECK(HR::RevertForNetplay(a.g, a.t.ctx, item(VL, vlMod, true), HR::AsideWay::Param, false, true, true, std::string()).result ==
+		HR::NetRevert::Node);                         // (not loaded now)
+	// no node: its redirect only
+	CHECK(HR::RevertForNetplay(a.g, a.t.ctx, item("data/param/item/none.bin", icMod, true), HR::AsideWay::Param, true, true, true,
+		std::string()).result == HR::NetRevert::Node);
+}
+#endif
+
 int main(int argc, char** argv)
 {
 	const fs::path out = argc > 1 ? fs::path(argv[1]) : fs::temp_directory_path() / "hotreload_test";
@@ -1618,6 +1813,9 @@ int main(int argc, char** argv)
 #endif
 #ifdef SMASH4_HOTRELOAD_0261
 	TestParams0261();                                // 0261
+#endif
+#ifdef SMASH4_HOTRELOAD_0263
+	TestNetRevert0263(out);                          // 0263
 #endif
 	printf("hotreload_test: %d checks, %d failed\n", s_ok + s_fail, s_fail);
 	return s_fail ? 1 : 0;

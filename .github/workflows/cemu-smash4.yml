@@ -244,6 +244,13 @@ jobs:
                         b"0261 reads a file again only when its values alone changed"):
                   assert s in b, s.decode() + " isn't in Cemu_release.exe"
               print("Cemu_release.exe: the parameter files read again by the game's parse (0261) are in")
+          # 0263: every hot-reloaded file set aside for netplay (a parameter file the game holds put back in place with the modpack's bytes)
+          if int(last) >= 263:
+              for s in (b"CEMU_SMASH4_HOTRELOAD_NETREVERT", b"0263: every hot-reloaded file set aside for netplay: {}",
+                        b"0263: {}: put back in place ({} bytes of the modpack's over the game's copy{}; {:.1f} ms): {}",
+                        b"; 0263: {} of them put back in place"):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              print("Cemu_release.exe: every hot-reloaded file set aside for netplay (0263) is in")
           PY
 
       - name: Package

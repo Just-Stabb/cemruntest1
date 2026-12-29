@@ -1,0 +1,537 @@
+diff --git a/src/Cafe/Smash4/Smash4HotReload.cpp b/src/Cafe/Smash4/Smash4HotReload.cpp
+index e074860..4c110ea 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.cpp
++++ b/src/Cafe/Smash4/Smash4HotReload.cpp
+@@ -2797,4 +2797,215 @@ namespace Smash4HotReload
+ 			}
+ 		}
+ 	}
++
++	// ---------------------------------------------------------------- patch 0263: netplay sets aside every hot-reloaded file
++	const char* AsideWayName(AsideWay w)
++	{
++		switch (w)
++		{
++		case AsideWay::Node: return "its node";
++		case AsideWay::Param: return "in place (a parameter file)";
++		case AsideWay::Af0221: return "its node once the game lets go of it (0221's)";
++		default: return "not while the game runs";
++		}
++	}
++	const char* NetRevertName(NetRevert::Result r)
++	{
++		switch (r)
++		{
++		case NetRevert::InPlace: return "put back in place";
++		case NetRevert::Node: return "its node";
++		case NetRevert::Wait: return "not yet";
++		default: return "can't be put back while the game runs";
++		}
++	}
++
++	AsideWay AsideWayOf(const std::string& path, bool opened, std::string& why)
++	{
++		why.clear();
++		const std::string leaf = Leaf(path);
++		if (leaf == "wifi.lm" || leaf == "menu.msbt" || leaf == "ui_button_sequence.bin")
++			return AsideWay::Af0221;
++		if (IsParamFile(path) || KindOf(path) == Kind::FighterParam)
++			return AsideWay::Param;
++		return KeptForRun(path, opened, why) ? AsideWay::Held : AsideWay::Node;
++	}
++
++	bool ModpackBytes(const Table& mod, const std::string& key, const std::string& vpath, const Listing& disk, Bytes& out, std::string& why)
++	{
++		out.clear();
++		why.clear();
++		const Entry* e = mod.Find(key);
++		if (!e || e->Folder())
++		{
++			why = "not in the modpack's table";
++			return false;
++		}
++		auto onPc = [&](const std::string& k) -> const DiskFile* {
++			auto f = disk.find(k);
++			return f == disk.end() || f->second.drop || f->second.host.empty() ? nullptr : &f->second;
++		};
++		auto range = [&](const fs::path& host, uint64_t off, uint32_t n, Bytes& b) {
++			std::ifstream in(host, std::ios::binary);
++			if (!in)
++				return false;
++			in.seekg((std::streamoff)off);
++			b.resize(n);
++			in.read((char*)b.data(), (std::streamsize)n);
++			return in.gcount() == (std::streamsize)n;
++		};
++		auto finish = [&](Bytes raw) {
++			if (e->cmp == e->dec)
++				out = std::move(raw);
++			else if (!Inflate(raw.data(), raw.size(), e->dec, out))
++			{
++				out.clear();
++				why = "its compressed bytes on this PC don't inflate to the table's size";
++				return false;
++			}
++			return true;
++		};
++		// a region's copy ("data(us_en)/x"): its own path first
++		const std::string region = StartsWith(vpath, "data(") && vpath.find('/') != std::string::npos ? vpath.substr(0, vpath.find('/')) : std::string();
++		const std::string pkg = PackageOf(mod, key);
++		Bytes raw;
++		if (pkg.empty())
++		{
++			for (const std::string& k : { vpath, key })
++				if (const DiskFile* f = k.empty() ? nullptr : onPc(k))
++				{
++					if (f->size != e->cmp)
++					{
++						why = "its file on this PC is " + std::to_string(f->size) + " bytes, the modpack's table says " + std::to_string(e->cmp);
++						return false;
++					}
++					if (!range(f->host, 0, e->cmp, raw))
++					{
++						why = "its file on this PC can't be read";
++						return false;
++					}
++					return finish(std::move(raw));
++				}
++			why = "the modpack has no file of it on this PC (the game's own, in its archives)";
++			return false;
++		}
++		std::vector<std::string> keys;
++		if (!region.empty() && StartsWith(pkg, "data/"))
++			keys.push_back(region + pkg.substr(4) + "packed");
++		keys.push_back(pkg + "packed");
++		for (const std::string& k : keys)
++			if (const DiskFile* f = onPc(k))
++			{
++				if ((uint64_t)e->off + e->cmp > f->size)
++				{
++					why = "its packed folder's file (" + k + ") is shorter than the modpack's table says";
++					return false;
++				}
++				if (!range(f->host, e->off, e->cmp, raw))
++				{
++					why = "its packed folder's file (" + k + ") can't be read";
++					return false;
++				}
++				return finish(std::move(raw));
++			}
++		why = "its packed folder " + pkg + " isn't in the modpack on this PC (the game's own, in its archives)";
++		return false;
++	}
++
++	NetRevert RevertForNetplay(Guest& g, uint32_t ctx, const Item& it, AsideWay way, bool parse, bool opened, bool copyReady,
++		const std::string& noData)
++	{
++		NetRevert r;
++		const uint32_t node = FindNode(g, ctx, it.path);
++		if (!node || (way != AsideWay::Param && way != AsideWay::Af0221))
++		{
++			r.result = NetRevert::Node;                // (no node: its redirect only; another way: 0254's)
++			return r;
++		}
++		const NodeInfo n = ReadNode(g, node);
++		if (n.flags & 2)
++		{
++			r.result = NetRevert::Wait;
++			r.why = "being read (" + n.Text() + ")";
++			return r;
++		}
++		if (n.flags & 0x40)
++		{
++			r.result = NetRevert::Wait;
++			r.why = "a reload of it pending";
++			return r;
++		}
++		const bool paramFile = IsParamFile(it.path) || Leaf(it.path) == "ui_button_sequence.bin";
++		// a parameter file whose node the game no longer has loaded: its values live on in the objects parsed from it, if any
++		auto parsedFrom = [&](std::string& why) {
++			if (!paramFile)
++				return false;
++			if (!parse)
++			{
++				std::string kw;
++				if (!KeptForRun(it.path, opened, kw))
++					return false;
++				why = kw + " (0261's words aren't this exe's: its param objects can't be read)";
++				return true;
++			}
++			uint32_t walked = 0;
++			const std::vector<uint32_t> objs = ParamObjectsOf(g, node, n.eff, walked);
++			if (objs.empty())
++				return false;
++			why = "the game parsed it into " + std::to_string(objs.size()) + " param object(s) and no longer has it loaded (" + n.Text() +
++				"): only a restart puts their values back";
++			return true;
++		};
++		if (way == AsideWay::Af0221)
++		{
++			if (n.loaded())
++			{
++				r.result = NetRevert::Wait;
++				r.why = "loaded (" + n.Text() + "), 0221 edited it as the game loaded it (the Add Friend button): put back once the game lets go of it";
++				return r;
++			}
++			r.result = parsedFrom(r.why) ? NetRevert::Held : NetRevert::Node;
++			return r;
++		}
++		if (!n.loaded())
++		{
++			r.result = parsedFrom(r.why) ? NetRevert::Held : NetRevert::Node;   // (fighter_param*.bin: read again at the next set-up)
++			return r;
++		}
++		if (it.data.empty())
++		{
++			r.why = "loaded (" + n.Text() + ") and " + (noData.empty() ? std::string("the modpack's bytes of it aren't on this PC") : noData);
++			return r;
++		}
++		const bool objects = IsParamFile(it.path);
++		if (objects && !parse)
++		{
++			r.why = "loaded and parsed by the game, and 0261's words aren't this exe's (its param objects can't be read again)";
++			return r;
++		}
++		r.clean = !it.inPack && !n.refs && !(n.locks & 0x7FFF) && n.eff == node;
++		if (!r.clean && !copyReady)
++		{
++			r.why = "the modpack's copy of it couldn't be written in smash4_hotreload_work (the disk full?)";
++			return r;
++		}
++		r.pr = ReloadParamFile(g, ctx, it.path, it.data, objects);
++		if (r.pr.result == ParamReload::Refused)
++		{
++			r.result = r.pr.why.rfind("a reload of it is pending", 0) == 0 ? NetRevert::Wait : NetRevert::Held;
++			r.why = r.pr.why.rfind("group ", 0) == 0 || r.pr.why.find("text value") != std::string::npos || r.pr.why.find("type changed") !=
++				std::string::npos || r.pr.why.find("values added") != std::string::npos || r.pr.why.find("length changed") != std::string::npos ?
++				"its layout isn't the modpack's (" + r.pr.why + "): the game would make its storage again" : r.pr.why;
++			return r;
++		}
++		if (objects && r.pr.objects != r.pr.parsed)
++		{
++			r.why = std::to_string(r.pr.objects - r.pr.parsed) + " of its " + std::to_string(r.pr.objects) + " param object(s) not parsed again (" +
++				(r.pr.why.empty() ? std::string("the game's parse failed") : r.pr.why) + ")";
++			return r;
++		}
++		r.result = NetRevert::InPlace;
++		return r;
++	}
+ }
++
+diff --git a/src/Cafe/Smash4/Smash4HotReload.h b/src/Cafe/Smash4/Smash4HotReload.h
+index cdd9c89..0b75ddc 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.h
++++ b/src/Cafe/Smash4/Smash4HotReload.h
+@@ -19,6 +19,9 @@
+ // Patch 0261: data/param/ files read again by the game's own parse while it runs (no restart: the training reset or the next match), when
+ // their layout is unchanged; the tests check SMASH4_HOTRELOAD_0261.
+ #define SMASH4_HOTRELOAD_0261 1
++// Patch 0263: netplay sets aside every hot-reloaded file (a parameter file the game holds or parsed put back in place, by the game's own
++// parse, with the modpack's bytes); the tests check SMASH4_HOTRELOAD_0263.
++#define SMASH4_HOTRELOAD_0263 1
+ #include <cstdint>
+ #include <filesystem>
+ #include <functional>
+@@ -455,5 +458,41 @@ namespace Smash4HotReload
+ 	ParamReload ReloadParamFile(Guest& g, uint32_t ctx, const std::string& path, const Bytes& now, bool parseObjects);
+ 	// (the watcher's thread) a plan's parameter files timed for the next safe point (a training reset or a match's set-up) and said so
+ 	void ParamsAtSafePoints(Plan& plan);
+-}
+ 
++	// ---- patch 0263: netplay sets aside every hot-reloaded file (docs/hot-reload-research.md 13) ----
++	// 0254 put a file back by its node (sizes, flags, redirect) and refused the room for a file the game kept: a packed folder's file it
++	// keeps loaded (param/'s, the whole run), a parameter file it read into its param objects (at the start, or 0261's at a reset). 0263
++	// puts those back too, the way they were loaded: the modpack's bytes over the node's copy (the same layout: only values differ) and,
++	// for a parameter file, every param object parsed from it read again by the game's own parse (0261's three calls); fighter_param*.bin
++	// is read again from those bytes by each battle's set-up (FighterParamManager 0x02EA5BC0) and each fighter's creation (its
++	// fighter_param_vl_<name>.bin, 0x02EA6BC4). What still can't be put back is named (AsideWay Held, NetRevert Held).
++	enum class AsideWay { Node, Param, Af0221, Held };
++	const char* AsideWayName(AsideWay w);
++	// how a file the running game has from the hot reload folder goes back to the modpack's: its node (0254's way), in place with the
++	// modpack's bytes (a parameter file: data/param/, fighter_param*.bin), 0221's three files (put back by their node once the game lets
++	// go of them: 0221 edits the modpack's again as they load), or never while the game runs (why: a file of a kind the game may keep
++	// after reading it, other than these, read this run). opened: the game opened the folder's copy of it this run
++	AsideWay AsideWayOf(const std::string& path, bool opened, std::string& why);
++	// the modpack's own bytes of a file as the game uses them (inflated when its entry says cmp != dec): its loose file, or its slice
++	// [off, off + cmp) of its packed folder's file (<folder>packed); vpath: its path below content/patch ("data(us_en)/..." for a region's
++	// copy; empty: key). false (why) when this PC has none: the game's own archives (a file the modpack doesn't have)
++	bool ModpackBytes(const Table& mod, const std::string& key, const std::string& vpath, const Listing& disk, Bytes& out, std::string& why);
++	struct NetRevert
++	{
++		enum Result { InPlace, Node, Wait, Held } result = Held;
++		bool clean = false;          // (InPlace) the node may be brought back to the modpack's entry as well (loose, not referenced, not
++		                             // locked, its own): RefreshNode then; else it keeps its sizes and flags, served the modpack's copy
++		std::string why;
++		ParamReload pr;
++	};
++	const char* NetRevertName(NetRevert::Result r);
++	// (the game's thread, a pause's safe point, the context's mutex held) a file of way Param / Af0221 put back: it.data the modpack's
++	// bytes (empty: noData says why). Param: loaded -> InPlace (ReloadParamFile with the modpack's bytes; a data/param/ file's objects
++	// parsed again when parse, i.e. 0261's words as read; every object must parse) or Held (its layout isn't the modpack's: a group's
++	// count, a text; a step after the parse, a reader not read; no modpack bytes on this PC; ...); not loaded -> Node, or Held when param
++	// objects of the game's are parsed from it (their values stay: only a restart). Af0221: loaded -> Wait; else Node (or Held as
++	// above for ui_button_sequence.bin). Being read / a reload pending -> Wait. copyReady: the modpack's copy for the redirect is written
++	// (a node that keeps the folder's sizes is served it); without it only a clean put-back is allowed
++	NetRevert RevertForNetplay(Guest& g, uint32_t ctx, const Item& it, AsideWay way, bool parse, bool opened, bool copyReady,
++		const std::string& noData);
++}
+diff --git a/src/Cafe/Smash4/Smash4HotReload.inl b/src/Cafe/Smash4/Smash4HotReload.inl
+index 3b48b61..9778da8 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.inl
++++ b/src/Cafe/Smash4/Smash4HotReload.inl
+@@ -38,6 +38,22 @@
+ // packed folder the same way, then 0244's FighterParamManager. Anything else (a group's count, a text, a step after the parse) still needs a
+ // restart, named in the log. CEMU_SMASH4_HOTRELOAD_PARAMS2=off: as before. Never in a room, a session or a rollback mode (HrAllowedNow); a
+ // file read this way is held for netplay until a restart (HrAsidePlan, as HR::KeptForRun).
++// patch 0263: (the user: "Can you make it so all hot reload files are ignored during netplay?"; 0262's room refused "the game holds 1
++// file(s) of the hot reload folder that can't be put back ...: data/param/fighter/fighter_param_vl_toonlink.bin (loaded (node ... flags
++// 0xa008 refs 0 locks 0 ...): put back once the game lets go of it)") the pause puts back what 0254 held too: a file of a packed folder the
++// game keeps loaded (param/'s, held for the whole run by the static Resource 0x10576AE4: 0254 changed a packed file's node only while not
++// loaded, so that one waited for ever), a parameter file the game read into its param objects at the start (HR::KeptForRun's) and one
++// 0261 read again at a reset (s_hrP2Applied): the modpack's bytes (its loose file, or its slice of its packed folder's file: HR::ModpackBytes,
++// on the watcher's thread) over the node's copy, the same layout only (HR::RevertForNetplay: 0261's HR::ReloadParamFile in reverse), every
++// param object parsed from it read again by the game's own three calls; fighter_param*.bin are read again from those bytes by each battle's
++// set-up (FighterParamManager 0x02EA5BC0) and each fighter's creation (fighter_param_vl_<name>.bin, 0x02EA6BC4). A node that can't take the
++// modpack's entry while loaded keeps its sizes and is served a copy of the modpack's bytes at its length (kept/<n>/, so a read later gives
++// the same bytes); one that can (loose, not referenced) is brought back as 0254 does. 0221's three files go back by their node once the game
++// lets go of them (0221 edits the modpack's as they load). Done at the scene step in the room's menus before the pause is marked done (a
++// match's mark waits for it, M1), so both PCs' games hold the same bytes and values before the first netplay frame. Still refused (named): a
++// file whose layout isn't the modpack's (a group's count, a text), a parameter file the game parsed and no longer has loaded, one with a
++// step after its parse or a reader not read, a loaded file of the game's own archives (no modpack bytes on the PC), a file of another kind
++// the game read this run. CEMU_SMASH4_HOTRELOAD_NETREVERT=off: as 0262.
+ 
+ namespace HR = Smash4HotReload;
+ 
+@@ -130,6 +146,7 @@ struct HrDropCopy
+ 	fs::path host;                                // the kept copy the game is served
+ 	uint32 served = 0;                            // its bytes (the table's cmp = dec)
+ 	uint64 size = 0;                              // the folder file's own bytes (inflated)
++	bool reverted = false;                        // 0263: put back in place for netplay: `host` is a copy of the modpack's bytes
+ };
+ static std::map<std::string, HrDropCopy> s_hrDropCopy;  // (s_hrMu) the game's path -> what the running game reads of it
+ static std::map<std::string, HR::Table> s_hrDropBase;   // (s_hrMu) the modpack's tables (the merge's base), by name
+@@ -176,6 +193,13 @@ static std::map<std::string, bool> s_hrViewDirOnPc;
+ static std::mutex s_hrOpenMu;
+ static std::set<std::string> s_hrOpened;
+ static fs::path s_hrKeptDir;
++// 0263: the pause puts back what 0254 held (s_hrMu): each item's way, the modpack's copy a node that keeps its sizes is served, why the
++// modpack's bytes of an item aren't on this PC
++static bool s_hrRevertOn = true;                              // CEMU_SMASH4_HOTRELOAD_NETREVERT
++static std::map<std::string, HR::AsideWay> s_hrAsideWay;      // (by table path)
++static std::map<std::string, HrDropCopy> s_hrAsideCopy;
++static std::map<std::string, std::string> s_hrAsideNoData;
++static uint32 s_hrInPlace = 0;                                // this pause's files put back in place
+ 
+ static void HrLog(const std::string& t)
+ {
+@@ -308,7 +332,8 @@ static void HrCountServingLocked()
+ 	const HR::Table* mod = HrModTableLocked();
+ 	uint32 n = 0, gh = 0;
+ 	for (auto& [gp, c] : s_hrDropCopy)
+-		(mod && !mod->Find(HR::TableKey(gp)) ? gh : n)++;
++		if (!c.reverted)                              // 0263: (put back in place: served the modpack's bytes)
++			(mod && !mod->Find(HR::TableKey(gp)) ? gh : n)++;
+ 	s_hrServing = n;
+ 	s_hrGhosts = gh;
+ }
+@@ -875,7 +900,8 @@ static void HrAsidePlan(HR::Watcher& w)
+ 		else
+ 			++it;
+ 	s_hrAsideWork.clear(), s_hrHeldNow.clear(), s_hrHeldRun.clear();
+-	s_hrAsideDone = s_hrAsidePlanned = 0;
++	s_hrAsideWay.clear(), s_hrAsideCopy.clear(), s_hrAsideNoData.clear();
++	s_hrAsideDone = s_hrAsidePlanned = s_hrInPlace = 0;
+ 	// what the running game reads from the folder now (a ghost kept as it is)
+ 	const HR::Table* mod = HrModTableLocked();
+ 	std::set<std::string> previous;
+@@ -936,6 +962,7 @@ static void HrAsidePlan(HR::Watcher& w)
+ 		changed.insert(HR::DROP_KEY + gp);
+ 	const HR::Plan plan = HR::MakePlan(s_hrLive, &ov.table, modListing, changed, HrReadFile, false, &dm);
+ 	std::set<std::string> covered;
++	fs::path gen;                                     // 0263: the modpack's copies (kept/<n>/)
+ 	if (plan.fatal)
+ 		for (const std::string& gp : back)
+ 			s_hrHeldRun[gp] = plan.fatalWhy, covered.insert(gp);
+@@ -950,6 +977,38 @@ static void HrAsidePlan(HR::Watcher& w)
+ 			continue;                                  // (a ghost, or not the folder's)
+ 		covered.insert(gp);
+ 		std::string kw;
++		if (s_hrRevertOn)
++		{
++			// 0263: a parameter file in place with the modpack's bytes (read here, off the game's thread), 0221's by their node once let go
++			const HR::AsideWay way = HR::AsideWayOf(gp, HrOpenedThisRun(gp), kw);
++			if (way == HR::AsideWay::Held || it.when == HR::When::Refused || (it.when == HR::When::Restart && way != HR::AsideWay::Af0221))
++			{
++				s_hrHeldRun[gp] = way == HR::AsideWay::Held ? kw : it.why;
++				continue;
++			}
++			HR::Item w = it;
++			if (way == HR::AsideWay::Param)
++			{
++				std::string mw;
++				if (w.data.empty() && !HR::ModpackBytes(ov.table, w.path, w.vpath, modListing, w.data, mw))
++					s_hrAsideNoData[w.path] = mw;
++				w.noData = w.data.empty();
++				if (auto c = s_hrDropCopy.find(gp); c != s_hrDropCopy.end() && !w.data.empty())
++				{
++					if (gen.empty())
++						gen = HrWorkDir() / "kept" / fmt::format("{}", ++s_hrDropGen);
++					const fs::path host = gen / _utf8ToPath(gp);
++					std::string ww;
++					if (HrWriteCopy(host, w.data, c->second.served, ww))
++						s_hrAsideCopy[w.path] = { host, c->second.served, (uint64)w.data.size() };
++					else
++						HrLogF("0263:   {}: the modpack's copy not written ({}): put back only if its node can take the modpack's entry", gp, ww);
++				}
++			}
++			s_hrAsideWay[w.path] = way;
++			s_hrAsideWork[w.path] = std::move(w);
++			continue;
++		}
+ 		if (it.when == HR::When::Restart || it.when == HR::When::Refused)
+ 			s_hrHeldRun[gp] = it.why;
+ 		else if (s_hrP2Applied.count(gp) || s_hrP2Applied.count(it.path))
+@@ -964,8 +1023,10 @@ static void HrAsidePlan(HR::Watcher& w)
+ 			s_hrHeldRun[gp] = "no way back to the modpack's found (smash4_hotreload.log)";
+ 	s_hrAsidePlanned = (uint32)s_hrAsideWork.size();
+ 	for (auto& [p, it] : s_hrAsideWork)
+-		HrLogF("0254:   {}: back to {} ({} bytes{})", it.vpath.empty() ? it.path : it.vpath, it.redirectRemove && it.redirectHost.empty() ?
+-			"the game's own file" : "the modpack's", it.now.dec, it.inPack ? ", in a packed folder" : "");
++		HrLogF("0254:   {}: back to {} ({} bytes{}){}", it.vpath.empty() ? it.path : it.vpath, it.redirectRemove && it.redirectHost.empty() ?
++			"the game's own file" : "the modpack's", it.now.dec, it.inPack ? ", in a packed folder" : "", s_hrAsideWay.count(p) ?
++			fmt::format(" (0263: {}{})", HR::AsideWayName(s_hrAsideWay[p]), s_hrAsideNoData.count(p) ? "; " + s_hrAsideNoData[p] : std::string()) :
++			std::string());
+ 	for (auto& [gp, w2] : s_hrHeldRun)
+ 		HrLogF("0254:   {}: can't be put back while the game runs: {}", gp, w2);
+ 	finish(fmt::format("{} file(s) of the folder's to put back, {} can't be while the game runs, {} only the folder has stay", s_hrAsideWork.size(),
+@@ -1593,6 +1654,79 @@ static void HrAsideApplyLocked()
+ 			const HR::NodeInfo n = HR::ReadNode(g, node);
+ 			std::string why;
+ 			HR::NodeResult r = HR::NodeResult::NoNode;
++			// 0263: a parameter file (or 0221's) the game holds or parsed: put back in place with the modpack's bytes, by the game's parse
++			if (const auto wy = s_hrAsideWay.find(it->first); node && s_hrRevertOn && wy != s_hrAsideWay.end() &&
++				(wy->second == HR::AsideWay::Param || wy->second == HR::AsideWay::Af0221))
++			{
++				const auto cp = s_hrAsideCopy.find(it->first);
++				const auto nd = s_hrAsideNoData.find(it->first);
++				const double t0 = (double)NowNs() / 1e6;
++				const HR::NetRevert rv = HR::RevertForNetplay(g, ctx, item, wy->second, s_hrP2On, HrOpenedThisRun(gp), cp != s_hrAsideCopy.end(),
++					nd == s_hrAsideNoData.end() ? std::string() : nd->second);
++				for (const std::string& l : rv.pr.lines)
++					HrLogF("0263:   {}: {}", gp, l);
++				if (rv.result == HR::NetRevert::Wait)
++				{
++					s_hrHeldNow[gp] = rv.why;
++					++it;
++					continue;
++				}
++				if (rv.result == HR::NetRevert::Held)
++				{
++					s_hrHeldRun[gp] = rv.why;
++					HrLogF("0263: {}: can't be put back while the game runs: {}", gp, rv.why);
++					it = s_hrAsideWork.erase(it);
++					continue;
++				}
++				if (rv.result == HR::NetRevert::InPlace)
++				{
++					bool whole = false;
++					if (rv.clean)
++					{
++						std::string w2;
++						const HR::NodeResult nr = HR::RefreshNode(g, ctx, node, item, w2);
++						whole = nr == HR::NodeResult::Replaced || nr == HR::NodeResult::Same || nr == HR::NodeResult::Sized;
++						if (!whole)
++							HrLogF("0263:   {}: its node kept as it is ({}{}): served the modpack's copy", gp, HR::NodeResultName(nr),
++								w2.empty() ? std::string() : ": " + w2);
++					}
++					if (whole)
++					{
++						HrDropSwitchedLocked(item);           // its node and its redirect the modpack's, as 0254's
++						HR::Plan one;
++						one.items.push_back(item);
++						HR::ApplyToLive(s_hrLive, one, { item.path });
++					}
++					else if (cp != s_hrAsideCopy.end())
++					{
++						// its sizes and flags stay the folder's (loaded, or in a packed folder): any read of it later gets the modpack's bytes
++						fscDeviceRedirect_replace("vol/content/patch/" + gp, cp->second.served, cp->second.host, 0x7FFFFFFF);
++						HrViewAdd(gp);
++						if (auto d = s_hrDropCopy.find(gp); d != s_hrDropCopy.end())
++							d->second.host = cp->second.host, d->second.reverted = true;
++						HrCountServingLocked();
++					}
++					else
++					{
++						s_hrHeldRun[gp] = "its values put back, but the modpack's copy for its node couldn't be written (smash4_hotreload_work): restart "
++							"Cemu without it";
++						it = s_hrAsideWork.erase(it);
++						continue;
++					}
++					s_hrP2Applied.erase(gp), s_hrP2Applied.erase(item.path);
++					const bool vl = HR::KindOf(item.path) == HR::Kind::FighterParam;
++					HrLogF("0263: {}: put back in place ({} bytes of the modpack's over the game's copy{}; {:.1f} ms): {}", gp, item.data.size(),
++						whole ? ", its node the modpack's entry again" : ", its node's sizes kept, served the modpack's copy", (double)NowNs() / 1e6 - t0,
++						!vl ? fmt::format("{} param object(s) read again by the game's parse", rv.pr.parsed) : item.path.find("fighter_param_vl_") !=
++						std::string::npos ? std::string("each fighter's creation reads it (0x02EA6BC4)") :
++						std::string("each battle's set-up reads it (FighterParamManager 0x02EA5BC0)"));
++					s_hrInPlace++;
++					done++;
++					it = s_hrAsideWork.erase(it);
++					continue;
++				}
++				// (Node: its node, as 0254's)
++			}
+ 			if (node)
+ 			{
+ 				if (n.flags & 2)
+@@ -1648,7 +1782,8 @@ static void HrAsideApplyLocked()
+ 	if (was == HA_RESTORE)
+ 	{
+ 		s_hrAside = HA_PAUSED;
+-		const std::string line = fmt::format("Hot reload paused for netplay ({} file(s) set aside)", s_hrAsideDone);
++		const std::string line = fmt::format("Hot reload paused for netplay ({} file(s) set aside)", s_hrAsideDone) + (s_hrInPlace ?
++			fmt::format("; 0263: {} of them put back in place", s_hrInPlace) : std::string());
+ 		const std::string tail = held ? fmt::format("; {} can't be put back while the game runs ({}): restart Cemu without them before netplay "
+ 			"(smash4_hotreload.log)", held, names(s_hrHeldNow, s_hrHeldRun)) : std::string();
+ 		HrLogF("0254: {}{}; {} file(s) only the folder has stay (nothing of the modpack's asks for them); the room's hashes and check: the "
+@@ -1674,8 +1809,9 @@ static void HrResume()
+ 	const uint32 done = s_hrAsideDone;
+ 	const bool shown = s_hrPauseShown;
+ 	s_hrAsideWork.clear(), s_hrHeldNow.clear(), s_hrHeldRun.clear();
++	s_hrAsideWay.clear(), s_hrAsideCopy.clear(), s_hrAsideNoData.clear();   // 0263
+ 	s_hrAsideLeft = 0;
+-	s_hrAsideDone = s_hrAsidePlanned = 0;
++	s_hrAsideDone = s_hrAsidePlanned = s_hrInPlace = 0;
+ 	HrPublishHeldLocked();
+ 	s_hrResumes++;
+ 	s_hrNetGoneAt = 0;
+@@ -1764,7 +1900,8 @@ static void HrInstall()
+ 	{
+ 		std::unique_lock _l(s_hrMu);
+ 		s_hrAsideWork.clear(), s_hrHeldNow.clear(), s_hrHeldRun.clear();
+-		s_hrAsideDone = s_hrAsidePlanned = 0;
++		s_hrAsideWay.clear(), s_hrAsideCopy.clear(), s_hrAsideNoData.clear();   // 0263
++		s_hrAsideDone = s_hrAsidePlanned = s_hrInPlace = 0;
+ 		HrPublishHeldLocked();
+ 	}
+ 	s_hrAside = HA_ACTIVE;
+@@ -1790,6 +1927,8 @@ static void HrInstall()
+ 	s_hrParamsAtReset = !(pm && IEq(pm, "match"));
+ 	const char* p2 = Setting("CEMU_SMASH4_HOTRELOAD_PARAMS2");
+ 	s_hrP2On = !(p2 && (IEq(p2, "off") || !strcmp(p2, "0")));
++	const char* nr = Setting("CEMU_SMASH4_HOTRELOAD_NETREVERT");       // 0263
++	s_hrRevertOn = !(nr && (IEq(nr, "off") || !strcmp(nr, "0")));
+ 	const char* lm = Setting("CEMU_SMASH4_HOTRELOAD_LOADED");
+ 	s_hrReplaceLoaded = !(lm && IEq(lm, "keep"));
+ 	uint32 v;
+@@ -1889,6 +2028,10 @@ static void HrInstall()
+ 	HrLog("0254: netplay ignores the hot reload folder: in a With Friends room, a room match or a netplay session hot reload pauses and the "
+ 		"files the game has from the folder go back to the modpack's (in the room's menus, before any match); the room's hashes are the "
+ 		"modpack's files; out of the room it resumes and the folder's files load at the next training reset or match");
++	HrLogF("0263: every hot-reloaded file set aside for netplay: {}", s_hrRevertOn ? std::string("on (a parameter file the game holds or parsed is "
++		"put back in place with the modpack's bytes, read again by the game's parse; CEMU_SMASH4_HOTRELOAD_NETREVERT=off: as 0262)") :
++		fmt::format("off (CEMU_SMASH4_HOTRELOAD_NETREVERT={} in {}): a file the game holds or parsed refuses the room until a restart, as 0262",
++		nr ? nr : "off", HrSettingFrom("CEMU_SMASH4_HOTRELOAD_NETREVERT")));
+ 	HrLogF("0244: install: hot reload {} (local play only: never in a room, a netplay session or a rollback mode); R 0x{:08x} the training "
+ 		"reset, M 0x{:08x} a battle's set-up; {} words as read; new files: {} (CEMU_SMASH4_HOTRELOAD_NEW); fighter params at a reset: {} "
+ 		"(CEMU_SMASH4_HOTRELOAD_PARAMS); a file the game has loaded: {} (CEMU_SMASH4_HOTRELOAD_LOADED)", s_hrMode == HR_LOG ?
