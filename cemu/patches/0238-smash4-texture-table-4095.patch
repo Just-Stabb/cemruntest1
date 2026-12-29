@@ -1,0 +1,134 @@
+diff --git a/src/Cafe/Smash4/Smash4Probe.cpp b/src/Cafe/Smash4/Smash4Probe.cpp
+index 70d545b2..8b054233 100644
+--- a/src/Cafe/Smash4/Smash4Probe.cpp
++++ b/src/Cafe/Smash4/Smash4Probe.cpp
+@@ -26691,10 +26691,39 @@ namespace Smash4Probe
+ 		return (want & 0xFC000003) == 0x48000001 && (got & 0xFC000003) == 0x48000003;
+ 	}
+ 
++	// 0238: the texture manager's table as this exe has it. The base game's (the manager [0x10423B18] -> its block: the records at
++	// + handle * 0x68 (the texture at +0x1C), the slot table at +0x3401C, -1 free) holds handles 1 - 0x7FF (2047 textures): the modpack's
++	// select screen asks more (its portraits from Samus on blank, docs/kind-expansion.md "The panel portrait"). The exe's step tex_slots
++	// (tools/tex_slots_cave.py, "TXS1" at 0x04C45000) grows it to handles 1 - 0xFFF (4095): the records where they were, the slot table at
++	// +0x6C13C, every bound 0x800 -> 0x1000 and count 0x7FF -> 0xFFF. Its magic and two of its words (the ones 0196 / 0199 check) say which.
++	struct RbTexTable { uint32 n, slots; };          // n: the handles' bound (1 .. n - 1); slots: the slot table's offset in the block
++	static RbTexTable RbTexTableNow()
++	{
++		if (memory_isAddressRangeAccessible(0x04C45000, 4) && memory_readU32(0x04C45000) == 0x54585331 &&
++			memory_readU32(0x0333F11C) == 0x39000FFF && memory_readU32(0x0333F644) == 0x28041000)
++			return { 0x1000, 0x6C13C };
++		return { 0x800, 0x3401C };
++	}
++	// a checked word the step tex_slots changed (on a tex_slots exe only): the word it holds there now; 0 for any other
++	static uint32 RbTexSlotsWord(uint32 a, uint32 want)
++	{
++		static const uint32 pairs[][3] = {
++			{ 0x0333F644, 0x28040800, 0x28041000 },   // the record: cmplwi r4, 0x800 -> 0x1000 (0196)
++			{ 0x0333F11C, 0x390007FF, 0x39000FFF },   // the texture make 0x0333F094: li r8, 0x7ff -> 0xfff (0199)
++		};
++		if (RbTexTableNow().n != 0x1000)
++			return 0;
++		for (const auto& p : pairs)
++			if (p[0] == a && p[1] == want)
++				return p[2];
++		return 0;
++	}
++
+ 	static bool RbNgWordsOk(const RbF2Word* w, size_t n, std::string& bad)
+ 	{
+ 		for (size_t i = 0; i < n; i++)
+-			if (!RbWordAsLoaded(memory_readU32(w[i].a), w[i].w))
++			if (!RbWordAsLoaded(memory_readU32(w[i].a), w[i].w) && (memory_readU32(w[i].a) != RbTexSlotsWord(w[i].a, w[i].w) ||
++				!RbTexSlotsWord(w[i].a, w[i].w)))           // 0238: a word the step tex_slots changed, as it has it
+ 				bad += fmt::format("{}0x{:08x} is 0x{:08x}, expected 0x{:08x} ({})", bad.empty() ? "" : "; ", w[i].a, memory_readU32(w[i].a), w[i].w, w[i].what);
+ 		return bad.empty();
+ 	}
+@@ -39651,6 +39680,7 @@ namespace Smash4Probe
+ 	constexpr uint32 RB_PI_CALL = 0x0309EC38, RB_PI_AFTER = 0x0309EC3C;        // bl 0x033006B0; mr r6, r3
+ 	constexpr uint32 RB_PI_MAKE = 0x03301BB0, RB_PI_PITCH = 0x03301C48, RB_PI_LOCK = 0x03301C7C, RB_PI_UNLOCK = 0x03301CB0, RB_PI_FREE = 0x0330087C;
+ 	constexpr uint32 RB_PI_MGR = 0x10423B18;          // the texture manager (its records [mgr] + handle * 0x68, the texture at +0x1C)
++	// (its handles 1 - 0x7FF, or 1 - 0xFFF on a tex_slots exe: RbTexTableNow(), 0238)
+ 	constexpr uint32 RB_PI_MAX_TEX = 256;             // the largest texture 0196 makes (the Profile screen asks 512: the pane scales it)
+ 	constexpr uint32 GX2_RGBA8 = 0x1A, GX2_RGBA8_SRGB = 0x41A;
+ 	static const RbF2Word s_piWords[] = {
+@@ -39759,26 +39789,29 @@ namespace Smash4Probe
+ 	static uint32 RbPiHandleObj(uint32 handle)
+ 	{
+ 		const uint32 mgr = memory_readU32(RB_PI_MGR);
+-		if (!handle || handle >= 0x800 || !RbFp4Mapped(mgr, 4))
++		const RbTexTable tt = RbTexTableNow();          // 0238: the table's bound and slot table, as this exe has them
++		if (!handle || handle >= tt.n || !RbFp4Mapped(mgr, 4))
+ 			return 0;
+ 		const uint32 t = memory_readU32(mgr);
+-		if (!RbFp4Mapped(t, 0x34020 + 0x7FF * 4) || memory_readU32(t + 0x3401C + 4 * handle) == 0xFFFFFFFFu)
++		if (!RbFp4Mapped(t, tt.slots + tt.n * 4) || memory_readU32(t + tt.slots + 4 * handle) == 0xFFFFFFFFu)
+ 			return 0;
+ 		const uint32 rec = t + handle * 0x68;
+ 		return RbFp4Mapped(rec, 0x68) ? memory_readU32(rec + 0x1C) : 0;
+ 	}
+-	// the texture table's free entries (the manager [0x10423B18] -> its table: 0x7FF entries from +0x34020, -1 free; -1: not readable)
++	// the texture table's free entries (the manager [0x10423B18] -> its table: 0x7FF entries from +0x34020, -1 free; -1: not readable;
++	// 0238: 0xFFF entries from +0x6C140 on a tex_slots exe)
+ 	static int RbPiFreeHandles()
+ 	{
+ 		const uint32 mgr = memory_readU32(RB_PI_MGR);
+ 		if (!RbFp4Mapped(mgr, 4))
+ 			return -1;
+ 		const uint32 t = memory_readU32(mgr);
+-		if (!RbFp4Mapped(t, 0x34020 + 0x7FF * 4))
++		const RbTexTable tt = RbTexTableNow();
++		if (!RbFp4Mapped(t, tt.slots + tt.n * 4))
+ 			return -1;
+ 		int n = 0;
+-		for (uint32 k = 0; k < 0x7FF; k++)
+-			n += memory_readU32(t + 0x34020 + 4 * k) == 0xFFFFFFFFu ? 1 : 0;
++		for (uint32 k = 1; k < tt.n; k++)
++			n += memory_readU32(t + tt.slots + 4 * k) == 0xFFFFFFFFu ? 1 : 0;
+ 		return n;
+ 	}
+ 	static std::mutex s_piMu;                         // (the counters and the scene's tally: the game thread and the tests)
+@@ -39827,7 +39860,7 @@ namespace Smash4Probe
+ 	static std::string RbPiReadSurface(PPCInterpreter_t* hc, uint32 handle, RbPiSurface& s)
+ 	{
+ 		const uint32 mgr = RbFpRead32(RB_PI_MGR);
+-		if (!RbFp4Mapped(mgr, 4) || handle >= 0x800)
++		if (!RbFp4Mapped(mgr, 4) || handle >= RbTexTableNow().n)   // (0238: 0x1000 on a tex_slots exe)
+ 			return fmt::format("the texture manager [0x10423B18] {} (the handle 0x{:x})", RbFp4Ptr(mgr), handle);
+ 		const uint32 recs = RbFpRead32(mgr), rec = recs + handle * 0x68;
+ 		const uint32 tex = RbFp4Mapped(rec, 0x68) ? RbFpRead32(rec + 0x1C) : 0;
+@@ -40099,14 +40132,15 @@ namespace Smash4Probe
+ 		_l.lock();
+ 		bool spare = false;
+ 		std::string spareText;
+-		if (!handle || handle >= 0x800)
++		const uint32 texN = RbTexTableNow().n;          // 0238: the handles' bound (0x1000 on a tex_slots exe)
++		if (!handle || handle >= texN)
+ 		{
+ 			// 0199: -1 is 0x0333F094's "no free entry in the texture table": the spare made earlier, when there is one of this size
+ 			if (handle == 0xFFFFFFFFu)
+ 				s_piFull++;
+ 			const int freeN = RbPiFreeHandles();
+ 			const std::string table = handle != 0xFFFFFFFFu ? std::string() : freeN < 0 ? std::string(" (no free entry in the texture table)") :
+-				fmt::format(" (no free entry in the texture table: {} of its 2047 free now)", freeN);
++				fmt::format(" (no free entry in the texture table: {} of its {} free now)", freeN, texN - 1);
+ 			if (handle == 0xFFFFFFFFu && s_piSpare.handle && (!s_piSpareObj || RbPiHandleObj(s_piSpare.handle) != s_piSpareObj))
+ 			{
+ 				// (the spare's entry freed or another texture's since it was made: forgotten, never written)
+@@ -40164,7 +40198,7 @@ namespace Smash4Probe
+ 			// 0199: the spare for a later make that finds the table full (kept unregistered: nothing frees it)
+ 			const uint32 sh = RbPiGuest(hCPU, RB_PI_MAKE, 2, size, size, 1, 0, 0);
+ 			RbPiSurface ss;
+-			if (sh && sh < 0x800 && RbPiReadSurface(hCPU, sh, ss).empty() && (s_piSpareObj = RbPiHandleObj(sh)) != 0)
++			if (sh && sh < texN && RbPiReadSurface(hCPU, sh, ss).empty() && (s_piSpareObj = RbPiHandleObj(sh)) != 0)
+ 			{
+ 				s_piSpareImg = ss.imagePtr;
+ 				s_piSpare.handle = sh;
+@@ -40172,7 +40206,7 @@ namespace Smash4Probe
+ 				s_piSpareMade++;
+ 				spareText = fmt::format("; 0199: a spare {} x {} texture 0x{:x} made (for a make the full texture table refuses)", size, size, sh);
+ 			}
+-			else if (sh && sh < 0x800)
++			else if (sh && sh < texN)
+ 			{
+ 				s_piSpareObj = 0;
+ 				RbPiGuest(hCPU, RB_PI_FREE, sh);          // (its surface not readable: freed again, no spare)

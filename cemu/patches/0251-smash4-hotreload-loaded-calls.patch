@@ -1,0 +1,120 @@
+diff --git a/src/Cafe/Smash4/Smash4HotReload.h b/src/Cafe/Smash4/Smash4HotReload.h
+index 53802f2..e937919 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.h
++++ b/src/Cafe/Smash4/Smash4HotReload.h
+@@ -7,6 +7,8 @@
+ // memory and PPCCoreCallback and places the two hooks.
+ // Patch 0246: the gate on what runs (normal play), both hot reload folders (DropFolders); the tests check SMASH4_HOTRELOAD_0246.
+ #define SMASH4_HOTRELOAD_0246 1
++// Patch 0251: the mutex calls read as Cemu's loader leaves them (a bl or its bla to the loader's trampoline); the tests check SMASH4_HOTRELOAD_0251.
++#define SMASH4_HOTRELOAD_0251 1
+ #include <cstdint>
+ #include <filesystem>
+ #include <functional>
+@@ -206,8 +208,11 @@ namespace Smash4HotReload
+ 		constexpr uint32_t CTX_REGION = 0x133EA0;               // the region string {len, char[]} ("(us_en)")
+ 		constexpr uint32_t NODE_ALIGN = 0x032D4C18, NODE_ALLOC = 0x032D48C8, NODE_FREE_DATA = 0x032D403C, NODE_HEAP = 0x032D3FE8;
+ 		constexpr uint32_t NODE_OWNER = 0x032D3578, BLOCK_FREE = 0x032D4488;
+-		// OSLockMutex / OSUnlockMutex: imports, so the probe reads their stubs from these calls (bl) at run time
++		// OSLockMutex / OSUnlockMutex: imports, so the probe reads their targets from these calls at run time. 0251: the exe's words are
++		// bl (CALL_LOCK_BL / CALL_UNLOCK_BL, to the RPX's import stubs 0x04B80698 / 0x04B80A68), but Cemu's loader makes each an absolute
++		// bla to its far-jump trampoline (out of a bl's reach): memory holds 0x48xxxxx3 there, never the file's word
+ 		constexpr uint32_t CALL_LOCK = 0x032D4154, CALL_UNLOCK = 0x032D4170;
++		constexpr uint32_t CALL_LOCK_BL = 0x498AC545, CALL_UNLOCK_BL = 0x498AC8F9;
+ 		constexpr uint32_t DEV_REFRESH = 0x032DBD38;
+ 		constexpr uint32_t FIGHTER_HOLDER = 0x102FF68C, WEAPON_HOLDER = 0x1034124C, PARAM_MGR = 0x102FF448;
+ 		constexpr uint32_t ACMD_SET = 0x02BEE1CC;               // (set head, file): converts a file with +4 == 2 in place
+diff --git a/src/Cafe/Smash4/Smash4HotReload.inl b/src/Cafe/Smash4/Smash4HotReload.inl
+index cb2fd9e..3c4d6e2 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.inl
++++ b/src/Cafe/Smash4/Smash4HotReload.inl
+@@ -236,13 +236,57 @@ struct HrGuest final : HR::Guest
+ 	void Log(const std::string& t) override { HrLog(t); }
+ };
+ 
+-// a bl's target as Cemu relocated it (an import's stub: OSLockMutex / OSUnlockMutex)
++// a call's target as Cemu relocated it (an import: OSLockMutex / OSUnlockMutex). 0251: a call into a system library is out of a bl's
++// reach from the game's code, so Cemu's loader (RPLLoader_ApplySingleReloc, RPL_RELOC_REL24) makes the exe's bl an absolute bla to a
++// far-jump trampoline in its own low memory (0174's RbWordAsLoaded; run 109: 0x48E10D63 for the exe's 0x497F3681). 0244 - 0250 took a
++// bl only, so at 0x032D4154 / 0x032D4170 they read 0 and hot reload was never placed in Cemu (the user's "this exe's code isn't the one
++// hot reload reads (the mutex calls)"; the store test held the exe's bl). Now a bl: its target (at + LI); a bla: LI, the loader's
++// trampoline, which jumps to the import (calling it is the game's own call). 0 for any other word (not a call: refused)
+ static uint32 HrBlTarget(uint32 at)
+ {
+ 	const uint32 w = memory_readU32(at);
+-	if ((w & 0xFC000003) != 0x48000001)
++	const uint32 li = (uint32)((sint32)((w & 0x03FFFFFC) << 6) >> 6);
++	if ((w & 0xFC000003) == 0x48000001)
++		return at + li;                                 // bl
++	if ((w & 0xFC000003) == 0x48000003)
++		return li;                                      // bla (Cemu's loader: its trampoline)
++	return 0;
++}
++
++// 0251: where Cemu's far-jump trampoline at t jumps (rpl.cpp's _generateTrampolineFarJump: addi r11, 0, lo; addis r11, r11, ha;
++// mtctr r11; bctr), for the log only; 0 when t doesn't hold one
++static uint32 HrTrampolineDest(uint32 t)
++{
++	if (!RbFp4Mapped(t, 16))
+ 		return 0;
+-	return at + (uint32)((sint32)((w & 0x03FFFFFC) << 6) >> 6);
++	const uint32 a = memory_readU32(t), b = memory_readU32(t + 4);
++	if ((a & 0xFFFF0000) != 0x39600000 || (b & 0xFFFF0000) != 0x3D6B0000 || memory_readU32(t + 8) != 0x7D6903A6 ||
++		memory_readU32(t + 12) != 0x4E800420)
++		return 0;
++	return ((b & 0xFFFF) << 16) + (uint32)(sint32)(sint16)(a & 0xFFFF);
++}
++
++// 0251: a mutex call as memory holds it ("0x032d4154 is 0x48e10d63 (bla 0x00e10d60: Cemu's trampoline to 0x...)")
++static std::string HrCallText(uint32 at)
++{
++	const uint32 w = memory_readU32(at), t = HrBlTarget(at);
++	if (!t)
++		return fmt::format("0x{:08x} is 0x{:08x} (not a call)", at, w);
++	if (!(w & 2))
++		return fmt::format("0x{:08x} is 0x{:08x} (bl 0x{:08x})", at, w, t);
++	const uint32 d = HrTrampolineDest(t);
++	return fmt::format("0x{:08x} is 0x{:08x} (bla 0x{:08x}: Cemu's trampoline{})", at, w, t, d ? fmt::format(" to 0x{:08x}", d) :
++		std::string(", not read as one"));
++}
++
++// 0251: empty when both mutex calls are calls; else what was read and what was expected
++static std::string HrMutexCallsWhy()
++{
++	if (HrBlTarget(HR::A::CALL_LOCK) && HrBlTarget(HR::A::CALL_UNLOCK))
++		return {};
++	return fmt::format("the mutex calls: {}, {}; expected each the exe's bl (0x{:08x} / 0x{:08x}: OSLockMutex / OSUnlockMutex) or the bla "
++		"Cemu's loader makes of it (0x48xxxxx3)", HrCallText(HR::A::CALL_LOCK), HrCallText(HR::A::CALL_UNLOCK), HR::A::CALL_LOCK_BL,
++		HR::A::CALL_UNLOCK_BL);
+ }
+ 
+ static bool HrReadFile(const HR::DiskFile& f, HR::Bytes& out, std::string& why)
+@@ -1089,12 +1133,15 @@ static void HrInstall()
+ 		return;
+ 	}
+ 	std::string bad;
+-	if (!RbNgWordsOk(s_hrWords, std::size(s_hrWords), bad) || !HrBlTarget(HR::A::CALL_LOCK) || !HrBlTarget(HR::A::CALL_UNLOCK))
++	RbNgWordsOk(s_hrWords, std::size(s_hrWords), bad);
++	if (const std::string mw = HrMutexCallsWhy(); !mw.empty())
++		bad += (bad.empty() ? "" : "; ") + mw;          // 0251: what the two words are, what was expected
++	if (!bad.empty())
+ 	{
+ 		s_hrMode = HR_OFF;
+-		Log("[hr] 0244: hot reload NOT placed (this exe's code isn't the one read: {})", bad.empty() ? std::string("the mutex calls") : bad);
+-		HrOff(fmt::format("this exe's code isn't the one hot reload reads ({}): its hooks not placed{}", bad.empty() ? std::string("the "
+-			"mutex calls") : bad, s_hrDropAllowed ? " (the hot reload folder is still given to the game at the start)" : ""));
++		Log("[hr] 0244: hot reload NOT placed (this exe's code isn't the one read: {})", bad);
++		HrOff(fmt::format("this exe's code isn't the one hot reload reads ({}): its hooks not placed{}", bad, s_hrDropAllowed ?
++			" (the hot reload folder is still given to the game at the start)" : ""));
+ 		return;
+ 	}
+ 	if (!HookExact(HR_RESET, HR_RESET_WORD, "hrReset", "the training reset (0244 R)"))
+@@ -1111,6 +1158,8 @@ static void HrInstall()
+ 		return;
+ 	}
+ 	s_hrPlaced = true;
++	HrLogF("0251: the mutex calls as loaded: OSLockMutex's {}, OSUnlockMutex's {}", HrCallText(HR::A::CALL_LOCK),
++		HrCallText(HR::A::CALL_UNLOCK));
+ 	HrLogF("0244: install: hot reload {} (local play only: never in a room, a netplay session or a rollback mode); R 0x{:08x} the training "
+ 		"reset, M 0x{:08x} a battle's set-up; {} words as read; new files: {} (CEMU_SMASH4_HOTRELOAD_NEW); fighter params at a reset: {} "
+ 		"(CEMU_SMASH4_HOTRELOAD_PARAMS); a file the game has loaded: {} (CEMU_SMASH4_HOTRELOAD_LOADED)", s_hrMode == HR_LOG ?

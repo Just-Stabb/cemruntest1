@@ -1,0 +1,1238 @@
+//! smash4_iroh: a small C API over iroh (QUIC peer-to-peer) for Smash 4 netplay.
+//!
+//! One `Net` object runs its own tokio runtime on two worker threads. The game thread only calls
+//! the non-blocking functions below (status, send, receive); everything that waits (binding,
+//! reaching a relay, hole-punching, accepting) happens on the runtime.
+//!
+//! Each room (each `host()` call) binds a new endpoint with a fresh secret key, so the endpoint id in
+//! a code is used for one room only, and the room nonce is checked too (as part of the ALPN), so an
+//! old code can't join a later room. Nothing here logs or returns an IP address.
+
+pub mod code;
+mod ffi;
+pub mod friends;
+
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use bytes::Bytes;
+use iroh::{
+    address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher, PkarrResolver},
+    defaults::prod,
+    endpoint::{presets, Connection, ConnectionError, PortmapperConfig, SendDatagramError},
+    Endpoint, EndpointAddr, PublicKey, RelayMode, RelayUrl, SecretKey, TransportAddr,
+};
+
+pub use code::{CodeError, Invite};
+
+/// Error / result codes (also in smash4_iroh.h).
+pub mod err {
+    pub const OK: i32 = 0;
+    pub const PENDING: i32 = 1;
+    pub const INVALID_ARG: i32 = -1;
+    pub const BAD_STATE: i32 = -2;
+    pub const CODE_LENGTH: i32 = -3;
+    pub const CODE_CHAR: i32 = -4;
+    pub const CODE_CHECKSUM: i32 = -5;
+    pub const CODE_VERSION: i32 = -6;
+    pub const NOT_CONNECTED: i32 = -7;
+    pub const TOO_BIG: i32 = -8;
+    pub const BUFFER_SMALL: i32 = -9;
+    pub const BIND_FAILED: i32 = -10;
+    pub const CONNECT_FAILED: i32 = -11;
+    pub const ROOM_GONE: i32 = -12;
+    pub const TIMEOUT: i32 = -13;
+    pub const PEER_CLOSED: i32 = -14;
+    pub const CONNECTION_LOST: i32 = -15;
+    pub const RELAY_MISMATCH: i32 = -16;
+    pub const RUNTIME: i32 = -17;
+    /// 0213: a room invite code where a Friend Code is wanted
+    pub const NOT_FRIEND_CODE: i32 = -18;
+    /// 0213: the friends service: this code is this player's own
+    pub const OWN_CODE: i32 = -19;
+    /// 0213: the friends service: the list is full (friends::MAX_FRIENDS)
+    pub const LIST_FULL: i32 = -20;
+    /// 0252: a friend's dial: no route (discovery found no relay for them and none of the relays tried answered for them)
+    pub const NO_ROUTE: i32 = -21;
+    /// 0252: a friend's dial: refused (reset by the other side, or closed by its QUIC stack)
+    pub const REFUSED: i32 = -22;
+    /// 0252: a friend's dial: the TLS handshake failed (a wrong key, an ALPN the other side doesn't serve: another program, or a
+    /// build without the friends service)
+    pub const TLS: i32 = -23;
+    /// 0252: Cemu's side: another Cemu on this PC holds this Friend Code's key (its lock file)
+    pub const KEY_IN_USE: i32 = -24;
+    /// The lowest code (s4i_error_text's table)
+    pub const MIN: i32 = -24;
+
+    pub fn text(code: i32) -> &'static str {
+        match code {
+            OK => "ok",
+            PENDING => "not ready yet",
+            INVALID_ARG => "invalid argument",
+            BAD_STATE => "not possible in the current state",
+            CODE_LENGTH => "the code has the wrong length (60 letters / digits)",
+            CODE_CHAR => "the code has a character that can't be in a code",
+            CODE_CHECKSUM => "the code has a typo (checksum mismatch)",
+            CODE_VERSION => "the code was made by a different version",
+            NOT_CONNECTED => "not connected",
+            TOO_BIG => "datagram too large for the current path",
+            BUFFER_SMALL => "receive buffer too small",
+            BIND_FAILED => "could not open the network endpoint",
+            CONNECT_FAILED => "could not reach the host",
+            ROOM_GONE => "that room is closed (old code or the host made a new room)",
+            TIMEOUT => "timed out reaching the host (room closed, host offline, or no route)",
+            PEER_CLOSED => "the other player closed the connection",
+            CONNECTION_LOST => "connection lost",
+            RELAY_MISMATCH => "the code needs the same relay setting as the host",
+            RUNTIME => "could not start the network thread",
+            NOT_FRIEND_CODE => "that's a room invite code, not a Friend Code",
+            OWN_CODE => "that's your own Friend Code",
+            LIST_FULL => "the friend list is full",
+            NO_ROUTE => "no route to them (discovery found no relay for them, and no relay tried answered)",
+            REFUSED => "refused (their side reset or closed the connection attempt)",
+            TLS => "the encrypted handshake failed (TLS / ALPN: not a Smash 4 friends service at that code?)",
+            KEY_IN_USE => "another Cemu on this PC is already using your Friend Code",
+            _ => "unknown error",
+        }
+    }
+}
+
+pub mod flags {
+    /// Use only relay paths (no direct UDP): testing / worst case.
+    pub const FORCE_RELAY: u32 = 1;
+    /// Publish nothing to n0's DNS and look nothing up: the code's relay hint is the only route.
+    pub const NO_DISCOVERY: u32 = 2;
+    /// Don't ask the local router for a port mapping (UPnP / NAT-PMP / PCP).
+    pub const NO_PORTMAP: u32 = 4;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum State {
+    Idle = 0,
+    /// Host: binding and reaching the relay; the code isn't ready.
+    Starting = 1,
+    /// Host: the code is ready, waiting for the guest.
+    Waiting = 2,
+    /// Guest: dialing.
+    Connecting = 3,
+    Connected = 4,
+    /// The connection ended (see `error`).
+    Closed = 5,
+    /// Couldn't start or connect (see `error`).
+    Failed = 6,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum PathKind {
+    None = 0,
+    Relay = 1,
+    Direct = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Role {
+    None = 0,
+    Host = 1,
+    Guest = 2,
+}
+
+/// A snapshot for the game / test program. Mirrors `S4iStatus` in the header.
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C)]
+pub struct Status {
+    pub state: i32,
+    pub role: i32,
+    pub path: i32,
+    pub rtt_us: i32,
+    pub max_datagram: i32,
+    pub ever_direct: i32,
+    pub ms_to_direct: i32,
+    pub ms_connected: i32,
+    pub num_paths: i32,
+    pub path_switches: i32,
+    pub first_path: i32,
+    pub reserved: i32,
+    pub error: i32,
+    pub relay_hint: i32,
+    pub sent: u64,
+    pub received: u64,
+    pub dropped_rx: u64,
+    pub send_errors: u64,
+    pub quic_lost_packets: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<Status>() == 96);
+
+/// Which relay the code points at. Index 1..4 are n0's public relays, 5 is a custom relay that both
+/// sides configure the same way.
+pub const HINT_NONE: u8 = 0;
+pub const HINT_CUSTOM: u8 = 5;
+
+pub(crate) fn n0_relay(hint: u8) -> Option<RelayUrl> {
+    let host = match hint {
+        1 => prod::NA_EAST_RELAY_HOSTNAME,
+        2 => prod::NA_WEST_RELAY_HOSTNAME,
+        3 => prod::EU_RELAY_HOSTNAME,
+        4 => prod::AP_RELAY_HOSTNAME,
+        _ => return None,
+    };
+    format!("https://{host}").parse().ok()
+}
+
+fn relay_host(u: &RelayUrl) -> String {
+    u.host_str().unwrap_or("").trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn hint_for(home: Option<&RelayUrl>, custom: Option<&RelayUrl>) -> u8 {
+    let Some(home) = home else { return HINT_NONE };
+    if let Some(c) = custom {
+        if relay_host(c) == relay_host(home) && c.port() == home.port() {
+            return HINT_CUSTOM;
+        }
+    }
+    (1..=4)
+        .find(|&h| n0_relay(h).map(|u| relay_host(&u) == relay_host(home)).unwrap_or(false))
+        .unwrap_or(HINT_NONE)
+}
+
+/// The QUIC application protocol id. The room nonce is part of it, so a guest with an old code fails
+/// the handshake.
+pub fn alpn_for(nonce: u32) -> Vec<u8> {
+    format!("smash4-iroh/1/{nonce:05x}").into_bytes()
+}
+
+const RX_QUEUE_MAX: usize = 4096;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const ONLINE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct Inner {
+    generation: u64,
+    state: Option<State>,
+    role: Option<Role>,
+    error: i32,
+    code: Option<String>,
+    relay_hint: u8,
+    endpoint: Option<Endpoint>,
+    conn: Option<Connection>,
+    connected_at: Option<Instant>,
+    first_direct_ms: Option<u32>,
+    first_path: Option<PathKind>,
+    last_path: Option<PathKind>,
+    path_switches: u32,
+    rx: VecDeque<Bytes>,
+    sent: u64,
+    received: u64,
+    dropped_rx: u64,
+    send_errors: u64,
+    /// Mesh mode (`max_peers` > 1, docs/rollback-4p.md): every connection of this endpoint, accepted or dialed, by index (stable for
+    /// the room: a closed one keeps its place).
+    peers: Vec<Peer>,
+    /// 0256: what happened to the room's connections, in words, for Cemu's log (`take_event`; the oldest dropped past EVENTS_MAX): the
+    /// home relay at the room's open, each attempt that came to the room (accepted on which path and relay, refused, timed out, another
+    /// room's), each dial's relays and end. Relay host names only (an address-only relay: "a relay of one's own"), never an IP or a code
+    events: VecDeque<String>,
+}
+
+const EVENTS_MAX: usize = 64;
+
+fn event(g: &mut Inner, text: String) {
+    if g.events.len() >= EVENTS_MAX {
+        g.events.pop_front();
+    }
+    g.events.push_back(text);
+}
+
+/// 0256: a relay by name for the log: n0's by host name and region, any other by host name; one whose host is an IP address (a local or
+/// custom relay given by address) never by its address
+fn relay_name(u: &RelayUrl) -> String {
+    let h = relay_host(u);
+    if h.parse::<std::net::IpAddr>().is_ok() || h.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok() {
+        return "a relay of one's own (set by address)".to_string();
+    }
+    let region = match (1..=4).find(|&i| n0_relay(i).map(|n| relay_host(&n) == h).unwrap_or(false)) {
+        Some(1) => " (n0's NA-east)",
+        Some(2) => " (n0's NA-west)",
+        Some(3) => " (n0's EU)",
+        Some(4) => " (n0's Asia-Pacific)",
+        _ => "",
+    };
+    format!("{h}{region}")
+}
+
+/// 0256: the path a connection is on, in words: "direct" or "relay NAME" (never an address)
+fn path_words(conn: &Connection) -> String {
+    for p in conn.paths().iter() {
+        if p.is_selected() {
+            return match p.remote_addr() {
+                TransportAddr::Relay(u) => format!("through the relay {}", relay_name(u)),
+                _ => "direct".to_string(),
+            };
+        }
+    }
+    "no path yet".to_string()
+}
+
+/// One connection of a mesh-mode endpoint (patch 0173: up to 4 players, every PC connected to every other).
+#[derive(Default)]
+struct Peer {
+    conn: Option<Connection>,
+    state: Option<State>,
+    error: i32,
+    /// this side dialed it (`dial`); else the room accepted it
+    dialed: bool,
+    relay_hint: u8,
+    connected_at: Option<Instant>,
+    first_direct_ms: Option<u32>,
+    first_path: Option<PathKind>,
+    last_path: Option<PathKind>,
+    path_switches: u32,
+    rx: VecDeque<Bytes>,
+    sent: u64,
+    received: u64,
+    dropped_rx: u64,
+    send_errors: u64,
+    /// 0256: a dial's task, stopped by `peer_close` (a dial given up mustn't connect later: once the host's join-back connection is up,
+    /// iroh knows the host's direct addresses and the given-up dial would reach the host's room as a second connection)
+    dial_task: Option<tokio::task::AbortHandle>,
+}
+
+impl Peer {
+    fn active(&self) -> bool {
+        matches!(self.state, Some(State::Connecting) | Some(State::Connected))
+    }
+}
+
+/// The most connections one endpoint takes in mesh mode.
+pub const MAX_PEERS: usize = 8;
+
+struct Shared {
+    inner: Mutex<Inner>,
+    /// 1: one guest per room (0162's rooms); more: mesh mode (`set_max_peers`)
+    max_peers: std::sync::atomic::AtomicUsize,
+    /// 0256: the relays every join / dial also goes through besides the code's (`set_dial_relays`); None: n0's four with n0's relays,
+    /// none with a relay of one's own
+    dial_relays: Mutex<Option<Vec<RelayUrl>>>,
+}
+
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    /// Runs `f` only if the room / join generation is still `gen`.
+    fn with_gen(&self, gen: u64, f: impl FnOnce(&mut Inner)) -> bool {
+        let mut g = self.lock();
+        if g.generation != gen {
+            return false;
+        }
+        f(&mut g);
+        true
+    }
+    fn fail(&self, gen: u64, code: i32) {
+        self.with_gen(gen, |g| {
+            g.state = Some(State::Failed);
+            g.error = code;
+        });
+    }
+}
+
+#[derive(Clone)]
+struct Config {
+    relay: Option<RelayUrl>,
+    flags: u32,
+}
+
+/// One network object: a runtime plus at most one room or join at a time.
+pub struct Net {
+    rt: Option<tokio::runtime::Runtime>,
+    cfg: Config,
+    shared: Arc<Shared>,
+}
+
+impl Net {
+    /// `relay`: `None` for n0's public relays, or a relay URL (both players must use the same one).
+    pub fn new(relay: Option<&str>, flags: u32) -> Result<Net, i32> {
+        let relay = match relay {
+            Some(s) if !s.trim().is_empty() => Some(s.trim().parse::<RelayUrl>().map_err(|_| err::INVALID_ARG)?),
+            _ => None,
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("smash4-iroh")
+            .enable_all()
+            .build()
+            .map_err(|_| err::RUNTIME)?;
+        Ok(Net {
+            rt: Some(rt),
+            cfg: Config { relay, flags },
+            shared: Arc::new(Shared {
+                inner: Mutex::new(Inner::default()),
+                max_peers: std::sync::atomic::AtomicUsize::new(1),
+                dial_relays: Mutex::new(None),
+            }),
+        })
+    }
+
+    fn rt(&self) -> &tokio::runtime::Runtime {
+        self.rt.as_ref().expect("runtime")
+    }
+
+    /// Ends the current room / connection (if any) without blocking and starts a new generation.
+    fn reset(&self) -> u64 {
+        let (old_ep, old_conn, old_peers, gen) = {
+            let mut g = self.shared.lock();
+            let gen = g.generation + 1;
+            let old_ep = g.endpoint.take();
+            let old_conn = g.conn.take();
+            let old_peers: Vec<Connection> = g.peers.iter_mut().filter_map(|p| p.conn.take()).collect();
+            *g = Inner { generation: gen, ..Inner::default() };
+            (old_ep, old_conn, old_peers, gen)
+        };
+        if let Some(c) = old_conn {
+            c.close(0u32.into(), b"room closed");
+        }
+        for c in old_peers {
+            c.close(0u32.into(), b"room closed");
+        }
+        if let Some(ep) = old_ep {
+            self.rt().spawn(async move { ep.close().await });
+        }
+        gen
+    }
+
+    /// Opens a new room: a fresh endpoint key and nonce. Poll `code()` for the invite code.
+    pub fn host(&self) -> i32 {
+        let gen = self.reset();
+        let nonce = rand::random::<u32>() & code::NONCE_MASK;
+        self.shared.with_gen(gen, |g| {
+            g.state = Some(State::Starting);
+            g.role = Some(Role::Host);
+        });
+        let shared = self.shared.clone();
+        let cfg = self.cfg.clone();
+        let mesh = self.mesh();
+        self.rt().spawn(run_host(shared, cfg, gen, nonce, mesh));
+        err::OK
+    }
+
+    /// 0173: how many connections the room takes (1 - 8; before `host`). 1 (the default): one guest per room, as 0162. More: mesh mode:
+    /// the room accepts up to `n` connections and `dial` adds outgoing ones on the same endpoint (every PC of a 3 - 4 player room
+    /// opens its own room and dials the others' codes, which the host hands out); each connection has its own index, queue and status.
+    pub fn set_max_peers(&self, n: i32) -> i32 {
+        if n < 1 || n as usize > MAX_PEERS {
+            return err::INVALID_ARG;
+        }
+        self.shared.max_peers.store(n as usize, std::sync::atomic::Ordering::SeqCst);
+        err::OK
+    }
+
+    /// 0256: the relays every join / dial also goes through, besides the one the code names (iroh sends the handshake on every path
+    /// it knows until one answers, as the friends service's dials since 0252). By default n0's four with n0's relays (a room code
+    /// names the host's home relay, or none when it had none within 10 s: then only discovery found the host), none with a relay of
+    /// one's own. A guest whose network can't reach the host's relay still can't reach the host this way (the host listens on its
+    /// home relay only): that case needs the host to dial the guest (`dial` on the host's room, the guest's code: 0256's join-back).
+    pub fn set_dial_relays(&self, urls: &[&str]) -> i32 {
+        let mut v = Vec::new();
+        for u in urls {
+            match u.trim().parse::<RelayUrl>() {
+                Ok(r) => v.push(r),
+                Err(_) => return err::INVALID_ARG,
+            }
+        }
+        *self.shared.dial_relays.lock().unwrap_or_else(|p| p.into_inner()) = Some(v);
+        err::OK
+    }
+
+    /// 0256 (mesh mode): ends connection `peer`: a connected one is closed (the other side sees PEER_CLOSED), one still dialing is
+    /// given up (CLOSED, error OK: if its handshake finishes later the connection is closed at once). Its index stays its own.
+    pub fn peer_close(&self, peer: i32) -> i32 {
+        let conn = {
+            let mut g = self.shared.lock();
+            let Some(p) = usize::try_from(peer).ok().and_then(|i| g.peers.get_mut(i)) else { return err::INVALID_ARG };
+            if !p.active() {
+                return err::OK;
+            }
+            p.state = Some(State::Closed);
+            p.error = err::OK;
+            if let Some(t) = p.dial_task.take() {
+                t.abort();
+            }
+            p.conn.take()
+        };
+        if let Some(c) = conn {
+            c.close(0u32.into(), b"closed");
+        }
+        err::OK
+    }
+
+    fn mesh(&self) -> bool {
+        self.shared.max_peers.load(std::sync::atomic::Ordering::SeqCst) > 1
+    }
+
+    /// 0173 (mesh mode, a room open with `host`): connects to another endpoint's code on this endpoint. Returns the new connection's index
+    /// at once (watch `peer_status`), or an error (a code error, BAD_STATE: not in mesh mode / no room, or the room's connections full).
+    pub fn dial(&self, code_text: &str) -> i32 {
+        if !self.mesh() {
+            return err::BAD_STATE;
+        }
+        let invite = match code::decode(code_text) {
+            Ok(i) => i,
+            Err(e) => return code_error(e),
+        };
+        if invite.relay_hint == HINT_CUSTOM && self.cfg.relay.is_none() {
+            return err::RELAY_MISMATCH;
+        }
+        let Ok(id) = PublicKey::from_bytes(&invite.endpoint_id) else {
+            return err::CODE_CHECKSUM;
+        };
+        let max = self.shared.max_peers.load(std::sync::atomic::Ordering::SeqCst);
+        let (gen, idx) = {
+            let mut g = self.shared.lock();
+            if g.role != Some(Role::Host) || matches!(g.state, Some(State::Failed) | Some(State::Closed) | None) {
+                return err::BAD_STATE;
+            }
+            if g.peers.iter().filter(|p| p.active()).count() >= max {
+                return err::BAD_STATE;
+            }
+            g.peers.push(Peer {
+                state: Some(State::Connecting),
+                dialed: true,
+                relay_hint: invite.relay_hint,
+                ..Peer::default()
+            });
+            (g.generation, g.peers.len() - 1)
+        };
+        let shared = self.shared.clone();
+        let cfg = self.cfg.clone();
+        let task = self.rt().spawn(run_dial(shared, cfg, gen, idx, invite, id)).abort_handle();
+        {
+            let mut g = self.shared.lock();
+            let same = g.generation == gen;
+            match g.peers.get_mut(idx) {
+                Some(p) if same && p.state == Some(State::Connecting) => p.dial_task = Some(task),
+                Some(p) if same && p.state == Some(State::Closed) && p.error == err::OK => task.abort(),   // (closed before this)
+                _ => {}
+            }
+        }
+        idx as i32
+    }
+
+    /// 0256: the next of the room's events in words (None: none waiting)
+    pub fn take_event(&self) -> Option<String> {
+        self.shared.lock().events.pop_front()
+    }
+
+    /// 0173: the connections made or being made (mesh mode; 0 otherwise).
+    pub fn peer_count(&self) -> i32 {
+        self.shared.lock().peers.len() as i32
+    }
+
+    /// 0173: sends one datagram on connection `peer` (mesh mode).
+    pub fn send_to(&self, peer: i32, data: &[u8]) -> i32 {
+        let conn = {
+            let g = self.shared.lock();
+            match g.peers.get(peer.max(0) as usize) {
+                Some(p) if peer >= 0 && p.state == Some(State::Connected) && p.conn.is_some() => p.conn.clone().expect("conn"),
+                Some(_) if peer >= 0 => return err::NOT_CONNECTED,
+                _ => return err::INVALID_ARG,
+            }
+        };
+        let r = conn.send_datagram(Bytes::copy_from_slice(data));
+        let mut g = self.shared.lock();
+        let Some(p) = g.peers.get_mut(peer as usize) else { return err::INVALID_ARG };
+        match r {
+            Ok(()) => {
+                p.sent += 1;
+                err::OK
+            }
+            Err(SendDatagramError::TooLarge) => {
+                p.send_errors += 1;
+                err::TOO_BIG
+            }
+            Err(_) => {
+                p.send_errors += 1;
+                err::NOT_CONNECTED
+            }
+        }
+    }
+
+    /// 0173: pops one datagram connection `peer` received. `Ok(0)` when none is waiting.
+    pub fn recv_from(&self, peer: i32, buf: &mut [u8]) -> Result<usize, i32> {
+        let mut g = self.shared.lock();
+        if peer < 0 {
+            return Err(err::INVALID_ARG);
+        }
+        let Some(p) = g.peers.get_mut(peer as usize) else { return Err(err::INVALID_ARG) };
+        let Some(front) = p.rx.front() else { return Ok(0) };
+        if front.len() > buf.len() {
+            return Err(err::BUFFER_SMALL);
+        }
+        let d = p.rx.pop_front().expect("front");
+        buf[..d.len()].copy_from_slice(&d);
+        Ok(d.len())
+    }
+
+    /// 0173: connection `peer`'s status (role: HOST when the room accepted it, GUEST when this side dialed it).
+    pub fn peer_status(&self, peer: i32) -> Result<Status, i32> {
+        let mut g = self.shared.lock();
+        if peer < 0 || peer as usize >= g.peers.len() {
+            return Err(err::INVALID_ARG);
+        }
+        let p = &mut g.peers[peer as usize];
+        let mut s = Status {
+            state: p.state.unwrap_or(State::Idle) as i32,
+            role: if p.dialed { Role::Guest } else { Role::Host } as i32,
+            rtt_us: -1,
+            ms_to_direct: -1,
+            ms_connected: -1,
+            error: p.error,
+            relay_hint: p.relay_hint as i32,
+            sent: p.sent,
+            received: p.received,
+            dropped_rx: p.dropped_rx,
+            send_errors: p.send_errors,
+            ..Status::default()
+        };
+        if let Some(conn) = p.conn.clone() {
+            let (kind, rtt, n) = selected_path(&conn);
+            note_peer_path(p, kind);
+            s.path = kind as i32;
+            s.rtt_us = rtt.map(|d| d.as_micros().min(i32::MAX as u128) as i32).unwrap_or(-1);
+            s.num_paths = n as i32;
+            s.max_datagram = conn.max_datagram_size().unwrap_or(0) as i32;
+            s.quic_lost_packets = conn.stats().lost_packets;
+            if let Some(t) = p.connected_at {
+                s.ms_connected = t.elapsed().as_millis().min(i32::MAX as u128) as i32;
+            }
+        }
+        s.ever_direct = p.first_direct_ms.is_some() as i32;
+        s.ms_to_direct = p.first_direct_ms.map(|v| v as i32).unwrap_or(-1);
+        s.path_switches = p.path_switches as i32;
+        s.first_path = p.first_path.unwrap_or(PathKind::None) as i32;
+        Ok(s)
+    }
+
+    /// Returns the invite code once the room is ready (`Err(PENDING)` until then).
+    pub fn code(&self) -> Result<String, i32> {
+        let g = self.shared.lock();
+        if let Some(c) = &g.code {
+            return Ok(c.clone());
+        }
+        match g.state {
+            Some(State::Starting) => Err(err::PENDING),
+            Some(State::Failed) => Err(g.error),
+            _ => Err(err::BAD_STATE),
+        }
+    }
+
+    /// Starts connecting to the room in `code`. Returns at once; watch `status()`.
+    pub fn join(&self, code_text: &str) -> i32 {
+        let invite = match code::decode(code_text) {
+            Ok(i) => i,
+            Err(e) => return code_error(e),
+        };
+        if invite.relay_hint == HINT_CUSTOM && self.cfg.relay.is_none() {
+            return err::RELAY_MISMATCH;
+        }
+        let Ok(id) = PublicKey::from_bytes(&invite.endpoint_id) else {
+            return err::CODE_CHECKSUM;
+        };
+        let gen = self.reset();
+        self.shared.with_gen(gen, |g| {
+            g.state = Some(State::Connecting);
+            g.role = Some(Role::Guest);
+            g.relay_hint = invite.relay_hint;
+        });
+        let shared = self.shared.clone();
+        let cfg = self.cfg.clone();
+        self.rt().spawn(run_guest(shared, cfg, gen, invite, id));
+        err::OK
+    }
+
+    /// Sends one unreliable datagram. Never blocks.
+    pub fn send(&self, data: &[u8]) -> i32 {
+        let conn = {
+            let g = self.shared.lock();
+            match (&g.conn, g.state) {
+                (Some(c), Some(State::Connected)) => c.clone(),
+                _ => return err::NOT_CONNECTED,
+            }
+        };
+        let r = conn.send_datagram(Bytes::copy_from_slice(data));
+        let mut g = self.shared.lock();
+        match r {
+            Ok(()) => {
+                g.sent += 1;
+                err::OK
+            }
+            Err(SendDatagramError::TooLarge) => {
+                g.send_errors += 1;
+                err::TOO_BIG
+            }
+            Err(_) => {
+                g.send_errors += 1;
+                err::NOT_CONNECTED
+            }
+        }
+    }
+
+    /// Pops one received datagram into `buf`. `Ok(0)` when none is waiting. Never blocks.
+    pub fn recv(&self, buf: &mut [u8]) -> Result<usize, i32> {
+        let mut g = self.shared.lock();
+        let Some(front) = g.rx.front() else { return Ok(0) };
+        if front.len() > buf.len() {
+            return Err(err::BUFFER_SMALL);
+        }
+        let d = g.rx.pop_front().expect("front");
+        buf[..d.len()].copy_from_slice(&d);
+        Ok(d.len())
+    }
+
+    pub fn status(&self) -> Status {
+        let mut g = self.shared.lock();
+        let mut s = Status {
+            state: g.state.unwrap_or(State::Idle) as i32,
+            role: g.role.unwrap_or(Role::None) as i32,
+            rtt_us: -1,
+            ms_to_direct: -1,
+            ms_connected: -1,
+            error: g.error,
+            relay_hint: g.relay_hint as i32,
+            sent: g.sent,
+            received: g.received,
+            dropped_rx: g.dropped_rx,
+            send_errors: g.send_errors,
+            ..Status::default()
+        };
+        if let Some(conn) = g.conn.clone() {
+            let (kind, rtt, n) = selected_path(&conn);
+            note_path(&mut g, kind);
+            s.path = kind as i32;
+            s.rtt_us = rtt.map(|d| d.as_micros().min(i32::MAX as u128) as i32).unwrap_or(-1);
+            s.num_paths = n as i32;
+            s.max_datagram = conn.max_datagram_size().unwrap_or(0) as i32;
+            s.quic_lost_packets = conn.stats().lost_packets;
+            if let Some(t) = g.connected_at {
+                s.ms_connected = t.elapsed().as_millis().min(i32::MAX as u128) as i32;
+            }
+        }
+        s.ever_direct = g.first_direct_ms.is_some() as i32;
+        s.ms_to_direct = g.first_direct_ms.map(|v| v as i32).unwrap_or(-1);
+        s.path_switches = g.path_switches as i32;
+        s.first_path = g.first_path.unwrap_or(PathKind::None) as i32;
+        s
+    }
+
+    /// Closes the room / connection and stops the runtime. Blocks for at most about half a second
+    /// (so the other side gets a clean "closed" instead of a time-out).
+    pub fn close(mut self) {
+        let (ep, conn, peers) = {
+            let mut g = self.shared.lock();
+            g.generation += 1;
+            g.state = Some(State::Closed);
+            let peers: Vec<Connection> = g.peers.iter_mut().filter_map(|p| p.conn.take()).collect();
+            (g.endpoint.take(), g.conn.take(), peers)
+        };
+        if let Some(c) = conn {
+            c.close(0u32.into(), b"bye");
+        }
+        for c in peers {
+            c.close(0u32.into(), b"bye");
+        }
+        if let Some(rt) = self.rt.take() {
+            if let Some(ep) = ep {
+                let _ = rt.block_on(async { tokio::time::timeout(Duration::from_millis(400), ep.close()).await });
+            }
+            rt.shutdown_timeout(Duration::from_millis(100));
+        }
+    }
+}
+
+impl Drop for Net {
+    fn drop(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+pub(crate) fn code_error(e: CodeError) -> i32 {
+    match e {
+        CodeError::Length => err::CODE_LENGTH,
+        CodeError::Character => err::CODE_CHAR,
+        CodeError::Checksum => err::CODE_CHECKSUM,
+        CodeError::Version => err::CODE_VERSION,
+        CodeError::NotFriendCode => err::NOT_FRIEND_CODE,
+    }
+}
+
+/// Checks a code without connecting (for a UI's "paste code" box).
+pub fn check_code(text: &str) -> i32 {
+    match code::decode(text) {
+        Ok(inv) if PublicKey::from_bytes(&inv.endpoint_id).is_ok() => err::OK,
+        Ok(_) => err::CODE_CHECKSUM,
+        Err(e) => code_error(e),
+    }
+}
+
+fn selected_path(conn: &Connection) -> (PathKind, Option<Duration>, usize) {
+    let paths = conn.paths();
+    let mut kind = PathKind::None;
+    let mut rtt = None;
+    let mut n = 0;
+    for p in paths.iter() {
+        n += 1;
+        if p.is_selected() {
+            kind = if p.is_ip() { PathKind::Direct } else { PathKind::Relay };
+            rtt = Some(p.rtt());
+        }
+    }
+    (kind, rtt, n)
+}
+
+fn note_path(g: &mut Inner, kind: PathKind) {
+    if kind == PathKind::None {
+        return;
+    }
+    if g.first_path.is_none() {
+        g.first_path = Some(kind);
+    }
+    if g.last_path.is_some() && g.last_path != Some(kind) {
+        g.path_switches += 1;
+    }
+    g.last_path = Some(kind);
+    if kind == PathKind::Direct && g.first_direct_ms.is_none() {
+        let ms = g.connected_at.map(|t| t.elapsed().as_millis() as u32).unwrap_or(0);
+        g.first_direct_ms = Some(ms);
+    }
+}
+
+fn note_peer_path(p: &mut Peer, kind: PathKind) {
+    if kind == PathKind::None {
+        return;
+    }
+    if p.first_path.is_none() {
+        p.first_path = Some(kind);
+    }
+    if p.last_path.is_some() && p.last_path != Some(kind) {
+        p.path_switches += 1;
+    }
+    p.last_path = Some(kind);
+    if kind == PathKind::Direct && p.first_direct_ms.is_none() {
+        let ms = p.connected_at.map(|t| t.elapsed().as_millis() as u32).unwrap_or(0);
+        p.first_direct_ms = Some(ms);
+    }
+}
+
+async fn bind(cfg: &Config, host_alpn: Option<Vec<u8>>, mesh: bool) -> Result<Endpoint, i32> {
+    let mut b = Endpoint::builder(presets::Minimal).secret_key(SecretKey::generate());
+    b = b.relay_mode(match &cfg.relay {
+        Some(u) => RelayMode::custom([u.clone()]),
+        None => RelayMode::Default,
+    });
+    if cfg.flags & flags::FORCE_RELAY != 0 {
+        b = b.clear_ip_transports();
+    }
+    if cfg.flags & flags::NO_PORTMAP != 0 {
+        b = b.portmapper_config(PortmapperConfig::Disabled);
+    }
+    if cfg.flags & flags::NO_DISCOVERY == 0 {
+        // Only the relay URL is ever published (no IP addresses): iroh's default for the pkarr
+        // publisher, set again here on the builder so a future default can't change it.
+        b = b.addr_filter(AddrFilter::relay_only());
+        if host_alpn.is_some() {
+            b = b.address_lookup(PkarrPublisher::n0_dns());
+            if mesh {
+                // 0173: a mesh endpoint also dials (the other players' codes): it looks keys up as a guest does
+                b = b.address_lookup(PkarrResolver::n0_dns()).address_lookup(DnsAddressLookup::n0_dns());
+            }
+        } else {
+            b = b.address_lookup(PkarrResolver::n0_dns()).address_lookup(DnsAddressLookup::n0_dns());
+        }
+    }
+    if let Some(a) = host_alpn {
+        b = b.alpns(vec![a]);
+    }
+    b.bind().await.map_err(|_| err::BIND_FAILED)
+}
+
+async fn run_host(shared: Arc<Shared>, cfg: Config, gen: u64, nonce: u32, mesh: bool) {
+    let alpn = alpn_for(nonce);
+    let ep = match bind(&cfg, Some(alpn.clone()), mesh).await {
+        Ok(ep) => ep,
+        Err(e) => return shared.fail(gen, e),
+    };
+    if !shared.with_gen(gen, |g| g.endpoint = Some(ep.clone())) {
+        ep.close().await;
+        return;
+    }
+    // Wait for the home relay so the code can name it. Without one (offline / blocked), the code
+    // has no relay hint and the guest relies on discovery or a direct route.
+    let _ = tokio::time::timeout(ONLINE_TIMEOUT, ep.online()).await;
+    let addr = ep.addr();
+    let hint = hint_for(addr.relay_urls().next(), cfg.relay.as_ref());
+    let code = code::encode(&Invite { relay_hint: hint, nonce, endpoint_id: *ep.id().as_bytes() });
+    let home = addr.relay_urls().next().map(relay_name);
+    if !shared.with_gen(gen, |g| {
+        g.code = Some(code);
+        g.relay_hint = hint;
+        g.state = Some(State::Waiting);
+        event(g, match &home {
+            Some(h) => format!("the room opened: its home relay {h} (the code names {})", if hint == HINT_NONE { "none: not one of n0's" } else { "it" }),
+            None => format!("the room opened with NO home relay (none reached in {} s): the code names none; a guest finds it only through \
+                discovery or a relay it dials anyway", ONLINE_TIMEOUT.as_secs()),
+        });
+    }) {
+        return;
+    }
+    // Accept one guest; refuse everyone else for the rest of the room (0173: mesh mode, up to max_peers connections in all).
+    while let Some(incoming) = ep.accept().await {
+        let busy = {
+            let g = shared.lock();
+            let max = shared.max_peers.load(std::sync::atomic::Ordering::SeqCst);
+            g.generation != gen || if mesh { g.peers.iter().filter(|p| p.active()).count() >= max } else { g.conn.is_some() }
+        };
+        if busy {
+            incoming.refuse();
+            shared.with_gen(gen, |g| event(g, "a connection attempt came: refused (the room is full)".to_string()));
+            continue;
+        }
+        let shared2 = shared.clone();
+        let alpn2 = alpn.clone();
+        tokio::spawn(async move {
+            let t0 = Instant::now();
+            let conn = match tokio::time::timeout(CONNECT_TIMEOUT, std::future::IntoFuture::into_future(incoming)).await {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    let text = format!("{e:?}");
+                    let why = if text.contains("error 120") || text.contains("NoApplicationProtocol") {
+                        "for another room (an old code)"
+                    } else if text.contains("TimedOut") || text.contains("timed out") {
+                        "its handshake timed out"
+                    } else {
+                        "its handshake failed"
+                    };
+                    shared2.with_gen(gen, |g| event(g, format!("a connection attempt came: {why} after {:.1} s", t0.elapsed().as_secs_f32())));
+                    return;
+                }
+                Err(_) => {
+                    shared2.with_gen(gen, |g| {
+                        event(g, format!("a connection attempt came: its handshake didn't finish in {} s", CONNECT_TIMEOUT.as_secs()))
+                    });
+                    return;
+                }
+            };
+            if conn.alpn() != alpn2.as_slice() {
+                conn.close(1u32.into(), b"wrong room");
+                shared2.with_gen(gen, |g| event(g, "a connection attempt came: for another room (an old code): closed".to_string()));
+                return;
+            }
+            let words = path_words(&conn);
+            shared2.with_gen(gen, |g| {
+                event(g, format!("a connection attempt came: accepted after {:.1} s, {words}", t0.elapsed().as_secs_f32()))
+            });
+            if mesh {
+                on_peer_connected(shared2, gen, None, conn);
+            } else {
+                on_connected(shared2, gen, conn);
+            }
+        });
+    }
+}
+
+/// The address a join / dial goes to: the code's relay (the host's home relay when it had one), and 0256: the dial relays too
+/// (`Net::set_dial_relays`; n0's four by default with n0's relays). Never an IP address: discovery (when on) finds the rest.
+fn dial_addr(shared: &Shared, cfg: &Config, invite: &Invite, id: PublicKey) -> EndpointAddr {
+    let mut addr = EndpointAddr::new(id);
+    match invite.relay_hint {
+        HINT_CUSTOM => {
+            if let Some(u) = &cfg.relay {
+                addr = addr.with_relay_url(u.clone());
+            }
+        }
+        h => {
+            if let Some(u) = n0_relay(h) {
+                addr = addr.with_relay_url(u);
+            }
+        }
+    }
+    let extra = shared.dial_relays.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let extra = match extra {
+        Some(v) => v,
+        None if cfg.relay.is_none() => (1..=4).filter_map(n0_relay).collect(),
+        None => Vec::new(),
+    };
+    for u in extra {
+        if !addr.relay_urls().any(|r| relay_host(r) == relay_host(&u) && r.port() == u.port()) {
+            addr = addr.with_relay_url(u);
+        }
+    }
+    addr
+}
+
+async fn run_guest(shared: Arc<Shared>, cfg: Config, gen: u64, invite: Invite, id: PublicKey) {
+    let ep = match bind(&cfg, None, false).await {
+        Ok(ep) => ep,
+        Err(e) => return shared.fail(gen, e),
+    };
+    if !shared.with_gen(gen, |g| g.endpoint = Some(ep.clone())) {
+        ep.close().await;
+        return;
+    }
+    let addr = dial_addr(&shared, &cfg, &invite, id);
+    let named = match invite.relay_hint {
+        HINT_NONE => "no relay".to_string(),
+        HINT_CUSTOM => cfg.relay.as_ref().map(relay_name).unwrap_or_else(|| "a relay of one's own".to_string()),
+        h => n0_relay(h).map(|u| relay_name(&u)).unwrap_or_default(),
+    };
+    let relays: Vec<String> = addr.relay_urls().map(relay_name).collect();
+    let discovery = cfg.flags & flags::NO_DISCOVERY == 0;
+    shared.with_gen(gen, |g| {
+        event(g, format!("dialing a room: its code names {named}; through {} relay{} ({}){}", relays.len(), if relays.len() == 1 { "" } else { "s" },
+            relays.join(", "), if discovery { " and discovery" } else { "" }))
+    });
+    let t0 = Instant::now();
+    let alpn = alpn_for(invite.nonce);
+    let r = tokio::time::timeout(CONNECT_TIMEOUT, ep.connect(addr, &alpn)).await;
+    dial_event(&shared, gen, t0, &r);
+    match r {
+        Ok(Ok(conn)) => on_connected(shared, gen, conn),
+        Ok(Err(e)) => {
+            // The host only accepts its room's ALPN: an old / forged nonce ends in TLS alert 120
+            // (no_application_protocol). The error text holds no addresses and is never logged.
+            let text = format!("{e:?}");
+            let code = if text.contains("error 120") || text.contains("NoApplicationProtocol") {
+                err::ROOM_GONE
+            } else {
+                err::CONNECT_FAILED
+            };
+            shared.fail(gen, code)
+        }
+        Err(_) => shared.fail(gen, err::TIMEOUT),
+    }
+}
+
+/// 0256: a dial's end in the room's events (its path when it connected; iroh's error kind, never its text: it may hold addresses)
+fn dial_event<E: std::fmt::Debug>(shared: &Shared, gen: u64, t0: Instant, r: &Result<Result<Connection, E>, tokio::time::error::Elapsed>) {
+    let secs = t0.elapsed().as_secs_f32();
+    let text = match r {
+        Ok(Ok(c)) => format!("the dial connected after {secs:.1} s, {}", path_words(c)),
+        Ok(Err(e)) => {
+            let t = format!("{e:?}");
+            let kind = if t.contains("error 120") || t.contains("NoApplicationProtocol") {
+                "that room is closed (an old code)"
+            } else if t.contains("TimedOut") || t.contains("timed out") {
+                "no answer (timed out)"
+            } else {
+                "it failed"
+            };
+            format!("the dial ended after {secs:.1} s: {kind}")
+        }
+        Err(_) => format!("the dial got no answer in {} s through any relay tried (none of them reached the room)", CONNECT_TIMEOUT.as_secs()),
+    };
+    shared.with_gen(gen, |g| event(g, text));
+}
+
+fn on_connected(shared: Arc<Shared>, gen: u64, conn: Connection) {
+    let mut installed = false;
+    shared.with_gen(gen, |g| {
+        if g.conn.is_none() {
+            installed = true;
+            g.conn = Some(conn.clone());
+            g.state = Some(State::Connected);
+            g.connected_at = Some(Instant::now());
+            // The path the handshake finished on (usually the relay): "upgraded" means this was
+            // the relay and a direct path came later.
+            let (kind, _, _) = selected_path(&conn);
+            note_path(g, kind);
+        }
+    });
+    if !installed {
+        // A stale room, or a second guest that raced the first one through the handshake.
+        conn.close(0u32.into(), b"room closed");
+        return;
+    }
+    // Receive loop: datagrams go into a bounded queue that the game thread drains.
+    let (s, c) = (shared.clone(), conn.clone());
+    tokio::spawn(async move {
+        while let Ok(d) = c.read_datagram().await {
+            let mut g = s.lock();
+            if g.generation != gen {
+                break;
+            }
+            g.received += 1;
+            if g.rx.len() >= RX_QUEUE_MAX {
+                g.rx.pop_front();
+                g.dropped_rx += 1;
+            }
+            g.rx.push_back(d);
+        }
+    });
+    // Path watcher: records when the selected path first becomes direct, even if nobody polls.
+    let (s, c) = (shared.clone(), conn.clone());
+    tokio::spawn(async move {
+        loop {
+            if c.close_reason().is_some() {
+                break;
+            }
+            let (kind, _, _) = selected_path(&c);
+            if !s.with_gen(gen, |g| note_path(g, kind)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    // Close watcher.
+    tokio::spawn(async move {
+        let reason = conn.closed().await;
+        let code = match reason {
+            ConnectionError::ApplicationClosed(_) | ConnectionError::ConnectionClosed(_) => err::PEER_CLOSED,
+            ConnectionError::LocallyClosed => err::OK,
+            _ => err::CONNECTION_LOST,
+        };
+        shared.with_gen(gen, |g| {
+            g.state = Some(State::Closed);
+            g.error = code;
+        });
+    });
+}
+
+/// 0173: dials connection `idx` (reserved by `dial`) once the endpoint is bound.
+async fn run_dial(shared: Arc<Shared>, cfg: Config, gen: u64, idx: usize, invite: Invite, id: PublicKey) {
+    let fail = |code: i32| {
+        shared.with_gen(gen, |g| {
+            if let Some(p) = g.peers.get_mut(idx) {
+                if p.state == Some(State::Connecting) {
+                    // (0256: a dial given up with peer_close stays CLOSED)
+                    p.state = Some(State::Failed);
+                    p.error = code;
+                }
+            }
+        });
+    };
+    // the room's endpoint (host() binds it on the runtime: it may not be there yet)
+    let t0 = Instant::now();
+    let ep = loop {
+        let (ep, gone) = {
+            let g = shared.lock();
+            (g.endpoint.clone(), g.generation != gen || matches!(g.state, Some(State::Failed) | Some(State::Closed)))
+        };
+        if gone {
+            return fail(err::BAD_STATE);
+        }
+        if let Some(ep) = ep {
+            break ep;
+        }
+        if t0.elapsed() > ONLINE_TIMEOUT {
+            return fail(err::BIND_FAILED);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let addr = dial_addr(&shared, &cfg, &invite, id);
+    let named = match invite.relay_hint {
+        HINT_NONE => "no relay".to_string(),
+        HINT_CUSTOM => cfg.relay.as_ref().map(relay_name).unwrap_or_else(|| "a relay of one's own".to_string()),
+        h => n0_relay(h).map(|u| relay_name(&u)).unwrap_or_default(),
+    };
+    let relays: Vec<String> = addr.relay_urls().map(relay_name).collect();
+    let discovery = cfg.flags & flags::NO_DISCOVERY == 0;
+    shared.with_gen(gen, |g| {
+        event(g, format!("dialing a room: its code names {named}; through {} relay{} ({}){}", relays.len(), if relays.len() == 1 { "" } else { "s" },
+            relays.join(", "), if discovery { " and discovery" } else { "" }))
+    });
+    let t0 = Instant::now();
+    let alpn = alpn_for(invite.nonce);
+    let r = tokio::time::timeout(CONNECT_TIMEOUT, ep.connect(addr, &alpn)).await;
+    dial_event(&shared, gen, t0, &r);
+    match r {
+        Ok(Ok(conn)) => on_peer_connected(shared, gen, Some(idx), conn),
+        Ok(Err(e)) => {
+            let text = format!("{e:?}");
+            fail(if text.contains("error 120") || text.contains("NoApplicationProtocol") { err::ROOM_GONE } else { err::CONNECT_FAILED })
+        }
+        Err(_) => fail(err::TIMEOUT),
+    }
+}
+
+/// 0173: a mesh connection made: accepted (`idx` None: a new index) or dialed (its reserved index).
+fn on_peer_connected(shared: Arc<Shared>, gen: u64, idx: Option<usize>, conn: Connection) {
+    let max = shared.max_peers.load(std::sync::atomic::Ordering::SeqCst);
+    let mut slot = None;
+    shared.with_gen(gen, |g| {
+        let i = match idx {
+            Some(i) if i < g.peers.len() && g.peers[i].state == Some(State::Connecting) => i,
+            Some(_) => return,
+            None => {
+                if g.peers.iter().filter(|p| p.active()).count() >= max {
+                    return;                     // (two raced through the handshake)
+                }
+                g.peers.push(Peer::default());
+                g.peers.len() - 1
+            }
+        };
+        let p = &mut g.peers[i];
+        p.conn = Some(conn.clone());
+        p.state = Some(State::Connected);
+        p.connected_at = Some(Instant::now());
+        let (kind, _, _) = selected_path(&conn);
+        note_peer_path(p, kind);
+        slot = Some(i);
+    });
+    let Some(i) = slot else {
+        conn.close(0u32.into(), b"room full");
+        return;
+    };
+    let (s, c) = (shared.clone(), conn.clone());
+    tokio::spawn(async move {
+        while let Ok(d) = c.read_datagram().await {
+            let mut g = s.lock();
+            if g.generation != gen {
+                break;
+            }
+            let Some(p) = g.peers.get_mut(i) else { break };
+            p.received += 1;
+            if p.rx.len() >= RX_QUEUE_MAX {
+                p.rx.pop_front();
+                p.dropped_rx += 1;
+            }
+            p.rx.push_back(d);
+        }
+    });
+    let (s, c) = (shared.clone(), conn.clone());
+    tokio::spawn(async move {
+        loop {
+            if c.close_reason().is_some() {
+                break;
+            }
+            let (kind, _, _) = selected_path(&c);
+            if !s.with_gen(gen, |g| {
+                if let Some(p) = g.peers.get_mut(i) {
+                    note_peer_path(p, kind)
+                }
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    tokio::spawn(async move {
+        let reason = conn.closed().await;
+        let code = match reason {
+            ConnectionError::ApplicationClosed(_) | ConnectionError::ConnectionClosed(_) => err::PEER_CLOSED,
+            ConnectionError::LocallyClosed => err::OK,
+            _ => err::CONNECTION_LOST,
+        };
+        shared.with_gen(gen, |g| {
+            if let Some(p) = g.peers.get_mut(i) {
+                p.state = Some(State::Closed);
+                p.error = code;
+            }
+        });
+    });
+}

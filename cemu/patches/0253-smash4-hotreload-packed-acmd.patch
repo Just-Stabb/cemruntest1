@@ -1,0 +1,209 @@
+diff --git a/src/Cafe/Smash4/Smash4HotReload.cpp b/src/Cafe/Smash4/Smash4HotReload.cpp
+index 8601391..094d48a 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.cpp
++++ b/src/Cafe/Smash4/Smash4HotReload.cpp
+@@ -1875,19 +1875,26 @@ namespace Smash4HotReload
+ 			d.package = pkg;
+ 			if (x)
+ 			{
+-				const bool loc = (x->flags & RF_LOCALISED) != 0;
+-				if (loc && d.region.empty())
++				// 0253: 0x800 localises a file only in a regional table (the game reads resource<region>, 0x032DFE9C; a node with 0x400 has
++				// its path built with the region, 0x032D58C0). A region-less table (Sm4shExplorer's `resource`: 0x800 on every entry) has no
++				// localised file. 0245 refused every data/ file there, and so in every table (the tables agree)
++				const bool loc = !region.empty() && (x->flags & RF_LOCALISED) != 0;
++				if (!loc && !d.region.empty())
+ 				{
+-					refuse("a localised file: put it under data" + (region.empty() ? std::string("(us_en)") : region) +
+-						"/ (the game reads it from there)");
++					refuse("not a localised file in resource" + region + ": the game reads it from data/, so put it under data/");
+ 					continue;
+ 				}
+-				if (!loc && !d.region.empty())
++				Entry a = *x;
++				// 0253: a data/ file for an entry the regional table marks localised (0x800: Sm4shExplorer's mark for a file the region's
++				// partition has; Nintendo's tables mark more): the entry unmarked (node 0x400 cleared, as the game itself does after a failed
++				// regional open, 0x032D57D4) so the game reads data/ (the folder's file) and not data<region>/ (the modpack's or the game's)
++				const bool unmark = loc && d.region.empty();
++				if (unmark && drop.count("data" + region + d.key.substr(4)))
+ 				{
+-					refuse("not a localised file: put it under data/");
++					refuse("a localised file, and the folder has its data" + region + "/ copy too: the game reads that one (delete one of "
++						"the two)");
+ 					continue;
+ 				}
+-				Entry a = *x;
+ 				if (pkg.empty())
+ 				{
+ 					if (!(x->flags & (RF_PACKAGE | RF_OVERRIDE)))
+@@ -1940,6 +1947,13 @@ namespace Smash4HotReload
+ 					if (served > size)
+ 						d.why += "; " + std::to_string(served - size) + " zero bytes after it (the packed copy's length)";
+ 				}
++				if (unmark)
++				{
++					a.flags &= ~RF_LOCALISED;
++					d.nodeClear |= NODE_LOCALISED;
++					d.why += "; its entry in resource" + region + " was marked localised (0x800): unmarked, so the game reads data/ and not data" +
++						region + "/";
++				}
+ 				*x = a;
+ 				d.after = a;
+ 				if (!d.listedBefore)
+@@ -2043,6 +2057,8 @@ namespace Smash4HotReload
+ 					d.nodeClear |= d.region.empty() ? NODE_PATCH : NODE_PATCH_REGION;
+ 				if (!(x->flags & RF_OVERRIDE))
+ 					d.nodeClear |= NODE_OVERRIDE;
++				if (!region.empty() && d.region.empty() && (x->flags & RF_LOCALISED))
++					d.nodeSet |= NODE_LOCALISED;       // 0253: (unmarked while the folder had it) localised again
+ 				d.why = d.listedBefore ? "deleted from the hot reload folder: the modpack's file again" :
+ 					"deleted from the hot reload folder: the game's own file again";
+ 				ov.files[p] = d;
+@@ -2107,6 +2123,9 @@ namespace Smash4HotReload
+ 		// the longest copy any table needs (a packed folder's file is served at its packed copy's length at least)
+ 		std::map<std::string, uint32_t> minServed;
+ 		std::set<std::string> refused;
++		// 0253: each refusal as the table that made it gave it (its own reason, the table's name), kept through the passes: 0245 cleared
++		// out.files each pass and wrote "refused by another of the game's tables" for every file a pass had left out
++		std::map<std::string, DropEntry> firstRefusal;
+ 		const std::vector<std::string> listedPaths = pl.paths;
+ 		for (int pass = 0; pass < 4; pass++)
+ 		{
+@@ -2127,7 +2146,11 @@ namespace Smash4HotReload
+ 					if (d.kind == DropKind::Refused)
+ 					{
+ 						refused.insert(p);
+-						out.files[p] = d;
++						if (!firstRefusal.count(p))
++						{
++							firstRefusal[p] = d;
++							firstRefusal[p].table = name;
++						}
+ 						continue;
+ 					}
+ 					served[p] = (std::max)(served[p], d.served);
+@@ -2142,15 +2165,7 @@ namespace Smash4HotReload
+ 			for (const std::string& r : refused)
+ 			{
+ 				served.erase(r);
+-				if (!out.files.count(r) || out.files[r].kind != DropKind::Refused)
+-				{
+-					DropEntry d;
+-					d.path = r;
+-					d.key = TableKey(r, &d.region);
+-					d.kind = DropKind::Refused;
+-					d.why = "refused by another of the game's tables";
+-					out.files[r] = d;
+-				}
++				out.files[r] = firstRefusal[r];        // (refused: in firstRefusal)
+ 			}
+ 			const bool stable = pass > 0 && refused.size() == refusedBefore && served == minServed;
+ 			minServed = served;
+@@ -2181,9 +2196,38 @@ namespace Smash4HotReload
+ 		if (pl.paths.size() != out.listed.size())
+ 			out.patchlist = BuildPatchList(pl);
+ 		for (auto& [p, d] : out.files)
+-			out.notes.push_back(p + ": " + DropKindName(d.kind) + (d.why.empty() ? std::string() : " (" + d.why + ")"));
++			out.notes.push_back(p + ": " + DropKindName(d.kind) + (d.table.empty() ? std::string() : " by " + d.table) +
++				(d.why.empty() ? std::string() : " (" + d.why + ")"));
+ 		return true;
+ 	}
++
++	std::string BootOverlay::RefusedLine() const
++	{
++		const DropEntry* first = nullptr;
++		size_t same = 0, other = 0;
++		for (auto& [p, d] : files)
++		{
++			if (d.kind != DropKind::Refused)
++				continue;
++			if (!first)
++				first = &d;
++			if (d.why == first->why && d.table == first->table)
++				same++;
++			else
++				other++;
++		}
++		if (!first)
++			return std::string();
++		std::string t = Leaf(first->key.empty() ? first->path : first->key);
++		if (same > 1)
++			t += " and " + std::to_string(same - 1) + " more";
++		t += ": " + (first->why.empty() ? std::string("refused") : first->why);
++		if (!first->table.empty())
++			t += " (" + first->table + ")";
++		if (other)
++			t += "; " + std::to_string(other) + " other(s) for other reasons";
++		return t;
++	}
+ }
+ 
+ // ================================================================ patch 0246: the hot reload folders
+diff --git a/src/Cafe/Smash4/Smash4HotReload.h b/src/Cafe/Smash4/Smash4HotReload.h
+index e937919..6482c27 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.h
++++ b/src/Cafe/Smash4/Smash4HotReload.h
+@@ -9,6 +9,10 @@
+ #define SMASH4_HOTRELOAD_0246 1
+ // Patch 0251: the mutex calls read as Cemu's loader leaves them (a bl or its bla to the loader's trampoline); the tests check SMASH4_HOTRELOAD_0251.
+ #define SMASH4_HOTRELOAD_0251 1
++// Patch 0253: the table flag 0x800 read as the game reads it (only a regional table's localises a file: a region-less table has it on every
++// entry, Sm4shExplorer's rule), a localised entry given a data/ file unmarked; a boot refusal's own reason and table kept; the tests check
++// SMASH4_HOTRELOAD_0253.
++#define SMASH4_HOTRELOAD_0253 1
+ #include <cstdint>
+ #include <filesystem>
+ #include <functional>
+@@ -267,6 +271,11 @@ namespace Smash4HotReload
+ 	// ---- patch 0245: the hot reload folder (loose files dropped in a folder: no Sm4shExplorer export) ----
+ 	constexpr uint32_t RF_LOCALISED = 0x800, RF_PACKED_FOLDER = 0x1000;
+ 	constexpr uint16_t NODE_PATCH = 0x2000, NODE_PATCH_REGION = 0x4000, NODE_OVERRIDE = 0x8000;
++	// 0253: a node's "localised" flag (entry 0x800 -> node 0x400, 0x032DF028): 0x032D58C0 builds its path with the game's region
++	// ("data(us_en)/x", read through content/patch only with 0x4000, else the base archives) and only on a failed open clears it and reads
++	// "data/x" (0x032D57D4). Sm4shExplorer sets entry 0x800 on every entry of the region-less `resource` and, in `resource(us_en)` etc., on
++	// the files the region's partition has (its notes: Nintendo's tables mark far more)
++	constexpr uint16_t NODE_LOCALISED = 0x400;
+ 	constexpr uint32_t PACK_SPAN_CAP = 0x80000;      // 0x032DDBBC: a packed folder is read in spans of about this many bytes (0x032DCA88)
+ 	// a path of the game's ("data/x", "data(us_en)/x") -> the table's ("data/x"); region: "" or "(us_en)"
+ 	std::string TableKey(const std::string& path, std::string* region = nullptr);
+@@ -304,6 +313,7 @@ namespace Smash4HotReload
+ 		bool listedBefore = false;   // the modpack's patchlist has it
+ 		uint16_t nodeSet = 0, nodeClear = 0;
+ 		std::string why;             // what happens (a refusal's reason)
++		std::string table;           // 0253: (BuildBootOverlay) the table whose entry refused it, "resource(us_en)" (the first that did)
+ 		// (the caller's, for MakePlan) the file the game is to read: the folder's copy (the served bytes), or for Restore the modpack's
+ 		// file (host empty: the title's own folder or the game's own file: no redirect)
+ 		DiskFile disk;
+@@ -342,6 +352,9 @@ namespace Smash4HotReload
+ 		std::vector<std::string> notes;
+ 		size_t Used() const { return served.size(); }
+ 		size_t Refused() const;
++		// 0253: the refusals in a few words for the screen: the first one's file, reason and table, and how many share that reason
++		// ("" none): "game.bin and 4 more: <why> (resource(us_en))"
++		std::string RefusedLine() const;
+ 	};
+ 	bool BuildBootOverlay(const BootInput& in, BootOverlay& out, std::string& why);
+ 	std::string RegionOfTable(const std::string& name);   // "resource(us_en)" -> "(us_en)"
+diff --git a/src/Cafe/Smash4/Smash4HotReload.inl b/src/Cafe/Smash4/Smash4HotReload.inl
+index 3c4d6e2..6231dcb 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.inl
++++ b/src/Cafe/Smash4/Smash4HotReload.inl
+@@ -1251,7 +1251,8 @@ static void HrBootOverlay(const std::vector<HR::Root>& roots)
+ 	if (!bo.Used())
+ 	{
+ 		HrLogF("0245: the hot reload folder: {} file(s), none the game can take (above): nothing given to it", bo.files.size());
+-		HrOsd(fmt::format("hot reload folder: {} file(s) refused (smash4_hotreload.log)", bo.files.size()), 12000);
++		// 0253: the reason on screen (the first refusal's, its table), not only a count
++		HrOsd(fmt::format("hot reload folder: {} file(s) refused: {} (smash4_hotreload.log)", bo.files.size(), bo.RefusedLine()), 15000);
+ 		return;
+ 	}
+ 	// the copies, then the tables: every file the tables name is readable before the game sees them
+@@ -1306,7 +1307,7 @@ static void HrBootOverlay(const std::vector<HR::Root>& roots)
+ 			return t.empty() ? std::string("unchanged") : t;
+ 		}());
+ 	HrOsd(fmt::format("hot reload folder: {} file(s) loaded{} (offline only: empty it before netplay)", bo.Used(), bo.Refused() ?
+-		fmt::format(", {} refused (smash4_hotreload.log)", bo.Refused()) : std::string()), 12000);
++		fmt::format(", {} refused: {} (smash4_hotreload.log)", bo.Refused(), bo.RefusedLine()) : std::string()), 12000);
+ }
+ 
+ // (CafeSystem.cpp, at the title's start) the folders to watch

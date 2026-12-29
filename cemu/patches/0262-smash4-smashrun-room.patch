@@ -1,0 +1,549 @@
+diff --git a/src/Cafe/CMakeLists.txt b/src/Cafe/CMakeLists.txt
+index 6678e3e..4b51d27 100644
+--- a/src/Cafe/CMakeLists.txt
++++ b/src/Cafe/CMakeLists.txt
+@@ -41,6 +41,7 @@ add_library(CemuCafe
+   Smash4/Smash4RoomN.inl
+   Smash4/Smash4RoomLoad.inl
+   Smash4/Smash4SmashRun.inl
++  Smash4/Smash4SmashRunRoom.inl
+   Smash4/Smash4RoomOf3.inl
+   Smash4/Smash4NetPads.h
+   Smash4/Smash4NetPads.inl
+diff --git a/src/Cafe/Smash4/Smash4Probe.cpp b/src/Cafe/Smash4/Smash4Probe.cpp
+index 84ef227..8991ac0 100644
+--- a/src/Cafe/Smash4/Smash4Probe.cpp
++++ b/src/Cafe/Smash4/Smash4Probe.cpp
+@@ -2981,6 +2981,7 @@ namespace Smash4Probe
+ 
+ 	static std::string s_lastG, s_lastGFields;     // 0007: the latest G total (and fields) CsFrame wrote, and its frame
+ 	static sint64 s_lastGFrame = -1;
++	static bool SroDigest(uint64& h);                  // patch 0262 (Smash4SmashRunRoom.inl): the Smash Run run's digest
+ 
+ 	static std::string GFrame(std::vector<std::string>& vlines, std::string* fieldsOut = nullptr, bool write = true)
+ 	{
+@@ -3024,6 +3025,8 @@ namespace Smash4Probe
+ 		}
+ 		uint32 grounds, vertices, handles;
+ 		add("ground", GGround(grounds, vertices, handles));
++		if (uint64 srh; SroDigest(srh))
++			add("srun", srh);                          // 0262: a room's Smash Run run (the cave's digest ranges)
+ 		// 0005: the FighterManager's battle words and each FighterEntry's match record (stocks, KOs, falls, the results' tallies)
+ 		const uint32 fm = GU32(G_FIGHTER_MGR);
+ 		if (GOk(fm, 0x200))
+@@ -23476,6 +23479,14 @@ namespace Smash4Probe
+ 	static void SrSlotAgreed();
+ 	static void SrSlotEnded(const std::string& why);
+ 	static void SrSummary(std::ofstream& f);
++	// patch 0262 (Smash4SmashRunRoom.inl, below): the room's Smash Run (the exe's smashrun_online cave)
++	static void SroReadSettings();
++	static void SroFrame();
++	static void SroPlanFill(Smash4RoomMatch::StagePlan& p);
++	static void SroStartFillLocked(Smash4RoomMatch::Start& st);
++	static std::string SroText(uint8 have, uint8 on, uint8 n);
++	static void SroS1Mask(std::vector<std::pair<uint32, uint32>>& v);
++	static void SroSummary(std::ofstream& f);
+ 
+ 	// 0177: Config::rulesTake (the agreement, on the game thread: the battle's first frame, F0 saved, before its first step). The guest,
+ 	// the other side the host, only the rules differing: the host's bytes written (once a battle session); every case returns this
+@@ -29975,6 +29986,7 @@ namespace Smash4Probe
+ 		RmmNetReset();                                // 0189: (set again below at level 7 with the room link's role)
+ 		RbNetReadSettingsBase();
+ 		SrReadSettings();                             // 0259
++		SroReadSettings();                            // 0262
+ 		RmmAfterNetSettings();                        // 0189: the room's matches (level 7): the F2 - F4 menu features off
+ 	}
+ 	static void RbPgReadSetting();                    // 0232 (Smash4PeerGone.inl)
+@@ -34198,6 +34210,7 @@ namespace Smash4Probe
+ 			StSummary(f);                             // 0188
+ 		BmSummary(f);                                 // 0209
+ 		SrSummary(f);                                 // 0259
++		SroSummary(f);                                // 0262
+ 		if (s_fpLevel >= 7)
+ 			DsSummary(f);                             // 0227
+ 		if (s_fpLevel >= 7)
+@@ -36423,6 +36436,7 @@ namespace Smash4Probe
+ 		RmqFrame();                                   // 0187: the host's quit taken here, the select's picks logged
+ 		RmmFrame();                                   // 0189: the room match's phase, its end on a link loss
+ 		ScFrame();                                    // 0195: the room's stage choice (the host's plan, 'P', the phases)
++		SroFrame();                                   // 0262: the room's Smash Run (the cave's words, a guest's the host's choice)
+ 		std::deque<RbFp7Msg> in;
+ 		RbFp7Leave lv;
+ 		// 0237: a room match of 3 - 4 on the rollback session: every PC's messages and leaves wait for its end (NETROOM is restored)
+@@ -39092,6 +39106,7 @@ namespace Smash4Probe
+ #include "Cafe/Smash4/Smash4NetPads.inl"           // patch 0239: the controllers Cemu presents in netplay
+ #include "Cafe/Smash4/Smash4SuddenDeathNet.inl"    // patch 0240: Sudden Death in a room match a netplay session of its own
+ #include "Cafe/Smash4/Smash4SmashRun.inl"         // patch 0259: Smash Run online, phase 1: this PC's own player for the Smash Run caves
++#include "Cafe/Smash4/Smash4SmashRunRoom.inl"     // patch 0262: Smash Run online, phases 4 and 2: Smash Run as a room's battle type
+ #include "Cafe/Smash4/Smash4ModSync.inl"           // patch 0242: the room's modpack sync (the host's update offered when the files differ)
+ #include "Cafe/Smash4/Smash4BootOnline.inl"        // patch 0250: the boot to the Online menu after an update's restart, the room offered again
+ 
+diff --git a/src/Cafe/Smash4/Smash4RoomMatch.h b/src/Cafe/Smash4/Smash4RoomMatch.h
+index 773bc9c..5030398 100644
+--- a/src/Cafe/Smash4/Smash4RoomMatch.h
++++ b/src/Cafe/Smash4/Smash4RoomMatch.h
+@@ -121,6 +121,9 @@ namespace Smash4RoomMatch
+ 		uint8_t roomN = 0;
+ 		uint32_t roomPids[4] = {};
+ 		uint32_t roomNonce = 0;
++		// 0262: the room's Smash Run (the exe's smashrun_online cave, sro.on / sro.n on the host): a tail after the others (0xB8,
++		// on, n; a 0261 reader stops before it), sent when the host's exe has the cave (srHave); in rulesHash when on (RoomRulesHashSr)
++		uint8_t srHave = 0, srOn = 0, srN = 0;
+ 	};
+ 	// 0190: 's' says which 'S' (serial) and how the guest's rules check went (RULES_* bits) and how long it held its start for it
+ 	enum : uint8_t { RULES_AGREE = 1, RULES_HELD = 2, RULES_TIMED_OUT = 4, RULES_NO_HOLD = 8 };
+@@ -130,6 +133,16 @@ namespace Smash4RoomMatch
+ 	struct End { uint32_t k = 0; uint8_t result = 0, firstKnown = 0; uint32_t firstCs = 0, lastCs = 0, frames = 0; uint64_t armHash = 0; };
+ 
+ 	inline void Put8(std::vector<uint8_t>& d, uint8_t v) { d.push_back(v); }
++	// 0262: the room's Smash Run tail of 'S' and 'P' (0xB8, on 0 / 1, n 2 - 4): read at AT when it is there (false: none, or bad)
++	constexpr uint8_t SR_TAIL = 0xB8;
++	inline bool SrTailRead(const std::vector<uint8_t>& d, size_t at, uint8_t& on, uint8_t& n)
++	{
++		if (at + 3 > d.size() || d[at] != SR_TAIL || d[at + 1] > 1 || d[at + 2] > 4)
++			return false;
++		on = d[at + 1];
++		n = d[at + 2];
++		return true;
++	}
+ 	inline void Put16(std::vector<uint8_t>& d, uint16_t v) { d.push_back((uint8_t)v); d.push_back((uint8_t)(v >> 8)); }
+ 	inline void Put32(std::vector<uint8_t>& d, uint32_t v) { for (int i = 0; i < 4; i++) d.push_back((uint8_t)(v >> (8 * i))); }
+ 	inline void Put64(std::vector<uint8_t>& d, uint64_t v) { for (int i = 0; i < 8; i++) d.push_back((uint8_t)(v >> (8 * i))); }
+@@ -226,6 +239,12 @@ namespace Smash4RoomMatch
+ 				Put32(d, s.roomPids[i]);
+ 			Put32(d, s.roomNonce);
+ 		}
++		if (s.srHave)
++		{
++			Put8(d, SR_TAIL);                      // 0262
++			Put8(d, s.srOn);
++			Put8(d, s.srN);
++		}
+ 		return d;
+ 	}
+ 	inline bool StartRead(const std::vector<uint8_t>& d, Start& s)
+@@ -253,6 +272,7 @@ namespace Smash4RoomMatch
+ 			b = (uint8_t)r.Get(1);
+ 		s.stageChoice = r.ok && r.at < d.size() ? (uint8_t)r.Get(1) : 0xFF;   // 0195 (a 0194 host's 'S' hasn't it)
+ 		s.roomN = 0;
++		size_t tail = r.at;                            // 0262: where a next tail starts
+ 		if (r.ok && r.at + 2 <= d.size() && d[r.at] == 0xB7)
+ 		{
+ 			Reader t(d);                               // 0237's tail (none: a two-PC match)
+@@ -270,9 +290,13 @@ namespace Smash4RoomMatch
+ 					for (uint8_t i = 0; i < 4; i++)
+ 						s.roomPids[i] = pids[i];
+ 					s.roomNonce = nonce;
++					tail = t.at;
+ 				}
+ 			}
+ 		}
++		s.srHave = s.srOn = s.srN = 0;
++		if (r.ok && SrTailRead(d, tail, s.srOn, s.srN))
++			s.srHave = 1;
+ 		return r.ok && s.delay >= 1 && s.delay <= 8;
+ 	}
+ 	inline std::vector<uint8_t> StartReplyMake(const StartReply& s)
+@@ -353,6 +377,14 @@ namespace Smash4RoomMatch
+ 		const uint8_t b[5] = { rules[0], rules[1], rules[2], rules[3], stageChoice };
+ 		return RulesHash(b, 5, nullptr);
+ 	}
++	// 0262: + the room's Smash Run when on (off: the 0195 hash as it was, so a room without it hashes as before)
++	inline uint64_t RoomRulesHashSr(const uint8_t rules[4], uint8_t stageChoice, uint8_t srOn, uint8_t srN)
++	{
++		if (!srOn)
++			return RoomRulesHashSc(rules, stageChoice);
++		const uint8_t b[7] = { rules[0], rules[1], rules[2], rules[3], stageChoice, SR_TAIL, srN };
++		return RulesHash(b, 7, nullptr);
++	}
+ 	inline std::string RoomRulesText(const uint8_t r[4])
+ 	{
+ 		char b[64];
+@@ -496,7 +528,9 @@ namespace Smash4RoomMatch
+ 		default: return "?";
+ 		}
+ 	}
+-	struct StagePlan { uint32_t hostPid = 0; uint8_t mode = 0, chooser = STAGE_CHOOSER_ALL; uint32_t k = 0, serial = 0; uint8_t why = 0; };
++	// 0262: + the room's Smash Run (srHave: the host's exe has the smashrun_online cave; on, n), a tail (0xB8, on, n) a 0261 reader ignores
++	struct StagePlan { uint32_t hostPid = 0; uint8_t mode = 0, chooser = STAGE_CHOOSER_ALL; uint32_t k = 0, serial = 0; uint8_t why = 0;
++		uint8_t srHave = 0, srOn = 0, srN = 0; };
+ 	inline std::vector<uint8_t> StagePlanMake(const StagePlan& p)
+ 	{
+ 		std::vector<uint8_t> d{ MSG_STAGE_PLAN };
+@@ -506,6 +540,12 @@ namespace Smash4RoomMatch
+ 		Put32(d, p.k);
+ 		Put32(d, p.serial);
+ 		Put8(d, p.why);
++		if (p.srHave)
++		{
++			Put8(d, SR_TAIL);                          // 0262
++			Put8(d, p.srOn);
++			Put8(d, p.srN);
++		}
+ 		return d;
+ 	}
+ 	inline bool StagePlanRead(const std::vector<uint8_t>& d, StagePlan& p)
+@@ -519,6 +559,9 @@ namespace Smash4RoomMatch
+ 		p.k = (uint32_t)r.Get(4);
+ 		p.serial = (uint32_t)r.Get(4);
+ 		p.why = (uint8_t)r.Get(1);
++		p.srHave = p.srOn = p.srN = 0;
++		if (r.ok && SrTailRead(d, r.at, p.srOn, p.srN))
++			p.srHave = 1;                              // 0262
+ 		return r.ok && p.mode <= 2 && (p.chooser < 4 || p.chooser == STAGE_CHOOSER_ALL);
+ 	}
+ 	// the host's plan: the mode as set; Host's Pick: the host's station; Loser's Pick: the last battle's loser (STAGE_LOSER_NONE: the
+@@ -551,7 +594,11 @@ namespace Smash4RoomMatch
+ 	// does the station pick the stage under the plan (everyone under Player Random)
+ 	inline bool StageChooses(const StagePlan& p, uint8_t station) { return p.chooser == STAGE_CHOOSER_ALL || p.chooser == station; }
+ 	// the plan the same (the guest needs no new 'P'): the mode, the chooser, the match
+-	inline bool StagePlanSame(const StagePlan& a, const StagePlan& b) { return a.mode == b.mode && a.chooser == b.chooser && a.k == b.k && a.why == b.why; }
++	inline bool StagePlanSame(const StagePlan& a, const StagePlan& b)
++	{
++		return a.mode == b.mode && a.chooser == b.chooser && a.k == b.k && a.why == b.why && a.srHave == b.srHave && a.srOn == b.srOn &&
++			a.srN == b.srN;                        // 0262: a Smash Run change is a new 'P'
++	}
+ 
+ 	// the battle's loser as the game decides it (0x029E9924): the slot with the strictly largest result byte (NETROOM +0x11684 + slot,
+ 	// 0xFF none; the place: 1 the winner), the first on a tie (`cmplw r23, r0; bge`); none: 0xFF (the game then takes the host)
+diff --git a/src/Cafe/Smash4/Smash4RoomMatch.inl b/src/Cafe/Smash4/Smash4RoomMatch.inl
+index e2606bc..f271735 100644
+--- a/src/Cafe/Smash4/Smash4RoomMatch.inl
++++ b/src/Cafe/Smash4/Smash4RoomMatch.inl
+@@ -1111,8 +1111,9 @@ static void RmmSendStartLocked(const char* when)
+ 	st.port1 = linkHost ? s_fp6Pid : s_fp7Peer.pid;
+ 	st.port2 = linkHost ? s_fp7Peer.pid : s_fp6Pid;
+ 	st.stageChoice = ScChoiceForStartLocked();      // 0195: the host's stage choice (0xFF: none)
+-	st.rulesHash = RoomRulesHashSc(st.rules, st.stageChoice);   // 0190: the room's rules (0189 hashed SETTINGS: still the waiting stage's
+-	                                                // practice here); 0195: and the stage choice
++	SroStartFillLocked(st);                         // 0262: the room's Smash Run (the tail when the exe has the cave)
++	st.rulesHash = RoomRulesHashSr(st.rules, st.stageChoice, st.srOn, st.srN);   // 0190: the room's rules (0189 hashed SETTINGS: still the
++	                                                // waiting stage's practice here); 0195: and the stage choice; 0262: and Smash Run
+ 	const float mine = s_rmmRtt.Median(), theirs = s_rmmPeerMedUs / 1000.f;
+ 	st.hostRttUs = (uint32)(mine * 1000.f);
+ 	st.guestRttUs = s_rmmPeerMedUs;
+@@ -1199,7 +1200,7 @@ static void RmmOnLinkMsg(const std::vector<uint8>& d)
+ 		Log("[rm] 0189 +{:.1f}: 'S' from the room's host: the match {} ('S' serial {}): the seed 0x{:08x}, the clock seed 0x{:08x}, port 1 0x{:08x}, "
+ 			"port 2 0x{:08x} (this PC 0x{:08x}), the room's rules {} (their hash 0x{:016x}{}{}), the delay {} (the round trip {}: the host's {}, "
+ 			"this PC's {}; {}), the room epoch 0x{:08x}; {}", RbFpSecs(), st.k, st.serial, st.seed, st.clockSeed, st.port1, st.port2, s_fp6Pid,
+-			RoomRulesText(st.rules), st.rulesHash, st.rulesHash == RoomRulesHashSc(st.rules, st.stageChoice) ? "" : ": NOT theirs",
++			RoomRulesText(st.rules), st.rulesHash, st.rulesHash == RoomRulesHashSr(st.rules, st.stageChoice, st.srOn, st.srN) ? "" : ": NOT theirs",
+ 			ScStartCheckLocked(st.stageChoice), st.delay, RmmMs(st.rttUs), RmmMs(st.hostRttUs), RmmMs(st.guestRttUs), st.stable ?
+ 			"both stable: no hold" : "not both stable: 0145's hold", st.epoch, reply);
+ 		return;
+@@ -4455,6 +4456,9 @@ static std::string SgBlockText()
+ 		return s_s1BlkText;
+ 	const sint64 t0 = NowNs();
+ 	RbExMerge();
++	std::vector<std::pair<uint32, uint32>> exv = s_rbExM;
++	SroS1Mask(exv);                                // 0262: the Smash Run caves' per-PC words (the compare only: the store restores them)
++	const std::vector<std::pair<uint32, uint32>>& ex = exv;
+ 	std::string s;
+ 	for (const RbRegion& r : s_rbRegions)
+ 	{
+@@ -4467,20 +4471,20 @@ static std::string SgBlockText()
+ 			const uint32 e = (std::min)(r.end, a + bs);
+ 			uint64 h = 0x424C4Bull ^ a;
+ 			uint32 at = a;
+-			auto it = std::upper_bound(s_rbExM.begin(), s_rbExM.end(), std::make_pair(at, 0xFFFFFFFFu));
+-			if (it != s_rbExM.begin())
++			auto it = std::upper_bound(ex.begin(), ex.end(), std::make_pair(at, 0xFFFFFFFFu));
++			if (it != ex.begin())
+ 				--it;
+ 			while (at < e)
+ 			{
+-				while (it != s_rbExM.end() && it->second <= at)
++				while (it != ex.end() && it->second <= at)
+ 					++it;
+ 				uint32 stop = e;
+-				if (it != s_rbExM.end() && it->first <= at)
++				if (it != ex.end() && it->first <= at)
+ 				{
+ 					at = (std::min)(e, it->second);   // (excluded)
+ 					continue;
+ 				}
+-				if (it != s_rbExM.end() && it->first < stop)
++				if (it != ex.end() && it->first < stop)
+ 					stop = it->first;
+ 				if (memory_isAddressRangeAccessible(at, stop - at))
+ 					h = HashBytes(memory_base + at, stop - at, h);
+diff --git a/src/Cafe/Smash4/Smash4SmashRunRoom.inl b/src/Cafe/Smash4/Smash4SmashRunRoom.inl
+new file mode 100644
+index 0000000..29de0e1
+--- /dev/null
++++ b/src/Cafe/Smash4/Smash4SmashRunRoom.inl
+@@ -0,0 +1,251 @@
++// patch 0262: Smash Run online, phases 4 and 2: Smash Run as a With Friends room's battle type
++// (the Smash4ModdingTests repo's docs/smashrun-online.md; the exe's smashrun_online cave, tools/smashrun_online_cave.c).
++//
++// The exe (the smashrun_online cave, header 'SRO1' at 0x04E44000) adds "Smash Run" to the room's Rules screen (row 2,
++// after Time / Stock / Coin) and "Players" 2 - 4 in place of Stock. The host's Rules save writes the choice into the
++// cave's word sro (+5 on, +6 n) and the room's rules as Time 5:00 (the run's length). When the room's battle starts
++// (MeleeFriendSequenceScene's phase 9) the cave turns the battle into a Smash Run field run on every PC: the field stage
++// forced at the waiting stage's stage build, the run state (the PCs' runners by room slot, computed CPU runs up to n).
++// The cave does none of this unless this patch says it runs in a room: offline, a room without 0262 and a room whose
++// type isn't Smash Run are as before.
++//
++// What this patch does:
++// - each room frame (the game thread, after 0195's ScFrame): the cave's Cemu words: +0 0x0262 (this patch runs), +4 1
++//   (this PC is in a With Friends room over the link, as host or guest; 0 otherwise), +7 the PCs in the room (row 3's
++//   minimum), +0xC this PC's role (1 the room's host, 2 a guest). Each written only when it changes.
++// - the host's choice to the guests: 0195's 'P' (the stage plan the host sends when it changes, every room frame) and
++//   0190's 'S' (the match's start) carry a tail 0xB8, on, n (the host's sro +5 / +6) when the host's exe has the cave;
++//   a 0261 reader stops before it. The guest writes the host's on / n into its own cave (the game thread; 'S' first,
++//   else the last 'P'; not in phase 9), so its Rules screen shows the host's choice (read-only: the rows are locked on a
++//   guest) and its phase 9 sets up the same run. 'S''s rules hash takes them too when on (RoomRulesHashSr), so a guest
++//   with another choice sees it in the log.
++// - the checksum: while the cave says a run is set up (sro +0x14 == 1), GFrame adds a field "srun", a hash of the cave's
++//   digest ranges (its header +0xC / +0x10: the run state's gameplay words, srm.active, the powers cave's loadout block,
++//   sro's gameplay words). A PC with another run state shows in the G lines and the session's checksum.
++// - S1 (the descriptor's memory blocks, compared between the PCs at the session's start): the cave's mask ranges (its
++//   header +0x14 / +0x18: this PC's own words: sro's Cemu words and counts, the camera cave's follow state, srf.local_mask)
++//   are left out of the block hashes. The rollback store still saves and restores them (only the compare skips them).
++//
++// Why it is rollback-safe: every word is written in the room, before the battle's first save; nothing is written in phase
++// 9 or in a battle (a guest's on / n only outside phase 9; the per-PC words are presentation and not read by the
++// simulation). No game code word is hooked, compared or read but the cave's header.
++// An exe without the cave (an older build): nothing written, said once; 'P' / 'S' without the tail.
++//
++// CEMU_SMASH4_SR_ROOM = on (the default) / off (nothing written, no tail: the cave stays off, the rooms as before 0262).
++
++constexpr uint32 RB_SRO_HEAD = 0x04E44000, RB_SRO_END = 0x04E48000, RB_SRO_MAGIC = 0x53524F31;   // 'SRO1'
++constexpr uint32 RB_SRO_CEMU = 0x0262, RB_SRO_SIZE = 0x7C, RB_SRO_TABLE = 16;
++constexpr uint32 RB_SRO_RANGE_LO = 0x04B78000, RB_SRO_RANGE_HI = 0x05000000, RB_SRO_RANGE_MAX = 0x1000;
++
++struct SroRange { uint32 a, n; };
++static bool s_sroOn = true;
++static uint32 s_sroAt = 0;                          // sro (0: not found yet)
++static std::vector<SroRange> s_sroDigest, s_sroMask;
++static bool s_sroNoCaveSaid = false;
++static uint32 s_sroWrites = 0, s_sroAdopted = 0, s_sroDigests = 0, s_sroLines = 0;
++static uint8 s_sroGuestOn = 0xFF, s_sroGuestN = 0xFF;
++static std::string s_sroFrom;
++
++static void SroReadSettings()
++{
++	s_sroOn = true;
++	if (const char* v = Setting("CEMU_SMASH4_SR_ROOM"); v && *v)
++	{
++		if (!strcmp(v, "off"))
++			s_sroOn = false;
++		else if (strcmp(v, "on"))
++			Log("[sro] 0262: CEMU_SMASH4_SR_ROOM={}: not on / off; on", v);
++	}
++}
++
++static bool SroRangesRead(uint32 table, uint32 n, std::vector<SroRange>& out)
++{
++	out.clear();
++	if (n > RB_SRO_TABLE || table < RB_SRO_HEAD || table + n * 8 > RB_SRO_END)
++		return false;
++	for (uint32 i = 0; i < n; i++)
++	{
++		const uint32 a = memory_readU32(table + i * 8), len = memory_readU32(table + i * 8 + 4);
++		if (a < RB_SRO_RANGE_LO || len == 0 || len > RB_SRO_RANGE_MAX || a + len > RB_SRO_RANGE_HI)
++			return false;
++		out.push_back({ a, len });
++	}
++	return true;
++}
++
++// the cave's sro (0: no cave in this exe, or the setting off); its tables read once
++static uint32 SroFind()
++{
++	if (!s_sroOn)
++		return 0;
++	if (memory_readU32(RB_SRO_HEAD) != RB_SRO_MAGIC || memory_readU32(RB_SRO_HEAD + 4) < 1)
++	{
++		if (!s_sroNoCaveSaid)
++			Log("[sro] 0262: this exe has no smashrun_online cave ('SRO1' at 0x{:08x}: 0x{:08x}): the room's Smash Run is off here", RB_SRO_HEAD,
++				memory_readU32(RB_SRO_HEAD));
++		s_sroNoCaveSaid = true;
++		return 0;
++	}
++	if (s_sroAt)
++		return s_sroAt;
++	const uint32 sro = memory_readU32(RB_SRO_HEAD + 8);
++	if (sro < RB_SRO_HEAD + 0x20 || sro + RB_SRO_SIZE > RB_SRO_END || (sro & 3) || memory_readU32(RB_SRO_HEAD + 0x1C) != RB_SRO_SIZE ||
++		!SroRangesRead(memory_readU32(RB_SRO_HEAD + 0xC), memory_readU32(RB_SRO_HEAD + 0x10), s_sroDigest) ||
++		!SroRangesRead(memory_readU32(RB_SRO_HEAD + 0x14), memory_readU32(RB_SRO_HEAD + 0x18), s_sroMask))
++	{
++		if (!s_sroNoCaveSaid)
++			Log("[sro] 0262: the smashrun_online cave's header at 0x{:08x} isn't as this build reads it (sro 0x{:08x}, size 0x{:x}): the room's "
++				"Smash Run is off here", RB_SRO_HEAD, sro, memory_readU32(RB_SRO_HEAD + 0x1C));
++		s_sroNoCaveSaid = true;
++		s_sroDigest.clear();
++		s_sroMask.clear();
++		return 0;
++	}
++	s_sroAt = sro;
++	Log("[sro] 0262: the smashrun_online cave v{}: sro 0x{:08x}, {} digest ranges, {} mask ranges", memory_readU32(RB_SRO_HEAD + 4), sro,
++		s_sroDigest.size(), s_sroMask.size());
++	return sro;
++}
++
++static void SroPut8(uint32 a, uint8 v)
++{
++	if (memory_readU8(a) != v)
++	{
++		memory_writeU8(a, v);
++		s_sroWrites++;
++	}
++}
++
++// the host (the game thread): its choice into its 'P'
++static void SroPlanFill(Smash4RoomMatch::StagePlan& p)
++{
++	const uint32 sro = SroFind();
++	if (!sro)
++		return;
++	p.srHave = 1;
++	p.srOn = memory_readU8(sro + 5) ? 1 : 0;
++	p.srN = (std::min<uint8>)(memory_readU8(sro + 6), 4);
++}
++// the host (s_fp7Mu held): its choice into 'S'
++static void SroStartFillLocked(Smash4RoomMatch::Start& st)
++{
++	const uint32 sro = SroFind();
++	if (!sro)
++		return;
++	st.srHave = 1;
++	st.srOn = memory_readU8(sro + 5) ? 1 : 0;
++	st.srN = (std::min<uint8>)(memory_readU8(sro + 6), 4);
++}
++static std::string SroText(uint8 have, uint8 on, uint8 n)
++{
++	return !have ? std::string("no Smash Run word (the host's exe has no smashrun_online cave, or 0262 is off there)") : on ?
++		fmt::format("Smash Run, {} players", n) : std::string("not Smash Run");
++}
++
++// each lib::net update (0183's RbFp7Frame, the game thread, after ScFrame; no lock held)
++static void SroFrame()
++{
++	const uint32 sro = SroFind();
++	if (!sro)
++		return;
++	bool inRoom;
++	uint32 phase;
++	{
++		std::unique_lock _l(s_fpMutex);
++		inRoom = s_fp6On && s_fp6Room;
++		phase = s_fp6Phase;
++	}
++	const uint32 my = ScMyState();
++	const uint32 nr = inRoom ? ScNetRoom() : 0;
++	const uint8 room = inRoom && (my == 1 || my == 2) ? 1 : 0;
++	uint8 pcs = 0;
++	if (room && nr)
++		for (uint8 m = ScPresent(nr); m; m &= (uint8)(m - 1))
++			pcs++;
++	if (memory_readU32(sro) != RB_SRO_CEMU)
++	{
++		memory_writeU32(sro, RB_SRO_CEMU);
++		s_sroWrites++;
++	}
++	SroPut8(sro + 4, room);
++	SroPut8(sro + 7, pcs);
++	SroPut8(sro + 0xC, room ? (uint8)my : 0);
++	if (!room || my != 2 || phase == 9)
++	{
++		if (!room)
++			s_sroGuestOn = s_sroGuestN = 0xFF;
++		return;
++	}
++	// a guest: the host's choice ('S' for this match first, else the last 'P')
++	uint8 have = 0, on = 0, n = 0;
++	const char* from = "";
++	{
++		std::unique_lock _l7(s_fp7Mu);
++		if (s_rmmGotHave && !s_rmmGotUsed && s_rmmGot.srHave)
++		{
++			have = 1, on = s_rmmGot.srOn, n = s_rmmGot.srN;
++			from = "the match's 'S'";
++		}
++		else if (s_scGotHave && s_scGot.srHave)
++		{
++			have = 1, on = s_scGot.srOn, n = s_scGot.srN;
++			from = "the host's 'P'";
++		}
++	}
++	if (!have)
++		return;
++	SroPut8(sro + 5, on);
++	SroPut8(sro + 6, n);
++	if (on != s_sroGuestOn || n != s_sroGuestN)
++	{
++		s_sroGuestOn = on;
++		s_sroGuestN = n;
++		s_sroAdopted++;
++		s_sroFrom = from;
++		if (s_sroLines++ < 3000)
++			Log("[sro] 0262 +{:.1f}: the room's battle type from {}: {} (this PC's Rules screen shows it, its room battle sets it up)", RbFpSecs(),
++				from, SroText(1, on, n));
++	}
++}
++
++// GFrame: the run's digest while a run is set up (false: none)
++static bool SroDigest(uint64& h)
++{
++	const uint32 sro = s_sroOn ? s_sroAt : 0;
++	if (!sro || memory_readU32(RB_SRO_HEAD) != RB_SRO_MAGIC || memory_readU32(sro + 0x14) != 1)
++		return false;
++	h = 0x5352554Eull;                                  // "SRUN"
++	for (const SroRange& r : s_sroDigest)
++		h = HashBytes(memory_base + r.a, r.n, h);
++	s_sroDigests++;
++	return true;
++}
++
++// S1's block hashes: the cave's mask ranges left out (added to V, sorted and merged)
++static void SroS1Mask(std::vector<std::pair<uint32, uint32>>& v)
++{
++	if (!s_sroOn || !s_sroAt || s_sroMask.empty())
++		return;
++	for (const SroRange& r : s_sroMask)
++		v.push_back({ r.a, r.a + r.n });
++	std::sort(v.begin(), v.end());
++	std::vector<std::pair<uint32, uint32>> m;
++	for (auto& r : v)
++	{
++		if (!m.empty() && r.first <= m.back().second)
++			m.back().second = (std::max)(m.back().second, r.second);
++		else
++			m.push_back(r);
++	}
++	v.swap(m);
++}
++
++static void SroSummary(std::ofstream& f)
++{
++	const uint32 sro = s_sroAt;
++	f << "0262 (the room's Smash Run): " << (!s_sroOn ? std::string("off (CEMU_SMASH4_SR_ROOM=off)") : !sro ?
++		std::string("no smashrun_online cave in this exe") : fmt::format("sro 0x{:08x}: on {} n {} run {} runs {} (why 0x{:x}), {} words "
++			"written, the host's choice taken {} time(s) (the last from {}), {} digests", sro, memory_readU8(sro + 5), memory_readU8(sro + 6),
++			memory_readU32(sro + 0x14), memory_readU32(sro + 0x18), memory_readU32(sro + 0x1C), s_sroWrites, s_sroAdopted,
++			s_sroFrom.empty() ? std::string("-") : s_sroFrom, s_sroDigests)) << "\n";
++}
+diff --git a/src/Cafe/Smash4/Smash4Stages.inl b/src/Cafe/Smash4/Smash4Stages.inl
+index a91c922..7717126 100644
+--- a/src/Cafe/Smash4/Smash4Stages.inl
++++ b/src/Cafe/Smash4/Smash4Stages.inl
+@@ -1448,8 +1448,8 @@ static std::string ScStationText(uint8 st)
+ static std::string ScPlanText(const Smash4RoomMatch::StagePlan& p)
+ {
+ 	using namespace Smash4RoomMatch;
+-	return fmt::format("{}, the chooser {} (match {}, serial {}; {})", StageModeName((StageMode)p.mode), ScStationText(p.chooser), p.k, p.serial,
+-		StagePlanWhy(p.why));
++	return fmt::format("{}, the chooser {} (match {}, serial {}; {}){}", StageModeName((StageMode)p.mode), ScStationText(p.chooser), p.k, p.serial,
++		StagePlanWhy(p.why), p.srHave ? "; 0262: " + SroText(p.srHave, p.srOn, p.srN) : std::string());
+ }
+ static std::string ScLoserText(uint8 l)
+ {
+@@ -1492,6 +1492,7 @@ static void ScRefreshHost(const char* when)
+ 		return;
+ 	StagePlan p = StagePlanFor(ScModeNow(), memory_readU8(nr + 0x48), s_scLoser.load(), ScPresent(nr));
+ 	p.k = s_scBattles;
++	SroPlanFill(p);                                // 0262: the room's Smash Run (the tail when the exe has the cave)
+ 	std::unique_lock _l7(s_fp7Mu);
+ 	if (s_fp7MyState != 1)
+ 		return;

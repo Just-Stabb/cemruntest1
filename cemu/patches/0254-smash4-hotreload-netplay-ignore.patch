@@ -1,0 +1,1295 @@
+diff --git a/src/Cafe/Filesystem/fsc.h b/src/Cafe/Filesystem/fsc.h
+index 879f27e..ff90d42 100644
+--- a/src/Cafe/Filesystem/fsc.h
++++ b/src/Cafe/Filesystem/fsc.h
+@@ -215,3 +215,4 @@ void fscDeviceRedirect_map();
+ void fscDeviceRedirect_add(std::string_view virtualSourcePath, size_t fileSize, const fs::path& targetFilePath, sint32 priority);
+ void fscDeviceRedirect_replace(std::string_view virtualSourcePath, size_t fileSize, const fs::path& targetFilePath, sint32 priority);   // patch 0244
+ void fscDeviceRedirect_remove(std::string_view virtualSourcePath);   // patch 0245
++extern std::atomic<void (*)(const fs::path& target)> fscDeviceRedirect_onOpen;   // patch 0254: every redirected file opened (hot reload)
+diff --git a/src/Cafe/Filesystem/fscDeviceRedirect.cpp b/src/Cafe/Filesystem/fscDeviceRedirect.cpp
+index dbbf5f9..3bfac2d 100644
+--- a/src/Cafe/Filesystem/fscDeviceRedirect.cpp
++++ b/src/Cafe/Filesystem/fscDeviceRedirect.cpp
+@@ -11,6 +11,8 @@ struct RedirectEntry
+ 
+ FSAFileTree<RedirectEntry> redirectTree;
+ std::recursive_mutex redirectTreeMutex;             // patch 0244: hot reload adds entries while the game runs (Smash4HotReload.inl)
++// patch 0254: told of every redirected file opened (hot reload: which of its folder's copies the game has read this run)
++std::atomic<void (*)(const fs::path& target)> fscDeviceRedirect_onOpen{ nullptr };
+ 
+ void fscDeviceRedirect_add(std::string_view virtualSourcePath, size_t fileSize, const fs::path& targetFilePath, sint32 priority)
+ {
+@@ -62,7 +64,11 @@ class fscDeviceTypeRedirect : public fscDeviceC
+ 		std::unique_lock _l(redirectTreeMutex);     // patch 0244
+ 
+ 		if (HAS_FLAG(accessFlags, FSC_ACCESS_FLAG::OPEN_FILE) && redirectTree.getFile(path, redirectionEntry))
++		{
++			if (auto onOpen = fscDeviceRedirect_onOpen.load())
++				onOpen(redirectionEntry->dstPath);     // patch 0254
+ 			return FSCVirtualFile_Host::OpenFile(redirectionEntry->dstPath, accessFlags, *fscStatus);
++		}
+ 
+ 		FSCVirtualFile* dirIterator;
+ 
+diff --git a/src/Cafe/Smash4/Smash4HotReload.cpp b/src/Cafe/Smash4/Smash4HotReload.cpp
+index 094d48a..07b5820 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.cpp
++++ b/src/Cafe/Smash4/Smash4HotReload.cpp
+@@ -858,6 +858,12 @@ namespace Smash4HotReload
+ 		}
+ 		return true;
+ 	}
++	// 0254
++	bool Watcher::List(Listing& out, std::string& why)
++	{
++		out.clear();
++		return m_o.list(out, why);
++	}
+ 	bool Watcher::Poll(std::set<std::string>& changed, Listing& listing, std::string& note)
+ 	{
+ 		m_polls++;
+@@ -2396,4 +2402,52 @@ namespace Smash4HotReload
+ 		}
+ 		return std::string();
+ 	}
++
++	// ---------------------------------------------------------------- patch 0254: netplay ignores the hot reload folder
++	bool KeptForRun(const std::string& path, bool opened, std::string& why)
++	{
++		why.clear();
++		const std::string b = UnderRoot(path), leaf = Leaf(path);
++		if (leaf == "wifi.lm" || leaf == "menu.msbt" || leaf == "ui_button_sequence.bin")
++		{
++			why = "0221 edits it as the game loads it (the Add Friend button): only a restart puts it back";
++			return true;
++		}
++		if (!opened)
++			return false;                              // never read this run: its node's sizes and flags are all the game has of it
++		switch (KindOf(path))
++		{
++		case Kind::Acmd: case Kind::FighterParam: case Kind::Vl: case Kind::Msc: case Kind::Effect: case Kind::Model: case Kind::Motion:
++		case Kind::Sound: case Kind::Stage:
++			return false;                              // loaded again for every match (or at a fighter's creation): the node is enough
++		case Kind::Ui:
++			if (!StartsWith(b, "param/"))
++				return false;                          // a menu's layouts and pictures: loaded again each time the menu opens
++			break;
++		default:
++			break;
++		}
++		why = StartsWith(b, "param/") ? "a parameter file the game read this run (the common, item and UI parameters are read once, at the "
++			"start, and kept)" : "the game read it this run, and it isn't a kind the game loads again (only fighter, stage and menu files are)";
++		return true;
++	}
++
++	std::string CopyGamePath(const fs::path& keptDir, const fs::path& host)
++	{
++		auto u = [](const fs::path& p) {
++			const std::u8string t = p.generic_u8string();     // ('/' between the folders on every host)
++			return std::string(t.begin(), t.end());
++		};
++		std::string k = u(keptDir);
++		const std::string h = u(host);
++		if (k.empty())
++			return std::string();
++		if (k.back() != '/')
++			k += '/';
++		if (h.size() <= k.size() || h.compare(0, k.size(), k) != 0)
++			return std::string();
++		const std::string rest = h.substr(k.size());   // "<generation>/data/..."
++		const size_t s = rest.find('/');
++		return s == std::string::npos ? std::string() : rest.substr(s + 1);
++	}
+ }
+diff --git a/src/Cafe/Smash4/Smash4HotReload.h b/src/Cafe/Smash4/Smash4HotReload.h
+index 6482c27..87304bc 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.h
++++ b/src/Cafe/Smash4/Smash4HotReload.h
+@@ -13,6 +13,9 @@
+ // entry, Sm4shExplorer's rule), a localised entry given a data/ file unmarked; a boot refusal's own reason and table kept; the tests check
+ // SMASH4_HOTRELOAD_0253.
+ #define SMASH4_HOTRELOAD_0253 1
++// Patch 0254: netplay ignores the hot reload folder (paused in a room, the folder's files set aside, resumed after); the tests check
++// SMASH4_HOTRELOAD_0254.
++#define SMASH4_HOTRELOAD_0254 1
+ #include <cstdint>
+ #include <filesystem>
+ #include <functional>
+@@ -169,6 +172,8 @@ namespace Smash4HotReload
+ 		bool Poll(std::set<std::string>& changed, Listing& listing, std::string& note);
+ 		// the batch was taken: its files are the new baseline
+ 		void Accept(const Listing& listing);
++		// 0254: the files now (the folders listed again, no batch, the baseline untouched): hot reload's pause and resume for netplay
++		bool List(Listing& out, std::string& why);
+ 		const Listing& Baseline() const { return m_base; }
+ 		bool IsTable(const std::string& path) const;
+ 		uint32_t Polls() const { return m_polls; }
+@@ -387,4 +392,16 @@ namespace Smash4HotReload
+ 	std::string DropRule(const std::vector<DropFolder>& folders);
+ 	// the on-screen hint when the main folder is empty but another looked-at one has files ("" none)
+ 	std::string DropHint(const std::vector<DropFolder>& folders);
++
++	// ---- patch 0254: netplay ignores the hot reload folder ----
++	// A With Friends room, a room match or a netplay session pauses hot reload: every file the running game has from the hot reload folder
++	// is put back to the modpack's (or the game's own) as a delete from the folder would be, so the room's hashes, its check and the
++	// matches see what a PC without the folder has. A file the game read this run that it may keep for the whole run can't be put back
++	// that way: true (why: the player's words). opened: the game opened the folder's copy of it this run (Cemu's redirect device). The
++	// fighter, stage and menu files are loaded again for every match or menu (docs/hot-reload-research.md 6); a parameter file other than
++	// fighter_param*.bin (read again at each battle's set-up) and any other kind is read once and kept (common, item and UI parameters at
++	// the start); 0221's three menu files are edited as they load (never put back while the game runs)
++	bool KeptForRun(const std::string& path, bool opened, std::string& why);
++	// the game's path of a folder copy Cemu serves (kept/<generation>/<game path>), "" when it isn't one: keptDir is smash4_hotreload_work/kept
++	std::string CopyGamePath(const fs::path& keptDir, const fs::path& host);
+ }
+diff --git a/src/Cafe/Smash4/Smash4HotReload.inl b/src/Cafe/Smash4/Smash4HotReload.inl
+index 6231dcb..8b8ae4b 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.inl
++++ b/src/Cafe/Smash4/Smash4HotReload.inl
+@@ -23,6 +23,13 @@
+ // a With Friends room is under way. Every reason it is off goes to smash4_hotreload.log and on screen once ("Hot reload off: ...").
+ // The folders: smash4_hotreload in Cemu's user folder and, when there, smash4_hotreload beside Cemu.exe (one tree; the user folder's file
+ // wins), the rule and each folder's file count in the log, a hint on screen when the folder is empty but the other place has files.
++// patch 0254: (the user: "Please make netplay ignore the hot reload folder") a With Friends room (hosted or joined), a room match or a
++// netplay session pauses hot reload: every file the game has from the folder goes back to the modpack's (or the game's own) at the main
++// loop's scene step in the room's menus (HrSceneStep: the watcher's thread plans it as a delete from the folder, HrAsidePlan; the game's
++// thread brings each node and its redirect back, HrAsideApplyLocked); 0147's hashes are always the files a PC without the folder has
++// (HrHashOriginal); the room check refuses this PC only for a file the game holds for the whole run (HR::KeptForRun) or still holds,
++// named, and a room match's mark (M1) for a pause not done yet; out of the room for 3 s it resumes and the folder is taken again (HrRetake:
++// the next training reset or match loads it). The log and the screen: "Hot reload paused for netplay (N file(s) set aside)" / "resumed".
+ 
+ namespace HR = Smash4HotReload;
+ 
+@@ -98,6 +105,46 @@ static std::map<std::string, HR::Table> s_hrDropBase;   // (s_hrMu) the modpack'
+ static std::set<std::string> s_hrListed;               // (s_hrMu) the modpack's patchlist paths
+ static uint32 s_hrDropGen = 0;
+ static fs::path HrWorkDir() { return ActiveSettings::GetUserDataPath("smash4_hotreload_work"); }
++// ---- patch 0254: netplay ignores the hot reload folder ----
++// A With Friends room (hosted or joined), a room match or a netplay session on this PC pauses hot reload: the watcher's thread plans, as a
++// delete from the folder would (MergeDrop's Restore), every file the running game has from the folder put back to the modpack's (or the
++// game's own); the game's thread (the main loop's scene step, HrSceneStep, in the room's menus, never in a match) brings each node and its
++// redirect back together. A file the game may keep for the whole run (HR::KeptForRun) or still holds is named, and the room check refuses
++// this PC for it (HrDirty); nothing else of the folder does. 0147's hashes are those of the files a PC without the folder has
++// (HrHashOriginal). When the room / netplay is over, hot reload resumes: the folder taken again as if just dropped in (the next training
++// reset or match loads it)
++enum HrAside : uint32 { HA_ACTIVE = 0, HA_PLAN = 1, HA_RESTORE = 2, HA_PAUSED = 3 };
++constexpr uint64 HR_RESUME_MS = 3000;             // out of the room / netplay this long: resumed
++constexpr uint64 HR_ASIDE_RETRY_MS = 1000;        // a file the game still held: tried again
++static std::atomic<uint32> s_hrAside{ HA_ACTIVE };
++static std::atomic<bool> s_hrRetake{ false };     // (the resume) the watcher's thread takes the folder again
++static std::atomic<uint32> s_hrServing{ 0 };      // files the running game reads from the folder now (the modpack has them)
++static std::atomic<uint32> s_hrGhosts{ 0 };       // ... and files only the folder has (kept: the game was told of them)
++static std::atomic<uint32> s_hrAsideLeft{ 0 };    // the pause's files not yet put back
++static std::map<std::string, HR::Item> s_hrAsideWork;        // (s_hrMu) the pause's items not yet put back (by table path)
++static std::map<std::string, std::string> s_hrHeldNow;       // (s_hrMu) game path -> why it isn't put back yet (in use: tried again)
++static std::map<std::string, std::string> s_hrHeldRun;       // (s_hrMu) game path -> why it can't be put back while the game runs
++static uint32 s_hrAsideDone = 0, s_hrAsidePlanned = 0;       // (s_hrMu) this pause's files put back / planned
++static uint64 s_hrNetGoneAt = 0, s_hrAsideTryAt = 0;         // (the game's thread)
++static uint32 s_hrStepN = 0, s_hrPauses = 0, s_hrResumes = 0;
++static std::atomic<bool> s_hrStepSeen{ false };              // the scene step ran (the pause's safe point)
++static bool s_hrPauseShown = false;
++// (s_hrNetMu: a leaf lock; HrDirty runs under s_fp7Mu, which s_hrMu's holders take)
++static std::mutex s_hrNetMu;
++static std::string s_hrHeldText;
++static size_t s_hrHeldCount = 0;
++// 0147's view (s_hrViewMu, a leaf lock): every path below content/patch the folder served (and the boot overlay's tables, the patchlist),
++// lower case; the modpack's files and folders as a PC without the folder has them
++static std::mutex s_hrViewMu;
++static std::set<std::string> s_hrViewPaths;
++static std::unordered_map<std::string, std::pair<fs::path, uint64>> s_hrViewMod;
++static std::set<std::string> s_hrViewModDirs;
++static std::vector<fs::path> s_hrViewRoots;
++static std::map<std::string, bool> s_hrViewDirOnPc;
++// the folder's copies the game opened this run (s_hrOpenMu, a leaf lock: Cemu's FS thread; fscDeviceRedirect_onOpen)
++static std::mutex s_hrOpenMu;
++static std::set<std::string> s_hrOpened;
++static fs::path s_hrKeptDir;
+ 
+ static void HrLog(const std::string& t)
+ {
+@@ -198,21 +245,190 @@ static bool HrAllowedNow(std::string& why)
+ 				why = "in a room";
+ 		}
+ 	}
++	if (why.empty() && s_hrAside.load() != HA_ACTIVE)
++		why = "paused for netplay";                  // 0254: (just out of the room: resumed a few seconds after)
+ 	return why.empty();
+ }
+-// (RvCanRunHere) the files differ from the ones this Cemu run started with
+-static bool HrDirty(std::string& why)
++
++// ---- 0254: netplay ignores the hot reload folder ----
++// (the game's thread) a With Friends room, a room match or a netplay session under way on this PC: what HrAllowedNow refuses for
++static bool HrNetUnderWay()
+ {
+-	if (const uint32 n = s_hrDropBootFiles.load(); n)
++	if (s_rbSession || s_session || s_rmmMark.load())
++		return true;
+ 	{
+-		why = fmt::format("the hot reload folder has {} file(s) the game reads ({}): empty it or restart Cemu without it "
+-			"(CEMU_SMASH4_HOTRELOAD_DROP=off) before netplay", n, _pathToUtf8(s_hrDropDir.filename()));
++		std::unique_lock _l(s_npRoomMu);
++		if (s_npInRoom)
++			return true;
++	}
++	std::unique_lock _l(s_fp7Mu);
++	return s_fp7MyState != 0;
++}
++// (s_hrMu) the modpack's table the folder is merged into (the live table's; before it is picked, the first)
++static const HR::Table* HrModTableLocked()
++{
++	if (auto it = s_hrDropBase.find(s_hrLiveName); !s_hrLiveName.empty() && it != s_hrDropBase.end())
++		return &it->second;
++	return s_hrDropBase.empty() ? nullptr : &s_hrDropBase.begin()->second;
++}
++// (s_hrMu) how many files the running game reads from the folder: the modpack's (put back for netplay) and the folder's own (ghosts)
++static void HrCountServingLocked()
++{
++	const HR::Table* mod = HrModTableLocked();
++	uint32 n = 0, gh = 0;
++	for (auto& [gp, c] : s_hrDropCopy)
++		(mod && !mod->Find(HR::TableKey(gp)) ? gh : n)++;
++	s_hrServing = n;
++	s_hrGhosts = gh;
++}
++// (s_hrMu) the files the room check names: put back later (in use now) and kept for the run
++static void HrPublishHeldLocked()
++{
++	std::map<std::string, std::string> all = s_hrHeldRun;
++	for (auto& [gp, w] : s_hrHeldNow)
++		all.emplace(gp, w);
++	std::string t;
++	size_t k = 0;
++	for (auto& [gp, w] : all)
++		if (k++ < 3)
++			t += (t.empty() ? "" : ", ") + gp + " (" + w + ")";
++	if (all.size() > 3)
++		t += fmt::format(" and {} more", all.size() - 3);
++	std::unique_lock _l(s_hrNetMu);
++	s_hrHeldText = t;
++	s_hrHeldCount = all.size();
++}
++static bool HrOpenedThisRun(const std::string& gp)
++{
++	std::unique_lock _l(s_hrOpenMu);
++	return s_hrOpened.count(gp) != 0;
++}
++// (Cemu's redirect device, any thread) a redirected file opened: one of the folder's copies is a file the game read this run (0147's hash
++// and hot reload's own checks don't open them: t_hrOwnOpen)
++static void HrOnRedirectOpen(const fs::path& target)
++{
++	if (t_hrOwnOpen)
++		return;
++	std::unique_lock _l(s_hrOpenMu);
++	const std::string gp = HR::CopyGamePath(s_hrKeptDir, target);
++	if (!gp.empty())
++		s_hrOpened.insert(gp);
++}
++// 0147's view: a path the folder served (s_hrViewMu)
++static void HrViewAdd(const std::string& gp)
++{
++	std::unique_lock _l(s_hrViewMu);
++	s_hrViewPaths.insert(RbLower(gp));
++}
++// ... the modpack's files and folders (a listing without the folder's: the boot's, then each batch's)
++static void HrViewSetMod(const HR::Listing& listing, const std::vector<HR::Root>& roots)
++{
++	std::unordered_map<std::string, std::pair<fs::path, uint64>> m;
++	std::set<std::string> dirs;
++	for (auto& [k, f] : listing)
++	{
++		if (f.drop || k.rfind(HR::DROP_KEY, 0) == 0)
++			continue;
++		const std::string l = RbLower(k);
++		m[l] = { f.host, f.size };
++		for (size_t at = l.find('/'); at != std::string::npos; at = l.find('/', at + 1))
++			dirs.insert(l.substr(0, at));
++	}
++	std::vector<fs::path> rd;
++	for (const HR::Root& r : roots)
++		if (!r.drop)
++			rd.push_back(r.dir);
++	std::unique_lock _l(s_hrViewMu);
++	s_hrViewMod = std::move(m);
++	s_hrViewModDirs = std::move(dirs);
++	if (!rd.empty())
++		s_hrViewRoots = std::move(rd);
++	s_hrViewDirOnPc.clear();
++}
++// 0254 (0147's hash, any thread): a path below /vol/content/patch ("data/fighter/x", "resource(us_en)") as a PC without the hot reload
++// folder has it: 0 as Cemu serves it (nothing of the folder's), 1 not there (a file or folder only the folder has), 2 the modpack's file
++// `host` (`size` bytes) in place of the folder's copy
++static int HrHashOriginal(const std::string& rel, bool dir, fs::path& host, uint64& size)
++{
++	std::unique_lock _l(s_hrViewMu);
++	if (s_hrViewPaths.empty())
++		return 0;
++	const std::string k = RbLower(rel);
++	if (dir)
++	{
++		if (s_hrViewModDirs.count(k))
++			return 0;
++		const auto below = s_hrViewPaths.lower_bound(k + "/");
++		if (below == s_hrViewPaths.end() || below->compare(0, k.size() + 1, k + "/") != 0)
++			return 0;                                  // no path of the folder's in it: Cemu's own (an empty folder of the title's)
++		auto c = s_hrViewDirOnPc.find(k);
++		if (c == s_hrViewDirOnPc.end())
++		{
++			bool on = false;
++			std::error_code ec;
++			for (const fs::path& r : s_hrViewRoots)
++				on = on || fs::is_directory(r / _utf8ToPath(rel), ec);
++			c = s_hrViewDirOnPc.emplace(k, on).first;
++		}
++		return c->second ? 0 : 1;
++	}
++	if (!s_hrViewPaths.count(k))
++		return 0;
++	auto m = s_hrViewMod.find(k);
++	if (m == s_hrViewMod.end())
++		return 1;
++	host = m->second.first;
++	size = m->second.second;
++	return 2;
++}
++
++// (RvCanRunHere, 0242's sync) the files differ from those a PC without the hot reload folder reads. 0254: the folder's files are set aside
++// for netplay (HrSceneStep), so only these refuse: the modpack's own files changed by hot reload since Cemu started (0244), a file of the
++// folder the game holds for the whole run or still holds (named), the folder's files where hot reload can't set them aside (off, not
++// placed). strict (a room match's mark, M1): the pause not done yet refuses too
++static bool HrDirty(std::string& why, bool strict)
++{
++	why.clear();
++	if (s_hrDirtyFlag)
++	{
++		why = "hot reload changed this game's mod files since Cemu started (smash4_hotreload.log): restart Cemu before netplay";
+ 		return true;
+ 	}
+-	if (!s_hrDirtyFlag)
+-		return false;
+-	why = "hot reload changed this game's mod files since Cemu started (smash4_hotreload.log): restart Cemu before netplay";
+-	return true;
++	std::string held;
++	size_t heldN;
++	{
++		std::unique_lock _l(s_hrNetMu);
++		held = s_hrHeldText;
++		heldN = s_hrHeldCount;
++	}
++	if (heldN)
++	{
++		why = fmt::format("the game holds {} file(s) of the hot reload folder that can't be put back for netplay while it runs: {} "
++			"(smash4_hotreload.log): restart Cemu without them (out of the hot reload folder) before netplay", heldN, held);
++		return true;
++	}
++	const uint32 n = s_hrServing.load();
++	if (!s_hrPlaced || !s_hrRun)
++	{
++		// nothing sets them aside: every file the game has from the folder counts (the modpack's and the folder's own)
++		const uint32 all = n + s_hrGhosts.load();
++		if (!all)
++			return false;
++		why = fmt::format("the hot reload folder has {} file(s) the game reads ({}) and hot reload can't set them aside for netplay ({}): "
++			"empty it or restart Cemu without it (CEMU_SMASH4_HOTRELOAD_DROP=off) before netplay", all, _pathToUtf8(s_hrDropDir.filename()),
++			s_hrMode == HR_OFF && !s_hrPlaced ? "hot reload is off or not placed this run: smash4_hotreload.log says why" :
++			"its watcher isn't running");
++		return true;
++	}
++	if (!n)
++		return false;                                  // (only files the folder has: nothing of the modpack's asks for them)
++	if (strict && s_hrAside.load() != HA_PAUSED)
++	{
++		why = fmt::format("the hot reload folder's {} file(s) aren't set aside yet (hot reload pauses for netplay in the room's menus{}): "
++			"wait a moment in the room before the match", n, s_hrStepSeen.load() ? "" : "; the main loop's step hook hasn't run");
++		return true;
++	}
++	return false;
+ }
+ 
+ // ---- the guest, for Smash4HotReload's steps: Cemu's memory, the game's functions called on this thread ----
+@@ -387,9 +603,13 @@ static void HrDropSwitchedLocked(const HR::Item& it)
+ 		fscDeviceRedirect_replace(vp, it.redirectSize, it.redirectHost, it.redirectPriority);   // the folder's copy, or the pack's file
+ 	const std::string gp = it.vpath.empty() ? it.path : it.vpath;
+ 	if (it.disk.drop)
++	{
++		HrViewAdd(gp);                                // 0254: 0147's hash reads the modpack's file in its place
+ 		s_hrDropCopy[gp] = { it.redirectHost, it.now.cmp, (uint64)it.now.cmp };
++	}
+ 	else
+ 		s_hrDropCopy.erase(gp);
++	HrCountServingLocked();
+ 	HrLogF("0245: {}: now read from {}", gp, it.disk.drop ? "the hot reload folder's copy" : it.redirectRemove && it.redirectHost.empty() ?
+ 		"the game's own files" : "the modpack");
+ }
+@@ -495,6 +715,258 @@ static bool HrDropMergeLocked(const HR::Table& mod, const HR::Listing& listing,
+ 	return true;
+ }
+ 
++// (the watcher's thread) a batch: the changed files planned (0254: also the resume's, every folder file as changed)
++static void HrBatch(HR::Watcher& w, const std::set<std::string>& changed, const HR::Listing& listing)
++{
++	const auto t0 = std::chrono::steady_clock::now();
++	std::unique_lock _l(s_hrMu);
++	if (!HrPickLiveLocked())
++	{
++		HrLog("0244: a batch of changes, but the game's table isn't known yet (its region not read): kept for the next one");
++		s_hrChanged.insert(changed.begin(), changed.end());
++		w.Accept(listing);
++		return;
++	}
++	s_hrChanged.insert(changed.begin(), changed.end());
++	// the table now (the live one's name)
++	std::unique_ptr<HR::Table> now;
++	HR::Bytes nowRaw;
++	std::string tableWhy;
++	if (auto it = listing.find(s_hrLiveName); it != listing.end())
++	{
++		auto b = s_hrBootRaw.find(s_hrLiveName);
++		HR::Bytes raw;
++		if (HrReadFile(it->second, raw, tableWhy))
++		{
++			if (b == s_hrBootRaw.end() || raw != b->second)
++			{
++				now = std::make_unique<HR::Table>();
++				if (!HR::ParseTable(raw, *now, tableWhy))
++					now.reset();
++				else
++					nowRaw = std::move(raw);
++			}
++		}
++		if (!tableWhy.empty())
++		{
++			HrLogF("0244: the table {} can't be read now ({}): the next change tries again", s_hrLiveName, tableWhy);
++			return;                             // (not accepted: polled again)
++		}
++	}
++	else
++	{
++		HrLogF("0244: the table {} is gone from the mod folder: nothing applied (the game would hang loading files it lists)", s_hrLiveName);
++		return;
++	}
++	// 0245: the hot reload folder merged in (into the modpack's table now, or the one the game started with)
++	std::map<std::string, HR::DropEntry> dm;
++	{
++		HR::Table merged;
++		const HR::Table* mod = now ? now.get() : s_hrDropBase.count(s_hrLiveName) ? &s_hrDropBase[s_hrLiveName] : nullptr;
++		if (mod && HrDropMergeLocked(*mod, listing, s_hrChanged, merged, dm))
++		{
++			if (now)
++				s_hrDropBase[s_hrLiveName] = *now;
++			now = std::make_unique<HR::Table>(std::move(merged));
++			nowRaw = HR::BuildGameTable(now->e, now->ts, now->prefixed);
++		}
++	}
++	HR::Listing modListing;
++	for (auto& [k, f] : listing)
++		if (!f.drop)
++			modListing[k] = f;
++	HrViewSetMod(modListing, s_hrRoots);             // 0254: 0147's hash: the modpack's files as they are now
++	HR::Plan plan = HR::MakePlan(s_hrLive, now.get(), modListing, s_hrChanged, HrReadFile, s_hrNewGame, dm.empty() ? nullptr : &dm);
++	w.Accept(listing);
++	plan.tableName = s_hrLiveName;
++	s_hrTableRaw = std::move(nowRaw);
++	const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++	HrLogF("0244: batch {}: {} path(s) changed{} (read in {:.0f} ms): {}", s_hrPlanId + 1, s_hrChanged.size(), now ? ", the table too" : "",
++		ms, plan.Line());
++	if (now)
++		for (const HR::TableChange& c : HR::DiffTables(s_hrLive, *now))
++			HrLogF("0244:   table: {} {} ({})", c.type == HR::TableChange::Added ? "added  " : c.type == HR::TableChange::Removed ? "removed" :
++				c.type == HR::TableChange::Flags ? "flags  " : "changed", c.path, c.note);
++	for (const HR::Item& it : plan.items)
++		HrLogF("0244:   {} [{}] {}{}{}: {}", HR::WhenName(it.when), HR::KindName(it.kind), it.path, it.fromDrop ? " (hot reload folder)" : "",
++			it.isNew ? " (new)" : it.sizeChanged ?
++			fmt::format(" ({} -> {} bytes)", it.live.dec, it.now.dec) : std::string(), it.why);
++	for (const std::string& r : plan.refused)
++		HrLogF("0244:   refused: {}", r);
++	std::string gate;
++	if (HrAllowedNow(gate))
++		HrOsd(plan.fatal ? "can't load the changes: " + plan.fatalWhy : plan.Line() + (s_hrMode == HR_LOG ? " (logged only)" :
++			": reset the training (or start a match) to load them"), 8000);
++	else
++	{
++		// 0246: said, not silent: the plan waits until it's over (each safe point checks again)
++		HrLogF("0246: batch {}: not loaded now: {} (kept: the first training reset or match after it loads it)", s_hrPlanId + 1, gate);
++		if (s_hrWaitShown != gate)
++		{
++			s_hrWaitShown = gate;
++			HrOsd(fmt::format("{} seen, not loaded while {} (after it: a training reset or a match loads them)", plan.Line(), gate), 9000);
++		}
++	}
++	s_hrPlan = std::move(plan);
++	s_hrPlanReady = true;
++	s_hrPlanId++;
++}
++
++// 0254 (the watcher's thread, s_hrAside HA_PLAN): every file the running game has from the hot reload folder planned back to the modpack's
++// (or the game's own), as a delete from the folder would be (MergeDrop's Restore): the items the game's thread puts back (HrAsideApply), the
++// files that can't be put back while the game runs named (HR::KeptForRun, a restart's files); a file only the folder has stays (a ghost:
++// the game was told of it; nothing of the modpack's asks for it, and 0147's hash leaves it out)
++static void HrAsidePlan(HR::Watcher& w)
++{
++	HR::Listing listing;
++	std::string why;
++	const bool listed = w.List(listing, why);
++	std::unique_lock _l(s_hrMu);
++	if (s_hrAside.load() != HA_PLAN)
++		return;
++	// the plan waiting and the folder's node work never reached the game: dropped (their paths stay changed: taken again at the resume)
++	size_t dropped = 0;
++	if (s_hrPlanReady)
++	{
++		dropped += s_hrPlan.items.size();
++		s_hrPlan = HR::Plan();
++		s_hrPlanReady = false;
++	}
++	for (auto it = s_hrNodeWork.begin(); it != s_hrNodeWork.end();)
++		if (it->second.fromDrop)
++		{
++			s_hrChanged.insert(HR::DROP_KEY + (it->second.vpath.empty() ? it->second.path : it->second.vpath));
++			s_hrDeferred.erase(it->first);
++			it = s_hrNodeWork.erase(it), dropped++;
++		}
++		else
++			++it;
++	s_hrAsideWork.clear(), s_hrHeldNow.clear(), s_hrHeldRun.clear();
++	s_hrAsideDone = s_hrAsidePlanned = 0;
++	// what the running game reads from the folder now (a ghost kept as it is)
++	const HR::Table* mod = HrModTableLocked();
++	std::set<std::string> previous;
++	std::map<std::string, uint64> sizes;
++	std::vector<std::string> back;
++	for (auto& [gp, c] : s_hrDropCopy)
++	{
++		previous.insert(gp);
++		if (!mod || !mod->Find(HR::TableKey(gp)))
++			sizes[gp] = c.size;
++		else
++			back.push_back(gp);
++	}
++	auto finish = [&](const std::string& line) {
++		s_hrAsideLeft = (uint32)s_hrAsideWork.size();
++		s_hrAside = HA_RESTORE;
++		HrPublishHeldLocked();
++		HrLogF("0254: the pause's plan: {}{}", line, dropped ? fmt::format("; {} waiting change(s) of the folder's dropped (taken again at the resume)",
++			dropped) : std::string());
++	};
++	if (back.empty())
++	{
++		finish(fmt::format("nothing of the folder's to put back ({} file(s) only the folder has stay: the game was told of them, nothing of "
++			"the modpack's asks for them)", sizes.size()));
++		return;
++	}
++	if (!listed || !HrPickLiveLocked())
++	{
++		for (const std::string& gp : back)
++			s_hrHeldRun[gp] = listed ? "the game's table isn't known yet" : "the mod folders can't be listed (" + why + ")";
++		finish(fmt::format("{} file(s) can't be put back: {}", back.size(), s_hrHeldRun.begin()->second));
++		return;
++	}
++	const HR::Overlay ov = HR::MergeDrop(*mod, s_hrListed, sizes, HR::RegionOfTable(s_hrLiveName), nullptr, &previous);
++	std::map<std::string, HR::DropEntry> dm;
++	for (auto [gp, d] : ov.files)
++	{
++		if (d.kind == HR::DropKind::Restore)
++		{
++			if (auto f = listing.find(gp); f != listing.end() && !f->second.drop)
++				d.disk = f->second;                    // the modpack's own file (a pack's, the title's); none: the game's own
++		}
++		else if (auto c = s_hrDropCopy.find(gp); c != s_hrDropCopy.end())
++		{
++			d.disk.host = c->second.host;              // (a ghost: its copy, left as it is)
++			d.disk.size = c->second.served;
++			d.disk.priority = 0x7FFFFFFF;
++			d.disk.redirect = d.disk.drop = true;
++		}
++		dm[d.key] = d;
++	}
++	HR::Listing modListing;
++	for (auto& [k, f] : listing)
++		if (!f.drop)
++			modListing[k] = f;
++	std::set<std::string> changed;
++	for (const std::string& gp : back)
++		changed.insert(HR::DROP_KEY + gp);
++	const HR::Plan plan = HR::MakePlan(s_hrLive, &ov.table, modListing, changed, HrReadFile, false, &dm);
++	std::set<std::string> covered;
++	if (plan.fatal)
++		for (const std::string& gp : back)
++			s_hrHeldRun[gp] = plan.fatalWhy, covered.insert(gp);
++	for (const std::string& r : plan.refused)
++		for (const std::string& gp : back)
++			if (r.compare(0, gp.size() + 1, gp + " ") == 0)
++				s_hrHeldRun[gp] = r.substr(gp.size() + 1), covered.insert(gp);
++	for (const HR::Item& it : plan.fatal ? std::vector<HR::Item>() : plan.items)
++	{
++		const std::string gp = it.vpath.empty() ? it.path : it.vpath;
++		if (!it.fromDrop || sizes.count(gp) || covered.count(gp))
++			continue;                                  // (a ghost, or not the folder's)
++		covered.insert(gp);
++		std::string kw;
++		if (it.when == HR::When::Restart || it.when == HR::When::Refused)
++			s_hrHeldRun[gp] = it.why;
++		else if (HR::KeptForRun(gp, HrOpenedThisRun(gp), kw))
++			s_hrHeldRun[gp] = kw;
++		else
++			s_hrAsideWork[it.path] = it;
++	}
++	for (const std::string& gp : back)
++		if (!covered.count(gp))
++			s_hrHeldRun[gp] = "no way back to the modpack's found (smash4_hotreload.log)";
++	s_hrAsidePlanned = (uint32)s_hrAsideWork.size();
++	for (auto& [p, it] : s_hrAsideWork)
++		HrLogF("0254:   {}: back to {} ({} bytes{})", it.vpath.empty() ? it.path : it.vpath, it.redirectRemove && it.redirectHost.empty() ?
++			"the game's own file" : "the modpack's", it.now.dec, it.inPack ? ", in a packed folder" : "");
++	for (auto& [gp, w2] : s_hrHeldRun)
++		HrLogF("0254:   {}: can't be put back while the game runs: {}", gp, w2);
++	finish(fmt::format("{} file(s) of the folder's to put back, {} can't be while the game runs, {} only the folder has stay", s_hrAsideWork.size(),
++		s_hrHeldRun.size(), sizes.size()));
++}
++
++// 0254 (the watcher's thread, after the resume): the hot reload folder taken again as if its files were just dropped in (and what changed
++// meanwhile): the next training reset or match loads them
++static void HrRetake(HR::Watcher& w)
++{
++	HR::Listing listing;
++	std::string why;
++	if (!w.List(listing, why))
++	{
++		HrLogF("0254: the resume: the mod folders can't be listed ({}): tried again", why);
++		s_hrRetake = true;
++		std::this_thread::sleep_for(std::chrono::milliseconds(500));
++		return;
++	}
++	std::set<std::string> changed;
++	for (auto& [k, f] : listing)
++		if (f.drop)
++			changed.insert(k);
++	HrLogF("0254: the resume: the hot reload folder's {} file(s) taken again", changed.size());
++	if (changed.empty())
++	{
++		std::unique_lock _l(s_hrMu);
++		if (s_hrChanged.empty())
++		{
++			w.Accept(listing);
++			return;
++		}
++	}
++	HrBatch(w, changed, listing);
++}
++
+ // ---- the watcher's thread ----
+ static void HrThreadMain()
+ {
+@@ -554,10 +1026,20 @@ static void HrThreadMain()
+ 		}());
+ 	while (s_hrRun)
+ 	{
+-		for (uint32 slept = 0; slept < s_hrPollMs && s_hrRun; slept += 50)
++		for (uint32 slept = 0; slept < s_hrPollMs && s_hrRun && s_hrAside.load() != HA_PLAN && !s_hrRetake.load(); slept += 50)
+ 			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+ 		if (!s_hrRun)
+ 			break;
++		if (s_hrAside.load() == HA_PLAN)
++		{
++			HrAsidePlan(w);                           // 0254: a room / netplay: the folder's files planned back to the modpack's
++			continue;
++		}
++		if (s_hrRetake.exchange(false))
++		{
++			HrRetake(w);                              // 0254: resumed: the folder taken again
++			continue;
++		}
+ 		std::set<std::string> changed;
+ 		HR::Listing listing;
+ 		std::string note;
+@@ -567,97 +1049,16 @@ static void HrThreadMain()
+ 				HrLogF("0244: poll: {}", note);
+ 			continue;
+ 		}
+-		const auto t0 = std::chrono::steady_clock::now();
+-		std::unique_lock _l(s_hrMu);
+-		if (!HrPickLiveLocked())
++		if (s_hrAside.load() != HA_ACTIVE)
+ 		{
+-			HrLog("0244: a batch of changes, but the game's table isn't known yet (its region not read): kept for the next one");
++			// 0254: paused for netplay: kept for the resume (it takes the folder again, these with it)
++			std::unique_lock _l(s_hrMu);
+ 			s_hrChanged.insert(changed.begin(), changed.end());
+ 			w.Accept(listing);
++			HrLogF("0254: {} path(s) changed while hot reload is paused for netplay: taken when it resumes", changed.size());
+ 			continue;
+ 		}
+-		s_hrChanged.insert(changed.begin(), changed.end());
+-		// the table now (the live one's name)
+-		std::unique_ptr<HR::Table> now;
+-		HR::Bytes nowRaw;
+-		std::string tableWhy;
+-		if (auto it = listing.find(s_hrLiveName); it != listing.end())
+-		{
+-			auto b = s_hrBootRaw.find(s_hrLiveName);
+-			HR::Bytes raw;
+-			if (HrReadFile(it->second, raw, tableWhy))
+-			{
+-				if (b == s_hrBootRaw.end() || raw != b->second)
+-				{
+-					now = std::make_unique<HR::Table>();
+-					if (!HR::ParseTable(raw, *now, tableWhy))
+-						now.reset();
+-					else
+-						nowRaw = std::move(raw);
+-				}
+-			}
+-			if (!tableWhy.empty())
+-			{
+-				HrLogF("0244: the table {} can't be read now ({}): the next change tries again", s_hrLiveName, tableWhy);
+-				continue;                             // (not accepted: polled again)
+-			}
+-		}
+-		else
+-		{
+-			HrLogF("0244: the table {} is gone from the mod folder: nothing applied (the game would hang loading files it lists)", s_hrLiveName);
+-			continue;
+-		}
+-		// 0245: the hot reload folder merged in (into the modpack's table now, or the one the game started with)
+-		std::map<std::string, HR::DropEntry> dm;
+-		{
+-			HR::Table merged;
+-			const HR::Table* mod = now ? now.get() : s_hrDropBase.count(s_hrLiveName) ? &s_hrDropBase[s_hrLiveName] : nullptr;
+-			if (mod && HrDropMergeLocked(*mod, listing, s_hrChanged, merged, dm))
+-			{
+-				if (now)
+-					s_hrDropBase[s_hrLiveName] = *now;
+-				now = std::make_unique<HR::Table>(std::move(merged));
+-				nowRaw = HR::BuildGameTable(now->e, now->ts, now->prefixed);
+-			}
+-		}
+-		HR::Listing modListing;
+-		for (auto& [k, f] : listing)
+-			if (!f.drop)
+-				modListing[k] = f;
+-		HR::Plan plan = HR::MakePlan(s_hrLive, now.get(), modListing, s_hrChanged, HrReadFile, s_hrNewGame, dm.empty() ? nullptr : &dm);
+-		w.Accept(listing);
+-		plan.tableName = s_hrLiveName;
+-		s_hrTableRaw = std::move(nowRaw);
+-		const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+-		HrLogF("0244: batch {}: {} path(s) changed{} (read in {:.0f} ms): {}", s_hrPlanId + 1, s_hrChanged.size(), now ? ", the table too" : "",
+-			ms, plan.Line());
+-		if (now)
+-			for (const HR::TableChange& c : HR::DiffTables(s_hrLive, *now))
+-				HrLogF("0244:   table: {} {} ({})", c.type == HR::TableChange::Added ? "added  " : c.type == HR::TableChange::Removed ? "removed" :
+-					c.type == HR::TableChange::Flags ? "flags  " : "changed", c.path, c.note);
+-		for (const HR::Item& it : plan.items)
+-			HrLogF("0244:   {} [{}] {}{}{}: {}", HR::WhenName(it.when), HR::KindName(it.kind), it.path, it.fromDrop ? " (hot reload folder)" : "",
+-				it.isNew ? " (new)" : it.sizeChanged ?
+-				fmt::format(" ({} -> {} bytes)", it.live.dec, it.now.dec) : std::string(), it.why);
+-		for (const std::string& r : plan.refused)
+-			HrLogF("0244:   refused: {}", r);
+-		std::string gate;
+-		if (HrAllowedNow(gate))
+-			HrOsd(plan.fatal ? "can't load the changes: " + plan.fatalWhy : plan.Line() + (s_hrMode == HR_LOG ? " (logged only)" :
+-				": reset the training (or start a match) to load them"), 8000);
+-		else
+-		{
+-			// 0246: said, not silent: the plan waits until it's over (each safe point checks again)
+-			HrLogF("0246: batch {}: not loaded now: {} (kept: the first training reset or match after it loads it)", s_hrPlanId + 1, gate);
+-			if (s_hrWaitShown != gate)
+-			{
+-				s_hrWaitShown = gate;
+-				HrOsd(fmt::format("{} seen, not loaded while {} (after it: a training reset or a match loads them)", plan.Line(), gate), 9000);
+-			}
+-		}
+-		s_hrPlan = std::move(plan);
+-		s_hrPlanReady = true;
+-		s_hrPlanId++;
++		HrBatch(w, changed, listing);
+ 	}
+ }
+ 
+@@ -804,11 +1205,16 @@ static bool HrNewFilesLocked(HrGuest& g, uint32 ctx, const std::vector<const HR:
+ 			fscDeviceRedirect_replace(vpath, it->disk.size, it->disk.host, it->disk.priority);   // 0245: the folder's copy
+ 		else if (it->disk.redirect)
+ 			fscDeviceRedirect_add(vpath, it->disk.size, it->disk.host, it->disk.priority);
+-		if (!fsc_doesFileExist(("/" + vpath).c_str()))
++		t_hrOwnOpen = true;                           // 0254: not the game's read
++		const bool there = fsc_doesFileExist(("/" + vpath).c_str());
++		t_hrOwnOpen = false;
++		if (!there)
+ 		{
+ 			why = it->path + " can't be opened at /" + vpath + " (the game would retry it forever)";
+ 			return false;
+ 		}
++		if (it->fromDrop)
++			HrViewAdd(it->vpath.empty() ? it->path : it->vpath);   // 0254: only the folder has it (0147's hash leaves it out)
+ 	}
+ 	// 2. the table the refresh reads: the new one with the running game's entries as they are
+ 	HR::Bytes crafted;
+@@ -830,8 +1236,12 @@ static bool HrNewFilesLocked(HrGuest& g, uint32 ctx, const std::vector<const HR:
+ 		}
+ 	}
+ 	const std::string tvpath = "vol/content/patch/" + s_hrLiveName;
++	HrViewAdd(s_hrLiveName);                          // 0254: 0147's hash reads the modpack's table in its place
+ 	fscDeviceRedirect_replace(tvpath, crafted.size(), file, 0x7FFFFFFF);
+-	if (!fsc_doesFileExist(("/" + tvpath).c_str()))
++	t_hrOwnOpen = true;
++	const bool tableThere = fsc_doesFileExist(("/" + tvpath).c_str());
++	t_hrOwnOpen = false;
++	if (!tableThere)
+ 	{
+ 		why = "the table can't be opened at /" + tvpath;
+ 		return false;
+@@ -860,6 +1270,7 @@ static bool HrNewFilesLocked(HrGuest& g, uint32 ctx, const std::vector<const HR:
+ 		if (it->fromDrop)
+ 			s_hrDropCopy[it->vpath.empty() ? it->path : it->vpath] = { it->disk.host, it->now.cmp, (uint64)it->now.cmp };
+ 	}
++	HrCountServingLocked();
+ 	return true;
+ }
+ 
+@@ -904,7 +1315,11 @@ static void HrSafePoint(bool reset)
+ 			return;
+ 		}
+ 		s_hrChanged.clear();
+-		s_hrDirtyFlag = true;
++		// 0254: only the modpack's own files changed (a pack's, the title's) make this PC's files differ for the rest of the run; the folder's
++		// are set aside for netplay (HrAsidePlan)
++		if (std::any_of(plan.items.begin(), plan.items.end(), [](const HR::Item& it) {
++			return !it.fromDrop && it.when != HR::When::Restart && it.when != HR::When::Refused; }))
++			s_hrDirtyFlag = true;
+ 		s_hrApplied++;
+ 		HrCtxLock lock(g, ctx);
+ 		std::map<std::string, const HR::Item*> acmd;
+@@ -1052,6 +1467,180 @@ static void HLE_HrSetup(PPCInterpreter_t* hCPU)
+ 	RunDisplaced(hCPU, HR_SETUP, HR_SETUP_WORD);
+ }
+ 
++// ---- 0254: the pause for netplay, on the game's thread ----
++// (s_hrMu) the pause's files put back: each node brought to the modpack's entry (its sizes, flags; a loaded copy nothing holds replaced
++// with the modpack's bytes) with its redirect, as a delete from the folder at a safe point; a file the game still holds (being read,
++// locked, referenced, or loaded with no bytes of the modpack's to give it: a packed folder's, the game's own) waits for the next try
++static void HrAsideApplyLocked()
++{
++	const uint32 ctx = RbFp4Mapped(HR::A::CTX_PTR) ? memory_readU32(HR::A::CTX_PTR) : 0;
++	const uint32 was = s_hrAside.load();
++	if (!ctx || !RbFp4Mapped(ctx, 0x134000))
++	{
++		if (!s_hrAsideWork.empty())
++			return;                                   // (the game's resources not up yet: the next step)
++	}
++	const size_t heldBefore = s_hrHeldNow.size();
++	s_hrHeldNow.clear();
++	uint32 done = 0;
++	if (!s_hrAsideWork.empty())
++	{
++		HrGuest g;
++		HrCtxLock lock(g, ctx);
++		for (auto it = s_hrAsideWork.begin(); it != s_hrAsideWork.end();)
++		{
++			HR::Item& item = it->second;
++			const std::string gp = item.vpath.empty() ? item.path : item.vpath;
++			const uint32 node = HR::FindNode(g, ctx, item.path);
++			const HR::NodeInfo n = HR::ReadNode(g, node);
++			std::string why;
++			HR::NodeResult r = HR::NodeResult::NoNode;
++			if (node)
++			{
++				if (n.flags & 2)
++					why = "being read (" + n.Text() + ")";
++				else if (n.flags & 0x40)
++					why = "a reload of it pending";
++				else if (n.locks & 0x7FFF)
++					why = "in use (" + n.Text() + ")";
++				else if (n.loaded() && (n.refs || item.inPack || item.noData))
++					why = "loaded (" + n.Text() + "): put back once the game lets go of it";
++				if (why.empty())
++				{
++					r = HR::RefreshNode(g, ctx, node, item, why);
++					if (r != HR::NodeResult::Sized && r != HR::NodeResult::Replaced && r != HR::NodeResult::Same)
++						why = std::string(HR::NodeResultName(r)) + (why.empty() ? std::string() : ": " + why);
++					else
++						why.clear();
++				}
++			}
++			if (!why.empty())
++			{
++				s_hrHeldNow[gp] = why;
++				++it;
++				continue;
++			}
++			HrDropSwitchedLocked(item);                   // its redirect with its node (0245's order)
++			HR::Plan one;
++			one.items.push_back(item);
++			HR::ApplyToLive(s_hrLive, one, { item.path });
++			HrLogF("0254: {}: put back ({})", gp, node ? HR::NodeResultName(r) : "the game has no node for it: its redirect only");
++			done++;
++			it = s_hrAsideWork.erase(it);
++		}
++	}
++	s_hrAsideDone += done;
++	s_hrAsideLeft = (uint32)s_hrAsideWork.size();
++	s_hrAsideTryAt = NowNs() / 1000000 + HR_ASIDE_RETRY_MS;
++	HrCountServingLocked();
++	HrPublishHeldLocked();
++	for (auto& [gp, why] : s_hrHeldNow)
++		if (was == HA_RESTORE)
++			HrLogF("0254:   {}: not put back yet: {} (tried again every second outside a match; the room check refuses this PC meanwhile)", gp, why);
++	const size_t held = s_hrHeldNow.size() + s_hrHeldRun.size();
++	auto names = [](const std::map<std::string, std::string>& a, const std::map<std::string, std::string>& b) {
++		std::string t;
++		size_t k = 0;
++		for (const auto* m : { &a, &b })
++			for (auto& [gp, w] : *m)
++				if (k++ < 2)
++					t += (t.empty() ? "" : ", ") + gp.substr(gp.find_last_of('/') + 1);
++		return k > 2 ? t + fmt::format(" +{}", k - 2) : t;
++	};
++	if (was == HA_RESTORE)
++	{
++		s_hrAside = HA_PAUSED;
++		const std::string line = fmt::format("Hot reload paused for netplay ({} file(s) set aside)", s_hrAsideDone);
++		const std::string tail = held ? fmt::format("; {} can't be put back while the game runs ({}): restart Cemu without them before netplay "
++			"(smash4_hotreload.log)", held, names(s_hrHeldNow, s_hrHeldRun)) : std::string();
++		HrLogF("0254: {}{}; {} file(s) only the folder has stay (nothing of the modpack's asks for them); the room's hashes and check: the "
++			"modpack's files", line, tail, s_hrGhosts.load());
++		s_hrPauseShown = s_hrAsideDone || held;
++		if (s_hrPauseShown)
++		{
++			HrLog("on screen: " + line + tail);
++			RbOsd(line + tail, held ? 15000 : 8000, false);
++		}
++	}
++	else if (heldBefore && !held)
++	{
++		HrLogF("0254: the last of the hot reload folder's files put back ({} set aside): netplay can go on", s_hrAsideDone);
++		HrOsd(fmt::format("the last of its folder's files set aside for netplay ({} in all)", s_hrAsideDone), 8000);
++	}
++}
++
++// 0254: the room / netplay over: hot reload resumed; the watcher's thread takes the folder again (HrRetake)
++static void HrResume()
++{
++	std::unique_lock _l(s_hrMu);
++	const uint32 done = s_hrAsideDone;
++	const bool shown = s_hrPauseShown;
++	s_hrAsideWork.clear(), s_hrHeldNow.clear(), s_hrHeldRun.clear();
++	s_hrAsideLeft = 0;
++	s_hrAsideDone = s_hrAsidePlanned = 0;
++	HrPublishHeldLocked();
++	s_hrResumes++;
++	s_hrNetGoneAt = 0;
++	s_hrPauseShown = false;
++	s_hrWaitShown.clear();
++	s_hrAside = HA_ACTIVE;
++	s_hrRetake = true;
++	HrLogF("0254: Hot reload resumed (the room / netplay is over; {} file(s) had been set aside): the hot reload folder's files are taken "
++		"again, loaded at the next training reset or match", done);
++	if (shown || s_hrServing.load() || done)
++	{
++		HrLog("on screen: Hot reload resumed: its folder's files load at the next training reset or match");
++		RbOsd("Hot reload resumed: its folder's files load at the next training reset or match", 8000, false);
++	}
++}
++
++// 0254 (the main loop's scene step, every pass): the pause's safe point. About ten times a second: a room / room match / netplay session
++// under way pauses hot reload (the watcher's thread plans it); its files are put back here, never while a match or a session runs (in the
++// room's menus: before the room check's 'V' compares and before a match's mark checks again, M1); out of the room for HR_RESUME_MS:
++// resumed
++static void HrSceneStep(PPCInterpreter_t* hCPU)
++{
++	s_hrStepSeen = true;
++	if (!s_hrPlaced || (++s_hrStepN % 6) != 0)
++		return;
++	const bool net = HrNetUnderWay();
++	const uint32 a = s_hrAside.load();
++	const uint64 now = NowNs() / 1000000;
++	if (net)
++	{
++		s_hrNetGoneAt = 0;
++		if (a == HA_ACTIVE)
++		{
++			s_hrPauses++;
++			s_hrAside = HA_PLAN;
++			HrLogF("0254: a With Friends room, a room match or a netplay session on this PC: hot reload pauses for netplay (the {} time): the "
++				"files the game has from the hot reload folder ({}) go back to the modpack's", s_hrPauses, s_hrServing.load());
++			return;
++		}
++	}
++	else if (a == HA_RESTORE || a == HA_PAUSED)
++	{
++		if (!s_hrNetGoneAt)
++			s_hrNetGoneAt = now ? now : 1;
++		else if (now - s_hrNetGoneAt >= HR_RESUME_MS)
++		{
++			HrResume();
++			return;
++		}
++	}
++	const bool due = a == HA_RESTORE || (a == HA_PAUSED && s_hrAsideLeft.load() && now >= s_hrAsideTryAt);
++	if (!due || s_rbSession || s_session || s_rmmMark.load())
++		return;
++	std::unique_ptr<HrRegs> regs(hCPU ? new HrRegs(hCPU) : nullptr);
++	{
++		std::unique_lock _l(s_hrMu);
++		if (s_hrAside.load() == a)
++			HrAsideApplyLocked();
++	}
++	if (regs)
++		regs->Restore(hCPU);
++}
++
+ static void HrRegisterHLE()
+ {
+ 	osLib_addFunction("smash4probe", "hrReset", HLE_HrReset);
+@@ -1073,6 +1662,28 @@ static void HrInstall()
+ 	}
+ 	s_hrDirtyFlag = false;
+ 	s_hrDropBootFiles = 0;
++	// 0254: the pause for netplay reset; the folder's copies the game opens noted from the start
++	{
++		std::unique_lock _l(s_hrMu);
++		s_hrAsideWork.clear(), s_hrHeldNow.clear(), s_hrHeldRun.clear();
++		s_hrAsideDone = s_hrAsidePlanned = 0;
++		HrPublishHeldLocked();
++	}
++	s_hrAside = HA_ACTIVE;
++	s_hrRetake = false;
++	s_hrServing = s_hrGhosts = s_hrAsideLeft = 0;
++	s_hrNetGoneAt = s_hrAsideTryAt = 0;
++	s_hrPauseShown = false;
++	{
++		std::unique_lock _l(s_hrViewMu);
++		s_hrViewPaths.clear(), s_hrViewMod.clear(), s_hrViewModDirs.clear(), s_hrViewRoots.clear(), s_hrViewDirOnPc.clear();
++	}
++	{
++		std::unique_lock _l(s_hrOpenMu);
++		s_hrOpened.clear();
++		s_hrKeptDir = HrWorkDir() / "kept";
++	}
++	fscDeviceRedirect_onOpen = &HrOnRedirectOpen;
+ 	const char* m = Setting("CEMU_SMASH4_HOTRELOAD");
+ 	s_hrMode = !m || !*m || IEq(m, "on") || IEq(m, "auto") || !strcmp(m, "1") ? HR_ON : IEq(m, "log") ? HR_LOG : HR_OFF;
+ 	const char* nw = Setting("CEMU_SMASH4_HOTRELOAD_NEW");
+@@ -1160,6 +1771,9 @@ static void HrInstall()
+ 	s_hrPlaced = true;
+ 	HrLogF("0251: the mutex calls as loaded: OSLockMutex's {}, OSUnlockMutex's {}", HrCallText(HR::A::CALL_LOCK),
+ 		HrCallText(HR::A::CALL_UNLOCK));
++	HrLog("0254: netplay ignores the hot reload folder: in a With Friends room, a room match or a netplay session hot reload pauses and the "
++		"files the game has from the folder go back to the modpack's (in the room's menus, before any match); the room's hashes are the "
++		"modpack's files; out of the room it resumes and the folder's files load at the next training reset or match");
+ 	HrLogF("0244: install: hot reload {} (local play only: never in a room, a netplay session or a rollback mode); R 0x{:08x} the training "
+ 		"reset, M 0x{:08x} a battle's set-up; {} words as read; new files: {} (CEMU_SMASH4_HOTRELOAD_NEW); fighter params at a reset: {} "
+ 		"(CEMU_SMASH4_HOTRELOAD_PARAMS); a file the game has loaded: {} (CEMU_SMASH4_HOTRELOAD_LOADED)", s_hrMode == HR_LOG ?
+@@ -1287,6 +1901,16 @@ static void HrBootOverlay(const std::vector<HR::Root>& roots)
+ 	if (!ok)
+ 		HrLog("0245: WARNING: a table couldn't be written in smash4_hotreload_work: the game reads the modpack's (the folder's files only "
+ 			"where the modpack names them)");
++	{
++		// 0254: 0147's hash (its thread starts after this) reads the modpack's files in place of these: what a PC without the folder has
++		HrViewSetMod(ml, roots);
++		for (auto& [gp, c] : copies)
++			HrViewAdd(gp);
++		if (!bo.patchlist.empty())
++			HrViewAdd("patchlist");
++		for (auto& [name, b] : bo.tables)
++			HrViewAdd(name);
++	}
+ 	{
+ 		std::unique_lock _l(s_hrMu);
+ 		for (auto& [gp, c] : copies)
+@@ -1296,17 +1920,18 @@ static void HrBootOverlay(const std::vector<HR::Root>& roots)
+ 				s_hrBoot[name] = t;
+ 		s_hrDropBase = bo.modpack;
+ 		s_hrListed = bo.listed;
++		HrCountServingLocked();
+ 	}
+ 	s_hrDropBootFiles = (uint32)bo.Used();
+ 	HrLogF("0245: the hot reload folder given to the game: {} file(s) ({} refused){}; tables {}; each served from its copy in "
+-		"smash4_hotreload_work; the room check refuses this PC until the folder is empty and Cemu restarted", bo.Used(), bo.Refused(),
++		"smash4_hotreload_work; 0254: set aside by itself for netplay (the room's hashes: the modpack's files)", bo.Used(), bo.Refused(),
+ 		bo.patchlist.empty() ? std::string() : ", the patchlist", [&] {
+ 			std::string t;
+ 			for (auto& [n, b] : bo.tables)
+ 				t += (t.empty() ? "" : ", ") + n;
+ 			return t.empty() ? std::string("unchanged") : t;
+ 		}());
+-	HrOsd(fmt::format("hot reload folder: {} file(s) loaded{} (offline only: empty it before netplay)", bo.Used(), bo.Refused() ?
++	HrOsd(fmt::format("hot reload folder: {} file(s) loaded{} (netplay sets them aside by itself)", bo.Used(), bo.Refused() ?
+ 		fmt::format(", {} refused: {} (smash4_hotreload.log)", bo.Refused(), bo.RefusedLine()) : std::string()), 12000);
+ }
+ 
+diff --git a/src/Cafe/Smash4/Smash4Probe.cpp b/src/Cafe/Smash4/Smash4Probe.cpp
+index 6dc1f1b..ca48213 100644
+--- a/src/Cafe/Smash4/Smash4Probe.cpp
++++ b/src/Cafe/Smash4/Smash4Probe.cpp
+@@ -195,8 +195,11 @@ namespace Smash4Probe
+ 	static bool BoInBattle();
+ 	static void MsSummary(std::ofstream& f);
+ 	static void BoSummary(std::ofstream& f);      // 0250 (Smash4BootOnline.inl)
+-	static bool HrDirty(std::string& why);        // 0244: hot reload changed the mod files this run (Smash4HotReload.inl, below)
++	static bool HrDirty(std::string& why, bool strict = false);   // 0244: hot reload changed the mod files this run (Smash4HotReload.inl, below)
+ 	static void HrStop();
++	static void HrSceneStep(PPCInterpreter_t* hCPU);   // 0254: hot reload's pause for netplay (the main loop's scene step)
++	static int HrHashOriginal(const std::string& rel, bool dir, fs::path& host, uint64& size);   // 0254: 0147's hash without the folder
++	static thread_local bool t_hrOwnOpen = false;       // 0254: a file Cemu itself opens (not the game's read)
+ 	static std::string s_rbOffWhy;                // 0236: why this battle's Rb_SessionInit turned rollback off (its own words)
+ 	// patch 0216 (Smash4FriendRooms.inl, below): Friend Codes stage 2, the roles decided in the game (Friends on, no F6 role)
+ 	static std::atomic<bool> s_frOn{ false };     // the mode is on for this game (RmmRoomNetRole at the install)
+@@ -22728,6 +22731,9 @@ namespace Smash4Probe
+ 	{
+ 		uint64 h = 0, files = 0, bytes = 0;
+ 		std::map<std::string, uint64> parts;           // a part (the path's first three folders) -> its hash
++		// 0254: below /vol/content/patch: each path as a PC without the hot reload folder has it (HrHashOriginal: the folder's copies,
++		// tables and patchlist read as the modpack's files; a file or folder only the hot reload folder has left out)
++		bool hrView = false;
+ 		// 0151: the files a graphic pack's content replacement gives (Cemu's redirect device lays them over the update's: the path under
+ 		// content/patch, lower case -> the pack), and which source each part's files came from (1 the update / base, 2 a graphic pack)
+ 		const std::unordered_map<std::string, std::string>* gp = nullptr;
+@@ -22795,11 +22801,24 @@ namespace Smash4Probe
+ 		std::sort(entries.begin(), entries.end());   // the host's directory order isn't the same everywhere
+ 		entries.erase(std::unique(entries.begin(), entries.end()), entries.end());   // a folder in two mounts (base, update) listed twice
+ 		std::vector<uint8> data;
+-		for (auto& [name, isDir, size] : entries)
++		for (auto& [name, isDir, listedSize] : entries)
+ 		{
+ 			if (depth == 0 && RbNetHashSkip(skipTop, name))
+ 				continue;
+ 			const std::string r = rel + "/" + name;
++			// 0254: the hot reload folder's paths as a PC without it has them
++			uint32 size = listedSize;
++			fs::path hrHost;
++			int hrv = 0;
++			if (acc.hrView)
++			{
++				uint64 hs = 0;
++				hrv = HrHashOriginal(r.substr(1), isDir, hrHost, hs);
++				if (hrv == 1)
++					continue;                          // only the folder has it
++				if (hrv == 2)
++					size = (uint32)hs;
++			}
+ 			std::string part = isDir ? r : rel;      // the part: the first three folders of the path ("(top)" for the root's files)
+ 			{
+ 				size_t at = 0;
+@@ -22831,14 +22850,28 @@ namespace Smash4Probe
+ 			}
+ 			if (!bytes)
+ 				continue;
+-			FSCVirtualFile* f = fsc_open((dir + "/" + name).c_str(), FSC_ACCESS_FLAG::OPEN_FILE | FSC_ACCESS_FLAG::READ_PERMISSION, &st);
+-			if (!f)
++			// 0254: the modpack's file in place of the folder's copy, read from the PC (the same bytes Cemu would serve for it)
++			std::ifstream hf;
++			FSCVirtualFile* f = nullptr;
++			if (hrv == 2)
++			{
++				hf.open(hrHost, std::ios::binary);
++				if (!hf)
++					continue;
++			}
++			else if (!(f = fsc_open((dir + "/" + name).c_str(), FSC_ACCESS_FLAG::OPEN_FILE | FSC_ACCESS_FLAG::READ_PERMISSION, &st)))
+ 				continue;
++			auto read = [&](uint8* to, uint32 n) -> uint32 {
++				if (f)
++					return fsc_readFile(f, to, n);
++				hf.read((char*)to, n);
++				return (uint32)hf.gcount();
++			};
+ 			uint64 fh = 0;
+ 			if (size <= RB_HASH_SMALL)
+ 			{
+ 				data.resize(size);
+-				const uint32 got = size ? fsc_readFile(f, data.data(), size) : 0;
++				const uint32 got = size ? read(data.data(), size) : 0;
+ 				fh = HashBytes(data.data(), got, size);
+ 				acc.bytes += got;
+ 			}
+@@ -22846,15 +22879,22 @@ namespace Smash4Probe
+ 			{
+ 				// a big file: its first and last 64 KiB
+ 				data.resize((size_t)RB_HASH_EDGE);
+-				uint32 got = fsc_readFile(f, data.data(), (uint32)RB_HASH_EDGE);
++				uint32 got = read(data.data(), (uint32)RB_HASH_EDGE);
+ 				fh = HashBytes(data.data(), got, size);
+ 				acc.bytes += got;
+-				fsc_setFileSeek(f, size - (uint32)RB_HASH_EDGE);
+-				got = fsc_readFile(f, data.data(), (uint32)RB_HASH_EDGE);
++				if (f)
++					fsc_setFileSeek(f, size - (uint32)RB_HASH_EDGE);
++				else
++				{
++					hf.clear();
++					hf.seekg((std::streamoff)(size - (uint32)RB_HASH_EDGE));
++				}
++				got = read(data.data(), (uint32)RB_HASH_EDGE);
+ 				fh = Mix64(fh ^ HashBytes(data.data(), got, size + 1));
+ 				acc.bytes += got;
+ 			}
+-			fsc_close(f);
++			if (f)
++				fsc_close(f);
+ 			acc.h = Mix64(acc.h ^ fh);
+ 			ph = Mix64(ph ^ fh);
+ 		}
+@@ -22899,6 +22939,9 @@ namespace Smash4Probe
+ 			}
+ 		}
+ 		RbNetHashAcc code, patch, local, content;
++		patch.hrView = local.hrView = true;            // 0254: what a PC without the hot reload folder has
++		t_hrOwnOpen = true;                            // 0254: the hash's reads aren't the game's (this thread, or the hello's)
++		struct OwnOpenEnd { ~OwnOpenEnd() { t_hrOwnOpen = false; } } ownOpenEnd;
+ 		// 0151: the files the graphic packs' content replacement gives (read here: the thread starts once Cemu activated the packs)
+ 		std::vector<std::pair<std::string, std::string>> gpContent;
+ 		bool gpKnown;
+@@ -22927,8 +22970,11 @@ namespace Smash4Probe
+ 			if (FSCVirtualFile* it = fsc_openDirIterator("/vol/content/patch", &st))
+ 			{
+ 				FSCDirEntry e;
++				fs::path hh;
++				uint64 hs;
+ 				while (fsc_nextDir(it, &e))
+-					if (e.isDirectory && RbNetHashSkip("*data(", std::string(e.GetPath())))
++					if (e.isDirectory && RbNetHashSkip("*data(", std::string(e.GetPath())) &&
++						HrHashOriginal(std::string(e.GetPath()), true, hh, hs) != 1)   // 0254: (a region's folder only the hot reload folder has)
+ 						regional.push_back(std::string(e.GetPath()));
+ 				fsc_close(it);
+ 			}
+@@ -38920,6 +38966,7 @@ namespace Smash4Probe
+ 	// ---- the HLE handlers ----
+ 	static void HLE_DetSceneStep(PPCInterpreter_t* hCPU)
+ 	{
++		HrSceneStep(hCPU);                            // 0254: hot reload's pause for netplay (never in a session; the registers kept)
+ 		SpOnPass();                                   // 0231: the slow-pass diagnostic
+ 		RbSdBeat();                                   // 0240: the watchdog's heartbeat (only while it watches: a clock read)
+ 		if (s_net.Lingering())                        // (the main loop's thread: the one that ended the session)
+diff --git a/src/Cafe/Smash4/Smash4RoomCheck.inl b/src/Cafe/Smash4/Smash4RoomCheck.inl
+index 6e47ced..edf0265 100644
+--- a/src/Cafe/Smash4/Smash4RoomCheck.inl
++++ b/src/Cafe/Smash4/Smash4RoomCheck.inl
+@@ -62,8 +62,9 @@ static bool RvCpuOk(std::string& why)
+ 		c.known && c.optOut ? ", or remove CEMU_SMASH4_CPU_MODE=profile," : "");
+ 	return false;
+ }
+-// Rb_SessionInit's conditions known before a battle (0105, 0151's are known only at the battle: Rb_SessionInit's own failure sends 'v')
+-static bool RvCanRunHere(std::string& why)
++// Rb_SessionInit's conditions known before a battle (0105, 0151's are known only at the battle: Rb_SessionInit's own failure sends 'v').
++// 0254: atMark (M1, a room match marked): hot reload's pause for netplay must be done (its folder's files set aside), not only planned
++static bool RvCanRunHere(std::string& why, bool atMark = false)
+ {
+ 	if (!RvCpuOk(why))
+ 		return false;
+@@ -78,7 +79,7 @@ static bool RvCanRunHere(std::string& why)
+ 	else if (!s_rmmOn)
+ 		why = "its room-match hooks weren't placed (an exe these patches don't know: the probe log's \"[rm] 0189: NOT placed\" line)";
+ 	else
+-		HrDirty(why);                                 // 0244: its mod files changed by hot reload since Cemu started
++		HrDirty(why, atMark);                         // 0244: its mod files changed by hot reload since Cemu started (0254: or held)
+ 	return why.empty();
+ }
+ 
+@@ -360,7 +361,7 @@ static void RvAtMark(uint32 k)
+ 	if (!s_rvOn)
+ 		return;
+ 	std::string why;
+-	if (!RvCanRunHere(why))
++	if (!RvCanRunHere(why, true))
+ 		RvOwnOff(k, why, "phase 9's enter (M1)");
+ }
+ 

@@ -1,0 +1,665 @@
+diff --git a/src/Cafe/Smash4/Smash4Friends.cpp b/src/Cafe/Smash4/Smash4Friends.cpp
+index b46f545..eef2d7b 100644
+--- a/src/Cafe/Smash4/Smash4Friends.cpp
++++ b/src/Cafe/Smash4/Smash4Friends.cpp
+@@ -273,6 +273,52 @@ namespace Smash4Friends
+ 		return pr;
+ 	}
+ 
++	// 0256: the join-back request (Smash4Friends.h)
++	static bool InviteChars(const std::string& s)
++	{
++		return s.size() <= INVITE_MAX && s.find_first_not_of("0123456789ABCDEFGHJKMNPQRSTVWXYZabcdefghjkmnpqrstvwxyz-") == std::string::npos;
++	}
++
++	std::vector<uint8_t> EncodeJoinBack(const std::string& hostInvite, const std::string& ownCode)
++	{
++		std::vector<uint8_t> d = { 'S', '4', 'J', 'B', 1 };
++		for (const std::string* s : { &hostInvite, &ownCode })
++		{
++			const size_t k = (std::min)(s->size(), INVITE_MAX);
++			d.push_back((uint8_t)k);
++			d.insert(d.end(), s->begin(), s->begin() + k);
++		}
++		return d;
++	}
++
++	bool DecodeJoinBack(const uint8_t* d, size_t n, std::string& hostInvite, std::string& ownCode)
++	{
++		hostInvite.clear();
++		ownCode.clear();
++		if (!d || n < 7 || memcmp(d, "S4JB", 4) != 0 || d[4] != 1)
++			return false;
++		size_t o = 5;
++		for (std::string* s : { &hostInvite, &ownCode })
++		{
++			const size_t k = o < n ? d[o++] : 0;
++			if (k == 0 || o + k > n)
++			{
++				hostInvite.clear();
++				ownCode.clear();
++				return false;
++			}
++			s->assign((const char*)d + o, k);
++			o += k;
++		}
++		if (o != n || !InviteChars(hostInvite) || !InviteChars(ownCode))
++		{
++			hostInvite.clear();
++			ownCode.clear();
++			return false;
++		}
++		return true;
++	}
++
+ 	uint32_t PidOfCode(const std::string& code)
+ 	{
+ 		uint32_t h = 2166136261u;
+@@ -573,6 +619,9 @@ namespace Smash4Friends
+ 		t += "\nDiscovery: " + std::string(DiscoveryWord(health.discovery)) + (health.discoveryDetail.empty() ? std::string() : ": " + health.discoveryDetail);
+ 		if (health.clockSkewS > 0)
+ 			t += "\nClock: your record is signed " + std::to_string(health.clockSkewS) + " s ahead of this PC's clock";
++		for (const std::string& l : health.relayChecks)       // 0256
++			if (!l.empty())
++				t += "\nRelay check: " + l;
+ 		return t;
+ 	}
+ 
+@@ -606,6 +655,10 @@ namespace Smash4Friends
+ 				s += "; clock?";
+ 			s += ")";
+ 		}
++		// 0256: once in the window's line: a name of iroh's answered by something that isn't TLS on this network
++		if (svcState == 2 && health.have && health.notTls)
++			s += " - WARNING: this network blocks some iroh servers (they answer with something that isn't TLS: a web filter, an "
++				"antivirus' HTTPS scanning or a router's security feature); joining others' rooms may fail: see smash4_friends.log";
+ 		if (svcState == 2 && friends.empty())
+ 			s += " - no friends added yet";
+ 		else if (svcState == 2)
+@@ -1199,6 +1252,23 @@ namespace Smash4Friends
+ 					}
+ 					f.picture = pic.data;
+ 					f.pictureUpdates = pic.updates;
++					// 0256: the friend's last note, fetched again only when its count changed
++					uint32_t nu = 0;
++					const int nlen = s4f_friend_note(n, i, nullptr, 0, &nu);
++					Note& note = m_notes[e.code];
++					if (nlen >= 0 && (size_t)nlen <= NOTE_MAX && nu != note.updates)
++					{
++						std::vector<uint8_t> d((size_t)nlen);
++						uint32_t nu2 = 0;
++						const int got = nlen ? s4f_friend_note(n, i, d.data(), nlen, &nu2) : 0;
++						if (got == nlen && (!nlen || nu2 == nu))
++						{
++							note.updates = nu;
++							note.data = std::move(d);
++						}
++					}
++					f.note = note.data;
++					f.noteUpdates = note.updates;
+ 					Presence pr;
+ 					if (f.state == FRIEND_ONLINE && info->presence_len > 0 && DecodePresence(info->presence, (size_t)info->presence_len, pr))
+ 					{
+@@ -1255,6 +1325,35 @@ namespace Smash4Friends
+ 					m_viewUpdates++;
+ 				}
+ 			}
++			// 0256: the relay check, each line logged once it's in (which of n0's relays this PC reaches: the Dec 28 friend reached only the
++			// EU one from North America, use1-1 answered by something that isn't TLS)
++			{
++				uint32_t pu = 0;
++				char line[512];
++				std::vector<std::string> lines;
++				for (int i = 0; i < 8; i++)
++				{
++					if (s4f_relay_probe((S4fNet*)m_net, i, line, (int)sizeof(line), &pu) != S4I_OK)
++						break;
++					lines.emplace_back(line);
++				}
++				if (pu != m_lastProbeUpdates)
++				{
++					m_lastProbeUpdates = pu;
++					for (size_t i = 0; i < lines.size(); i++)
++						if (!lines[i].empty() && (i >= m_relayChecks.size() || m_relayChecks[i] != lines[i]))
++						{
++							const std::string host = lines[i].substr(0, lines[i].find(':'));
++							const std::string region = RelayRegion(host);
++							Log("relay check: " + lines[i] + (region.empty() ? std::string() : " [" + region + "]"));
++						}
++					m_relayChecks = lines;
++					m_viewUpdates++;
++				}
++				v.health.relayChecks = m_relayChecks;
++			}
++			v.health.notTls = v.health.discoveryDetail.find("wasn't TLS") != std::string::npos ||
++				std::any_of(m_relayChecks.begin(), m_relayChecks.end(), [](const std::string& l) { return l.find("wasn't TLS") != std::string::npos; });
+ 		}
+ #endif
+ 		// what the log keeps: each friend's state changes (the code's first group and the name the friend gave)
+@@ -1300,6 +1399,41 @@ namespace Smash4Friends
+ 		return v;
+ 	}
+ 
++	bool Service::SendNote(const std::string& code, const std::vector<uint8_t>& data, std::string& why)
++	{
++		std::unique_lock _l(m_mu);
++		if (data.size() > NOTE_MAX)
++		{
++			why = "the note is too long";
++			return false;
++		}
++#ifdef SMASH4_IROH
++		if (!m_net)
++		{
++			why = "the friends service isn't running";
++			return false;
++		}
++		S4fNet* n = (S4fNet*)m_net;
++		const int count = s4f_friend_count(n);
++		for (int i = 0; i < count; i++)
++		{
++			auto info = std::make_unique<S4fFriend>();
++			if (s4f_friend(n, i, info.get()) != S4I_OK || code != info->code)
++				continue;
++			const int r = s4f_send_note(n, i, data.data(), (int)data.size());
++			if (r != S4I_OK)
++				why = s4i_error_text(r);
++			return r == S4I_OK;
++		}
++		why = "that friend isn't in the list";
++		return false;
++#else
++		(void)code;
++		why = "this Cemu was built without iroh";
++		return false;
++#endif
++	}
++
+ 	void Service::Stop()
+ 	{
+ 		std::unique_lock _l(m_mu);
+@@ -1353,6 +1487,17 @@ namespace Smash4Friends
+ 		return s_global ? s_global->OnlineFriends() : std::vector<FriendView>();
+ 	}
+ 
++	bool GlobalSendNote(const std::string& code, const std::vector<uint8_t>& data, std::string& why)
++	{
++		std::unique_lock _l(s_globalMu);
++		if (!s_global)
++		{
++			why = "no friends service";
++			return false;
++		}
++		return s_global->SendNote(code, data, why);
++	}
++
+ 	void NoteOwnMii(const uint8_t* ffl, size_t n)
+ 	{
+ 		if (!ffl || n != MII_SIZE)
+diff --git a/src/Cafe/Smash4/Smash4Friends.h b/src/Cafe/Smash4/Smash4Friends.h
+index 37fdcc8..97b0dae 100644
+--- a/src/Cafe/Smash4/Smash4Friends.h
++++ b/src/Cafe/Smash4/Smash4Friends.h
+@@ -81,6 +81,14 @@ namespace Smash4Friends
+ 	// guest's list holds). Never 0x7E000000
+ 	uint32_t PidOfCode(const std::string& code);
+ 
++	// patch 0256: a room guest's join-back request (a friends-service note, s4f_send_note, to the friend whose room it joins): "S4JB", 1, the
++	// host's invite code it dialed (a length byte, the code), this guest's own room code (the same). The host dials the guest's room back
++	// when the invite code is the one its room gives out now (a guest whose network can't reach the host's relay: the host reaches the
++	// guest's). Decode: false on anything else (an invite code is Crockford base32 and dashes only, INVITE_MAX at most)
++	constexpr size_t NOTE_MAX = 512;            // smash4_iroh's S4F_MAX_NOTE
++	std::vector<uint8_t> EncodeJoinBack(const std::string& hostInvite, const std::string& ownCode);
++	bool DecodeJoinBack(const uint8_t* d, size_t n, std::string& hostInvite, std::string& ownCode);
++
+ 	// the friend states (smash4_iroh.h's S4F_*)
+ 	enum FriendState { FRIEND_OFFLINE = 0, FRIEND_CONNECTING = 1, FRIEND_PENDING = 2, FRIEND_ONLINE = 3 };
+ 
+@@ -104,6 +112,10 @@ namespace Smash4Friends
+ 		int clockSkewS = 0;                 // > 0: the own record is signed this far ahead of this PC's clock
+ 		int codeHint = 0;                   // the own Friend Code's relay hint (0 none: n0's relays; 5 one's own)
+ 		uint32_t checks = 0;
++		// 0256: the relay check (s4f_relay_probe: n0's four relays, each reached from this PC or not, once at the start); a relay or
++		// dns.iroh.link answering with something that isn't TLS (a filter / antivirus on this network)
++		std::vector<std::string> relayChecks;
++		bool notTls = false;
+ 	};
+ 	// a friend's last failed dial (s4f_friend_detail)
+ 	struct DialView
+@@ -192,6 +204,9 @@ namespace Smash4Friends
+ 		// count of pictures taken from them (it changes when the picture does). Kept while the friend is offline; shown while online
+ 		std::shared_ptr<const std::vector<uint8_t>> picture;
+ 		uint32_t pictureUpdates = 0;
++		// 0256: the friend's last note (a join-back request: DecodeJoinBack) and the count of notes taken from them (0: none this run)
++		std::vector<uint8_t> note;
++		uint32_t noteUpdates = 0;
+ 		DialView dial;                // 0252: the last failed dial (while offline: why)
+ 		std::string Status() const;   // "Online: in a room", "Waiting for them to add your code", ...
+ 	};
+@@ -241,6 +256,8 @@ namespace Smash4Friends
+ 		void SetOwn(const Profile& p, const Presence& pr);
+ 		// 0225: this player's profile picture (the 64 x 64 PNG 0196 sends the room's other PC; empty: none), sent to each friend online
+ 		void SetOwnPicture(const std::vector<uint8_t>& png);
++		// 0256: a note (at most NOTE_MAX bytes) to the friend with this code, now, once; false and why (not online, no service, ...)
++		bool SendNote(const std::string& code, const std::vector<uint8_t>& data, std::string& why);
+ 		// starts the service when due (a key, not off: with no friend too), keeps the names cached in the file
+ 		void Poll();
+ 		ServiceView View();
+@@ -278,7 +295,11 @@ namespace Smash4Friends
+ 		bool m_pictureSet = false;
+ 		struct Picture { uint32_t updates = 0; std::shared_ptr<const std::vector<uint8_t>> data; };
+ 		std::map<std::string, Picture> m_pictures;      // 0225: by code (fetched again only when the friend's count changes)
++		struct Note { uint32_t updates = 0; std::vector<uint8_t> data; };
++		std::map<std::string, Note> m_notes;            // 0256: by code (the same)
+ 		uint32_t m_viewUpdates = 0, m_lastSvcUpdates = 0, m_lastHealthUpdates = 0;
++		uint32_t m_lastProbeUpdates = 0;                // 0256: the relay check's lines logged when they change
++		std::vector<std::string> m_relayChecks;
+ 		std::vector<int> m_lastStates;
+ 		std::vector<FriendView> m_online;   // 0216
+ 		uint32_t m_lastIncoming = 0;
+@@ -296,6 +317,8 @@ namespace Smash4Friends
+ 	void SetGlobal(std::unique_ptr<Service> s);
+ 	// 0216: the global service's online friends (empty: none, or no service)
+ 	std::vector<FriendView> GlobalOnlineFriends();
++	// 0256: Service::SendNote on the global service
++	bool GlobalSendNote(const std::string& code, const std::vector<uint8_t>& data, std::string& why);
+ 	// 0216: this player's Friend Code from the key in `folder` (made first when `make` and there is none: written once, under one lock for
+ 	// every caller, so the game's start and the window never make two keys); "" and why when there is none / it can't be read
+ 	std::string CodeOfKey(const std::filesystem::path& folder, bool customRelay, bool make, std::string& why, bool* made = nullptr);
+diff --git a/src/Cafe/Smash4/Smash4FriendRooms.inl b/src/Cafe/Smash4/Smash4FriendRooms.inl
+index 9382959..b670fe9 100644
+--- a/src/Cafe/Smash4/Smash4FriendRooms.inl
++++ b/src/Cafe/Smash4/Smash4FriendRooms.inl
+@@ -14,12 +14,21 @@
+ //  - Join on a friend's row (the kind 5) makes this PC the guest: the room link is that friend's room (s4i_join with its presence's
+ //    code) and the task waits (its update answers "running") until the link is up and the friend's hello says it hosts; then F6's Join
+ //    (0183's given 1) exactly as before. Not reached in 30 s: the task's error (the game's own "couldn't join").
++//  - 0256 (the join-back; the room of 3 - 4, iroh's mesh mode, where every PC has a room of its own): a Join whose link isn't up after
++//    RB_FR_BACK_MS sends the friend a note on the friends service ("S4JB": the host's invite code it dialed, this guest's own room code)
++//    and takes the host's connection on its own room (IrohRoom::ExpectJoinBack); the host whose room still gives that invite code out
++//    dials the guest's room back (RbFrJoinBackHost). The Dec 28 report ("Unable to join room, couldn't respond in 30s", from a player
++//    whose PC reached only n0's EU relay: every dial of theirs timed out, every dial to them was answered): their Joins dialed a host
++//    on a relay their network didn't reach; the host's dial back goes to the guest's relay, which the host reaches. No delay or buffer
++//    added: the same iroh connection (relay first, then direct), only dialed from the other side.
+ // The room's rules stay with the host (the link's host plays the room match's host: 0177 / 0205 unchanged); no input delay or buffer is
+ // added: the room's matches are 0189's, on the room link's connection. An F6 bat's role (or the preset off) keeps 0183 - 0215's F6 room.
+ 
+ constexpr uint64 RB_FR_JOIN_MS = 30000;            // a Join: the friend's room reached and its hello come within this, else the error
+ constexpr uint64 RB_FR_GUEST_OUT_MS = 2000;        // a guest out of the friend's room this long: its connection closed (the host takes the next)
+ constexpr uint64 RB_FR_RESTART_MS = 3000;          // the host's room lost / failed: a new one (a new code) at most this often
++constexpr uint64 RB_FR_BACK_MS = 6000;             // 0256: a Join's link not up this long: the host asked to dial this PC back (a
++                                                   // reachable host answers in 1 - 3 s: the 0254 logs' Join of the friend's room, 1.0 s)
+ 
+ // the tests' stand-ins: the iroh room (a build without iroh can't open one), the friends service's list, this player's code, the mode
+ struct RbFrRoomTest
+@@ -29,6 +38,7 @@ struct RbFrRoomTest
+ 	std::function<std::string()> code;
+ 	std::function<bool(std::string& why)> restart;
+ 	std::function<void()> close;
++	std::function<int(const std::string& code, std::string& why)> dial;   // 0256: the host's dial back (its connection's index; < 0 not)
+ };
+ static RbFrRoomTest* s_frRoomTest = nullptr;
+ static bool s_frListTestOn = false;
+@@ -43,6 +53,17 @@ static std::atomic<uint32> s_frJoinPid{ 0 };       // a Join waiting for the fri
+ static uint64 s_frGuestOutAt = 0, s_frRestartAt = 0;   // (under s_frMu)
+ static std::atomic<uint32> s_frHostRooms{ 0 }, s_frGuestRooms{ 0 }, s_frRestarts{ 0 }, s_frCloses{ 0 }, s_frJoinsGiven{ 0 },
+ 	s_frJoinsFailed{ 0 };
++// 0256: the join-back. The guest: the host's invite code its Join dialed (under s_frMu; never logged), the Join it asked for (its
++// serial, s_frGuestRooms; 0: not asked). The host: per friend code the note count already handled (s_frBackMu). Counts for the probe's summary
++static std::string s_frJoinInvite;
++static uint32 s_frBackAskedFor = 0;
++static bool s_frBackSent = false;                  // (the guest) that ask's note went out
++static std::mutex s_frBackMu;
++static std::map<std::string, uint32> s_frBackSeen;
++static std::atomic<uint32> s_frBacksAsked{ 0 }, s_frBacksNotSent{ 0 }, s_frBacksDialed{ 0 }, s_frBacksIgnored{ 0 };
++// the tests' stand-in for the friends service's note (GlobalSendNote)
++static std::function<bool(const std::string& code, const std::vector<uint8>& note, std::string& why)> s_frSendNoteTest;
++static std::string s_frOwnRoomCodeTest;            // (with s_frRoomTest) the guest's own room's code
+ static std::map<uint32, std::string> s_frSigs;     // (under s_fp7Mu) per friend: what the game's notification handler was last told
+ static std::set<uint32> s_frListed;                // (under s_fp7Mu) the pids GetFriendList last gave the game
+ static std::map<uint32, uint32> s_frGiven;         // (under s_fp7Mu) per friend: the list's status of the presence last given
+@@ -567,6 +588,8 @@ static void RbFrJoin(uint32 task, RbFpTask& t, std::string& why)
+ 		std::unique_lock _f(s_frMu);
+ 		RbRoomSetRole(Smash4Net::Kind::Join);     // the room's matches: this PC the guest (the host's rules)
+ 		ok = RbFrRoomStart(false, target->invite, err);
++		s_frJoinInvite = target->invite;          // 0256: the join-back names it (the host checks it's its room's)
++		s_frBackAskedFor = 0;
+ 		s_frHaveRoom = true;
+ 		s_frRoomHost = false;
+ 		s_frGuestOutAt = 0;
+@@ -598,6 +621,122 @@ static void RbFrJoin(uint32 task, RbFpTask& t, std::string& why)
+ 		"\"running\" until the link is up", RbFpSecs(), task, pid, name, how, s_frGuestRooms.load());
+ }
+ 
++// 0256: the guest's join-back request: its own room's code (a mesh room: every PC has one) to the friend whose room it joins, as a note on
++// the friends service (the link that shows the friend online works whichever side dialed it); its room takes the host's connection
++static bool RbFrJoinBackAsk(RbFpTask& t)
++{
++	s_frBackAskedFor = s_frGuestRooms.load();
++	s_frBackSent = false;
++	std::string own, inv;
++	std::shared_ptr<Smash4Net::IrohRoom> r;
++	{
++		std::unique_lock _f(s_frMu);
++		r = s_frRoomTest ? nullptr : RbIrohRoom();
++		inv = s_frJoinInvite;
++	}
++	if (s_frRoomTest)
++		own = s_frOwnRoomCodeTest;
++	else if (r && r->IsMesh())
++		own = r->OwnCode();
++	std::string code;
++	for (const Smash4Friends::FriendView& v : RbFrServiceList())
++		if (v.pid == t.pendingPid)
++			code = v.code;
++	std::string why;
++	bool sent = false;
++	if (own.empty())
++		why = r && !r->IsMesh() ? "a room of 2 (CEMU_SMASH4_ROOM_SIZE 2): this PC has no room of its own" : "this PC's own room has no code yet";
++	else if (inv.empty())
++		why = "the host's invite code isn't known";
++	else if (code.empty())
++		why = "the friend isn't online on the friends service";
++	else
++	{
++		if (r)
++			r->ExpectJoinBack(true);
++		const std::vector<uint8> note = Smash4Friends::EncodeJoinBack(inv, own);
++		sent = s_frSendNoteTest ? s_frSendNoteTest(code, note, why) : Smash4Friends::GlobalSendNote(code, note, why);
++	}
++	(sent ? s_frBacksAsked : s_frBacksNotSent)++;
++	s_frBackSent = sent;
++	Log("[fp] 0256 +{:.1f}: the Join of 0x{:08x}: its room link not up after {:.1f} s: {}", RbFpSecs(), t.pendingPid,
++		(RbFrNowMs() - t.pendingT0) / 1000.0, sent ? "the host asked to connect to this PC's own room (a note on the friends service; "
++		"both codes never logged); this PC's own dial goes on" : "the host NOT asked (" + why + "); this PC's own dial goes on");
++	return sent;
++}
++
++// 0256: a Join ended (given or failed): the room no longer takes the host's dial back; the count of connections taken that way
++static uint32 RbFrJoinBackEnd()
++{
++	if (s_frRoomTest)
++		return 0;
++	std::shared_ptr<Smash4Net::IrohRoom> r;
++	{
++		std::unique_lock _f(s_frMu);
++		r = RbIrohRoom();
++		s_frJoinInvite.clear();
++	}
++	if (!r)
++		return 0;
++	r->ExpectJoinBack(false);
++	return r->JoinBacks();
++}
++
++// 0256: the host's side (the pump's tick, no lock held): a friend's join-back note naming the invite code this PC's room gives out now: its
++// room dials that friend's own room (the friend's room link comes on that connection as any guest's: its hello, the admission); a note for
++// another room (an old code, the room full: no code given out) is left
++static void RbFrJoinBackHost(uint64 nowMs)
++{
++	static uint64 lookAt = 0;
++	std::vector<std::pair<std::string, std::vector<uint8>>> notes;
++	{
++		std::unique_lock _b(s_frBackMu);
++		if (lookAt && nowMs - lookAt < 200)
++			return;                                // (the friends' list looked at 5 times a second at most)
++		lookAt = nowMs ? nowMs : 1;
++		for (const Smash4Friends::FriendView& v : RbFrServiceList())
++		{
++			if (!v.noteUpdates)
++				continue;
++			uint32& seen = s_frBackSeen[v.code];
++			if (seen == v.noteUpdates)
++				continue;
++			seen = v.noteUpdates;
++			notes.emplace_back(v.tag.empty() ? v.code.substr(0, 5) : v.tag, v.note);
++		}
++	}
++	for (const auto& [tag, note] : notes)
++	{
++		std::string inv, back;
++		if (!Smash4Friends::DecodeJoinBack(note.data(), note.size(), inv, back))
++			continue;                              // (another note)
++		const std::string mine = FriendsRoomInvite();
++		if (mine.empty() || inv != mine)
++		{
++			s_frBacksIgnored++;
++			Log("[fp] 0256 +{:.1f}: {}'s join-back left: {}", RbFpSecs(), tag, mine.empty() ? "this PC's room gives no code out now (no room, "
++				"or full)" : "it names another room (an old code)");
++			continue;
++		}
++		std::string why;
++		int i = -1;
++		{
++			std::unique_lock _f(s_frMu);
++			const auto r = s_frRoomTest ? nullptr : RbIrohRoom();
++			if (!s_frHaveRoom || !s_frRoomHost || (!r && !(s_frRoomTest && s_frRoomTest->dial)))
++				why = "no room";
++			else
++				i = r ? r->Dial(back, why) : s_frRoomTest->dial(back, why);
++		}
++		if (i >= 0)
++			s_frBacksDialed++;
++		else
++			s_frBacksIgnored++;
++		Log("[fp] 0256 +{:.1f}: {} asked this PC's room to connect to it (its Join didn't reach this room): {}", RbFpSecs(), tag, i >= 0 ?
++			fmt::format("dialed (connection {}; its code never logged)", i) : "NOT dialed (" + why + ")");
++	}
++}
++
+ // a pending Join's update (HLE_FpTaskUpdate, under s_fpMutex): true: still waiting (the update's result 0: running); false: given (1) or
+ // failed (2) in t.forced
+ static bool RbFrPendingStep(uint32 task, RbFpTask& t)
+@@ -641,8 +780,9 @@ static bool RbFrPendingStep(uint32 task, RbFpTask& t)
+ 		if (given)
+ 		{
+ 			s_frJoinsGiven++;
+-			Log("[fp] 0216 +{:.1f}: the Join of 0x{:08x} given 1 after {:.1f} s (the friend's room link up, its hello: hosting)", RbFpSecs(),
+-				t.pendingPid, (RbFrNowMs() - t.pendingT0) / 1000.0);
++			const uint32 backs = RbFrJoinBackEnd();
++			Log("[fp] 0216 +{:.1f}: the Join of 0x{:08x} given 1 after {:.1f} s (the friend's room link up, its hello: hosting{})", RbFpSecs(),
++				t.pendingPid, (RbFrNowMs() - t.pendingT0) / 1000.0, backs ? "; 0256: on the host's dial back" : "");
+ 			return false;
+ 		}
+ 		fail = bad;
+@@ -655,17 +795,33 @@ static bool RbFrPendingStep(uint32 task, RbFpTask& t)
+ 			std::unique_lock _f(s_frMu);
+ 			have = s_frHaveRoom && !s_frRoomHost && RbFrRoomState(st, nullptr);
+ 		}
++		const uint64 waited = RbFrNowMs() - t.pendingT0;
++		const bool asked = s_frBackAskedFor == s_frGuestRooms.load();
++		// 0256: this PC's own dial failed (not lost: never up) before the time is out: the host asked to dial back at once, and the Join
++		// waits for that until the time is out (when the ask couldn't go out: the failure now, as before)
++		bool dialFailedWaits = st == Smash4Net::RoomState::Failed && waited < RB_FR_JOIN_MS;
++		if (dialFailedWaits && !asked)
++			dialFailedWaits = RbFrJoinBackAsk(t);
++		else if (dialFailedWaits)
++			dialFailedWaits = s_frBackSent;
+ 		if (!have)
+ 			fail = "the connection to its room closed";
+-		else if (st == Smash4Net::RoomState::Failed || st == Smash4Net::RoomState::Lost)
++		else if (!dialFailedWaits && (st == Smash4Net::RoomState::Failed || st == Smash4Net::RoomState::Lost))
+ 			fail = std::string("the connection to its room ") + (st == Smash4Net::RoomState::Failed ? "failed" : "was lost");
+-		else if (RbFrNowMs() - t.pendingT0 >= RB_FR_JOIN_MS)
+-			fail = fmt::format("its room didn't answer in {} s", RB_FR_JOIN_MS / 1000);
++		else if (waited >= RB_FR_JOIN_MS)
++			fail = fmt::format("its room didn't answer in {} s{}", RB_FR_JOIN_MS / 1000, asked ? (s_frBackSent ?
++				" (0256: the host was asked to connect to this PC too: it didn't either; a host before 0256 doesn't)" :
++				" (0256: the host couldn't be asked to connect to this PC)") : "");
+ 		else
++		{
++			if (waited >= RB_FR_BACK_MS && !asked)
++				RbFrJoinBackAsk(t);               // 0256
+ 			return true;
++		}
+ 		t.pending = false;
+ 		s_frJoinPid = 0;
+ 	}
++	RbFrJoinBackEnd();                             // 0256: given or failed: later accepted connections are the other guests' again
+ 	t.forced = 2;
+ 	s_frJoinsFailed++;
+ 	Log("[fp] 0216 +{:.1f}: the Join of 0x{:08x} ended with 2 (the game's \"couldn't join\"): {}", RbFpSecs(), t.pendingPid, fail);
+@@ -685,6 +841,7 @@ static void RbFrTick(uint64 nowMs)
+ {
+ 	if (!s_frOn || s_titleGone.load())
+ 		return;
++	RbFrJoinBackHost(nowMs);                       // 0256 (before s_frMu: FriendsRoomInvite takes it)
+ 	uint32 my;
+ 	{
+ 		std::unique_lock _l7(s_fp7Mu);
+diff --git a/src/Cafe/Smash4/Smash4Net.cpp b/src/Cafe/Smash4/Smash4Net.cpp
+index b91e52d..5f07d12 100644
+--- a/src/Cafe/Smash4/Smash4Net.cpp
++++ b/src/Cafe/Smash4/Smash4Net.cpp
+@@ -6097,6 +6097,10 @@ namespace Smash4Net
+ 		double rttSum = 0;
+ 		float rttMin = 0, rttMax = 0;
+ 		uint32_t rttN = 0;
++		// 0256: the join-back (ExpectJoinBack): on, the accepted connections already looked at (under mu), the ones taken
++		std::atomic<bool> backOpen{ false };
++		std::set<int> backSeen;
++		std::atomic<uint32_t> backTaken{ 0 };
+ 		// 0173 (mesh mode): the guest's connection to the host, the connections' pipes and last states (the log's changes)
+ 		int hostPeer = -1;
+ 		int pipePeer = -1;                            // 0237: a mesh host's own Pipe's connection (SetPipePeer)
+@@ -6110,6 +6114,52 @@ namespace Smash4Net
+ 		}
+ 
+ #ifdef SMASH4_IROH
++		// 0256: the join-back (the watch thread, a mesh guest's Join waiting: IrohRoom::ExpectJoinBack): an accepted connection up is the
++		// host's dial back: the connection to the host when this guest's own dial isn't up (that dial given up), else closed (one is enough)
++		void TakeJoinBack(int n)
++		{
++			int hp;
++			{
++				std::unique_lock _l(mu);
++				hp = hostPeer;
++			}
++			S4iStatus hs{};
++			bool hostUp = hp >= 0 && s4i_peer_status(net, hp, &hs) == S4I_OK && hs.state == S4I_STATE_CONNECTED;
++			for (int i = 0; i < n; i++)
++			{
++				if (i == hp)
++					continue;
++				S4iStatus s{};
++				if (s4i_peer_status(net, i, &s) != S4I_OK || s.role != S4I_ROLE_HOST || s.state != S4I_STATE_CONNECTED)
++					continue;
++				{
++					std::unique_lock _l(mu);
++					if (!backSeen.insert(i).second)
++						continue;
++				}
++				if (hostUp)
++				{
++					s4i_peer_close(net, i);
++					Say(Fmt("[net] 0256: the host's dial back came (connection %d) after this PC's own dial reached it: closed (one connection "
++						"is enough)", i));
++					continue;
++				}
++				if (hp >= 0)
++					s4i_peer_close(net, hp);           // (this PC's own dial, never up: given up; a late handshake is closed at once)
++				{
++					std::unique_lock _l(mu);
++					hostPeer = i;
++					if ((int)peerLast.size() > i)
++						peerLast[i] = -1;
++				}
++				backTaken++;
++				Say(Fmt("[net] 0256: the host dialed this PC back (connection %d, accepted on this PC's own room): it is the connection to the "
++					"host now; this PC's own dial (connection %d) given up", i, hp), "the host connected to you ...");
++				hp = i;
++				hostUp = true;
++			}
++		}
++
+ 		// 0173: one look at a mesh room (the watch thread): the room's own state, every connection's (the changes logged: never a code,
+ 		// no address is known here)
+ 		void LookMesh(bool host)
+@@ -6118,6 +6168,8 @@ namespace Smash4Net
+ 			if (s4i_status(net, &room) != S4I_OK)
+ 				return;
+ 			const int n = std::max(0, s4i_peer_count(net));
++			if (!host && backOpen.load())
++				TakeJoinBack(n);
+ 			std::vector<RoomView::Peer> peers((size_t)n);
+ 			uint32_t up = 0;
+ 			int hp;
+@@ -6484,6 +6536,11 @@ namespace Smash4Net
+ 					m->LookMesh(host);
+ 				else
+ 					m->Look(host);
++				// 0256: the room's events in the log (the home relay at the open, each connection attempt that came: accepted with its path
++				// and relay / refused / timed out / another room's; each dial's relays and end; relay names only, never an address or a code)
++				char ev[320];
++				for (int k = 0; k < 16 && s4i_take_event(m->net, ev, (int)sizeof(ev)) > 0; k++)
++					m->Say(std::string("[net] 0256: the room: ") + ev);
+ 				std::this_thread::sleep_for(std::chrono::milliseconds(100));
+ 			}
+ 		});
+@@ -6540,8 +6597,14 @@ namespace Smash4Net
+ 		m->joined = true;
+ 		m->joinAt = std::chrono::steady_clock::now();
+ 		S4iStatus s{};
+-		s4i_status(m->net, &s);
+-		m->Say(Fmt("[net] 0162: connecting to the host (the code names %s)", RelayHintName(s.relay_hint)), "connecting to the host ...");
++		// 0256: in mesh mode the dialed connection's hint (s4i_status is this guest's own room's, just opened: it said "no relay" for
++		// every Join in the 0254 friend's logs whatever the host's code named)
++		if (IsMesh())
++			s4i_peer_status(m->net, r, &s);
++		else
++			s4i_status(m->net, &s);
++		m->Say(Fmt("[net] 0162: connecting to the host (the code names %s; 0256: the dial also goes through n0's four relays unless a relay "
++			"of one's own is set)", RelayHintName(s.relay_hint)), "connecting to the host ...");
+ 		m->view.state = RoomState::Connecting;
+ 		m->view.status = "connecting to the host ...";
+ 		m->view.canRestart = false;                   // (it connects, or fails within 30 s: then another code)
+@@ -6598,6 +6661,7 @@ namespace Smash4Net
+ 			m->pipes.clear();
+ 			m->peerLast.clear();
+ 			m->peerPath.clear();
++			m->backOpen = false;                      // 0256
+ 		}
+ 		m->joined = false;
+ 		m->view.state = RoomState::NeedCode;
+@@ -6769,6 +6833,23 @@ namespace Smash4Net
+ #endif
+ 	}
+ 
++	void IrohRoom::ExpectJoinBack(bool on)
++	{
++		if (m_opt.host || !IsMesh())
++			return;
++		{
++			std::unique_lock _l(m->mu);
++			if (on)
++				m->backSeen.clear();
++		}
++		m->backOpen = on;
++	}
++
++	uint32_t IrohRoom::JoinBacks()
++	{
++		return m->backTaken.load();
++	}
++
+ 	int IrohRoom::HostPeer()
+ 	{
+ 		if (m_opt.host)
+diff --git a/src/Cafe/Smash4/Smash4Net.h b/src/Cafe/Smash4/Smash4Net.h
+index 9ea18a7..7cd6d13 100644
+--- a/src/Cafe/Smash4/Smash4Net.h
++++ b/src/Cafe/Smash4/Smash4Net.h
+@@ -232,6 +232,13 @@ namespace Smash4Net
+ 		// PathText) go to (-1: none, as 0173's mesh host); a guest's stays its connection to the host. One mux reads each connection
+ 		void SetPipePeer(int i);
+ 		int PipePeer();
++		// 0256 (a mesh guest's Join): on: the host is asked to dial this PC's own room back (a guest whose network can't reach the host's
++		// relay; the host can reach the guest's): a connection this room ACCEPTS while on is the host's (nobody else has this room's code
++		// before the host hands it out, which needs the host's connection): the first one up becomes the connection to the host when the
++		// guest's own dial isn't up (that dial given up), one up while it is is closed. Off when the Join ends (given or failed): later
++		// accepted connections are the other guests' again. JoinBacks: the connections taken that way
++		void ExpectJoinBack(bool on);
++		uint32_t JoinBacks();
+ 	private:
+ 		struct Impl;
+ 		Options m_opt;

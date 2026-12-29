@@ -1,0 +1,658 @@
+diff --git a/src/Cafe/Smash4/Smash4BootOnline.inl b/src/Cafe/Smash4/Smash4BootOnline.inl
+new file mode 100644
+index 0000000..6a1c3fe
+--- /dev/null
++++ b/src/Cafe/Smash4/Smash4BootOnline.inl
+@@ -0,0 +1,564 @@
++// patch 0250: after the modpack update's automatic restart (0249), Smash 4 skips its title to the Online menu and offers the room host's
++// room again. Included by Smash4Probe.cpp inside namespace Smash4Probe, after Smash4ModSync.inl (RbF2Word, RbNgWordsOk, HookExact,
++// RunDisplacedDet, RbFrFriends, RbFrWanted, RbRoomTell). Menus only: no battle code, nothing in the match path, the game's exe unchanged
++// (its words patched in memory at the start, as every probe hook).
++//
++// The restart's Cemu takes the boot marker (Smash4ModSyncCemu::BootTarget, one-shot: smash4_modsync/boot_online.txt, only the Cemu the
++// old one started takes it). With it, three hooks (read in cross_f v288 and the user's Dark Sigma exe: every word below the same in
++// both, none at a relocation; tools/rollback/check_gameplay_sites.py has them; all of a group or none):
++//  - T 0x0224B1A8 `cmplwi r3, 6`: TitleSequenceScene's dispatcher (its vt word 0x1003616C -> 0x0224B16C) switches on its state stack's
++//    top (0x03400324 on this +0x8C; the jump table 0x0224B1C8): 0 / 1 the title (TitleViewTitleScene, 0x030CB3A8(this +0xD8, 1 / 2)),
++//    2 the tutorial movie, 3 the demo battle, 4 the news check, 5 the info, 6 the title's end (0x0224B3D8): the menu save (0x0300174C,
++//    its +0x68, 0x02FFD1B0 the menus' cursors reset), then "MenuSequenceScene" (0x100360D0) pushed (0x033B9F18). Armed, the first 0 / 1
++//    is made 6: the game's own end of the title, as after A on it, the boot sequence (BootSequenceScene: save data, the SD card, the DLC,
++//    the costumes, the network notice: its end 0x02028CD4 pushes TitleSequenceScene) all done before it. Once: a later title (B from the
++//    main menu) is the title
++//  - P 0x029AD4AC `lwz r11, 0x138(r30)`: MenuButtonSequenceScene's update (0x029AD320; r31 the sequence, its vt [+0x54] 0x10022AE4; r30
++//    the page shown, [+0x90]) after the page's own update, before it hands the page's result (+0x138) to the dispatcher 0x0218AAA0. With
++//    the page idle (no result, its button controller [+0x228]'s state +0x20 3, not decided, the screen fade not going out, for
++//    BO_STABLE frames), the press of the button whose result is wanted is made the controller's own decision: its cursor ([[+0x64] +0x1C]
++//    +0x10) on that button, A (+0x4A), pressed (+0x49), decided (+0x48), its state the decided state 0x0299FB8C (+0x5C / +0x5E / +0x60, as
++//    0x0299FB78 writes it). The next frame the page's update (0x029ABDF0) takes the press as a player's: the button's leave (the fade out,
++//    0x03023B18) or the page's buttons out, then its result (page +0x148 by the index) -> 0x0218AAA0. Main menu (page 0) result 4: Online
++//    (0x0218ABD8: the key 9, WifiViewTopScene, the login; 0157's ENTRY=online takes it as it takes a player's press); the rejoin's: the
++//    Online menu (page 2) result 3 With Friends (-> page 3, 0x0218AEF8), page 3 result 3 (0x0218B004: the key 0xE -> the root's state 0x30
++//    (0x02C86574) -> menu mode 0x17 (0x02C88798), MeleeFriendSequenceScene: the room's own)
++//  - L 0x022958C8 `or. r12, r20, r18`: WifiViewFriendListScene's state 2 (the list, waiting for a press: r20 A, r18 the other button),
++//    after its own checks (+0x150 0, 0x02294A4C: input taken). With the host's row in the list's friends (NETROOM [0x102F711C] +0x13748:
++//    [+4] -> {[+4] .. [+8]}, 0x2C each; +4 the row: +0 valid, [+0x10] its friend: +0 the pid, +0xC the status <= 1, as 0x022959B8 asks)
++//    and the list focused (+0x148; else the game's own 0x02294A58(scene, 0) once), A is made pressed on the host's row (the list's
++//    [+0x7D4] +0x48 for that frame; put back after): the game's own Join popup for that friend (state 0xC: the friend's data to +0x988,
++//    0xD "join?"), its Yes the list's own Join (0xE: 0x029DAF4C -> the kind 5 Join -> 0216 / 0223's RbFrJoin with the host's invite
++//    code), its No back to the list. The room check (0236) runs as for any Join
++// Before going to With Friends, at the Online menu, the host is looked for in the friends' presences (RbFrFriends): not online, no room,
++// or a full room: a plain message and the guest stays at the Online menu. (A room whose match is under way can't be seen in the presence:
++// 0237's Join waits for its match to end, and says so.)
++// CEMU_SMASH4_MODSYNC_BOOT=online (default) / menu (the main menu with Online selected: 0x029ABBE8 stores the cursor, 0x029AB9B8 starts
++// the page again, 0214's way) / title (nothing); CEMU_SMASH4_MODSYNC_REJOIN=off: no rejoin (the Online menu only)
++constexpr uint32 BO_TITLE = 0x0224B1A8, BO_TITLE_WORD = 0x28030006;     // cmplwi r3, 6
++constexpr uint32 BO_PAGE = 0x029AD4AC, BO_PAGE_WORD = 0x817E0138;       // lwz r11, 0x138(r30)
++constexpr uint32 BO_LIST = 0x022958C8, BO_LIST_WORD = 0x7E8C9379;       // or. r12, r20, r18
++constexpr uint32 BO_SEQ_VT = 0x10022AE4, BO_FADE_PTR = 0x102F704C, BO_DECIDED = 0x0299FB8C, BO_NETROOM_PTR = 0x102F711C;
++constexpr uint32 BO_CURSOR_SAVE = 0x029ABBE8, BO_PAGE_START = 0x029AB9B8, BO_LIST_FOCUS = 0x02294A58;
++constexpr uint32 BO_STABLE = 20;                                        // frames the page / list stays idle before the press
++constexpr uint64 BO_STEP_MS = 60000, BO_HOST_WAIT_MS = 20000;
++static const RbF2Word s_boTitleWords[] = {
++	{ 0x1003616C, 0x0224B16C, "TitleSequenceScene's vt: its dispatcher" },
++	{ 0x0224B1A4, 0x491B5181, "bl 0x3400324: its state stack's top" },
++	{ 0x0224B1A8, 0x28030006, "cmplwi r3, 6 (HOOK T)" },
++	{ 0x0224B1AC, 0x418102A0, "bgt: past 6 nothing" },
++	{ 0x0224B1B0, 0x3C000225, "lis r0, 0x225" },
++	{ 0x0224B1B4, 0x5463103A, "slwi r3, r3, 2" },
++	{ 0x0224B1B8, 0x3000B1C8, "addic r0, r0, -0x4e38: the jump table 0x0224B1C8" },
++	{ 0x0224B1C4, 0x4E800420, "bctr" },
++	{ 0x0224B1C8, 0x4800001C, "b 0x224b1e4: 0 the title" },
++	{ 0x0224B1CC, 0x4800007C, "b 0x224b248: 1 the title (again)" },
++	{ 0x0224B1E0, 0x480001F8, "b 0x224b3d8: 6 the title's end" },
++	{ 0x0224B3D8, 0x3D801049, "lis r12, 0x1049: the title's end" },
++	{ 0x0224B408, 0x48DB006D, "bl 0x2ffb474: the menu save" },
++	{ 0x0224B40C, 0x48DB1DA5, "bl 0x2ffd1b0: the menus' cursors reset" },
++	{ 0x0224B42C, 0x388460D0, "addi r4, r4, 0x60d0: MenuSequenceScene" },
++	{ 0x0224B43C, 0x4916EADD, "bl 0x33b9f18: pushed" },
++};
++static const RbF2Word s_boPageWords[] = {
++	{ 0x10022BB0, 0x0218AAA0, "MenuButtonSequenceScene's vt +0xCC: its dispatcher" },
++	{ 0x029AD3C0, 0x7C7E1B78, "mr r30, r3: the page shown" },
++	{ 0x029AD49C, 0x818C005C, "lwz r12, 0x5c(r12): the page's update" },
++	{ 0x029AD4AC, 0x817E0138, "lwz r11, 0x138(r30): its result (HOOK P)" },
++	{ 0x029AD4B0, 0x2C0B0000, "cmpwi r11, 0" },
++	{ 0x029AD4D4, 0x817F0054, "lwz r11, 0x54(r31): the sequence's vt" },
++	{ 0x029AD4DC, 0x83AB00CC, "lwz r29, 0xcc(r11)" },
++	{ 0x029AD4FC, 0x80BE0138, "lwz r5, 0x138(r30)" },
++	{ 0x029ABE08, 0x807F0228, "lwz r3, 0x228(r31): the page's button controller" },
++	{ 0x029ABE14, 0x81830020, "lwz r12, 0x20(r3): its state" },
++	{ 0x029ABE18, 0x2C0C0003, "cmpwi r12, 3" },
++	{ 0x029ABE20, 0x89830048, "lbz r12, 0x48(r3): decided" },
++	{ 0x029ABE50, 0x8983004A, "lbz r12, 0x4a(r3): A" },
++	{ 0x029ABE5C, 0x4BFF36C1, "bl 0x299f51c: the button leaves the scene" },
++	{ 0x029ABE7C, 0x48677C9D, "bl 0x3023b18: the fade out" },
++	{ 0x029ABE98, 0x4E800421, "bctrl: else the buttons out" },
++	{ 0x029ABEA0, 0x4BFF3675, "bl 0x299f514: the cursor" },
++	{ 0x029ABEB0, 0x816B0148, "lwz r11, 0x148(r11): the button's result" },
++	{ 0x029ABEBC, 0x917F0138, "stw r11, 0x138(r31): the page's result" },
++	{ 0x0299F514, 0x80630064, "lwz r3, 0x64(r3): the cursor list" },
++	{ 0x0299F518, 0x4BFFF574, "b 0x299ea8c" },
++	{ 0x0299EA8C, 0x8183001C, "lwz r12, 0x1c(r3)" },
++	{ 0x0299EA90, 0x386C0010, "addi r3, r12, 0x10: the cursor's index" },
++	{ 0x0299FB78, 0xB183005C, "sth r12, 0x5c(r3): the decided state's set" },
++	{ 0x0299FB80, 0xB163005E, "sth r11, 0x5e(r3)" },
++	{ 0x0299FB84, 0x91430060, "stw r10, 0x60(r3)" },
++	{ 0x0299FB8C, 0x39800001, "li r12, 1: the decided state" },
++	{ 0x0299FB90, 0x99830048, "stb r12, 0x48(r3): decided, every frame" },
++	{ 0x0299FA00, 0x999C0049, "stb r12, 0x49(r28): a press" },
++	{ 0x0299F6EC, 0x817F0058, "lwz r11, 0x58(r31): the controller's update: its state's object" },
++	{ 0x0299F6F8, 0xA95F005E, "lha r10, 0x5e(r31): -1: not virtual" },
++	{ 0x0299F704, 0xA99F005C, "lha r12, 0x5c(r31): the object's offset" },
++	{ 0x0299F714, 0x819F0060, "lwz r12, 0x60(r31): the state's function" },
++	{ 0x0299F734, 0x4E800421, "bctrl" },
++	{ 0x029AD3B4, 0x809F0090, "lwz r4, 0x90(r31): the sequence's page shown" },
++	{ 0x029AD3BC, 0x4BFFF8A5, "bl 0x29acc60: its object" },
++	{ 0x0218AAE8, 0x48000080, "b 0x218ab68: the dispatcher's page 0" },
++	{ 0x0218AB94, 0x48000044, "b 0x218abd8: page 0 result 4 (Online)" },
++	{ 0x0218ABD8, 0x38A00000, "li r5, 0" },
++	{ 0x0218ABE4, 0x488223DD, "bl 0x29acfc0: the key 9 posted" },
++	{ 0x0218AAF0, 0x480003C0, "b 0x218aeb0: page 2 (the Online menu)" },
++	{ 0x0218AEDC, 0x4800001C, "b 0x218aef8: page 2 result 3 (With Friends)" },
++	{ 0x0218AEFC, 0x38800003, "li r4, 3: page 3" },
++	{ 0x0218AF00, 0x48821FA5, "bl 0x29acea4: the page change" },
++	{ 0x0218AAF4, 0x480004DC, "b 0x218afd0: page 3" },
++	{ 0x0218AFD8, 0x28050003, "cmplwi r5, 3" },
++	{ 0x0218AFDC, 0x41820028, "beq 0x218b004" },
++	{ 0x0218B008, 0x3880000E, "li r4, 0xe: the key 0xE" },
++	{ 0x0218B010, 0x48821FB1, "bl 0x29acfc0" },
++	{ 0x02C86574, 0x3980000E, "li r12, 0xe: the root's map: the key 0xE" },
++	{ 0x02C8657C, 0x39400030, "li r10, 0x30: -> the state 0x30" },
++	{ 0x02C88310, 0x48000488, "b 0x2c88798: the state 0x30's start" },
++	{ 0x02C88798, 0x38600017, "li r3, 0x17: the menu mode 0x17 (the room's)" },
++	{ 0x02C887BC, 0x3884DDFC, "addi r4, r4, -0x2204: MeleeFriendSequenceScene" },
++	{ 0x029ABBE8, 0x9421FFE8, "stwu r1, -0x18(r1): a page's cursor stored (BOOT=menu)" },
++	{ 0x029AB9B8, 0x7C0802A6, "mflr r0: a page's start (BOOT=menu)" },
++	{ 0x029AB9C8, 0x91830138, "stw r12, 0x138(r3): its result 0" },
++	{ 0x029ABFF8, 0x819D00D4, "lwz r12, 0xd4(r29): the new controller's cursor: the one stored" },
++	{ 0x03099FA4, 0x917F0020, "stw r11, 0x20(r31): the buttons going out: the controller's state 4" },
++};
++static const RbF2Word s_boListWords[] = {
++	{ 0x02295654, 0x7C721B78, "mr r18, r3: the list's other button" },
++	{ 0x02295668, 0x7C741B78, "mr r20, r3: A" },
++	{ 0x022956D8, 0x817F0144, "lwz r11, 0x144(r31): the list's state" },
++	{ 0x0229570C, 0x48000108, "b 0x2295814: the state 2" },
++	{ 0x022958AC, 0x899F0150, "lbz r12, 0x150(r31)" },
++	{ 0x022958B4, 0x40820150, "bne" },
++	{ 0x022958BC, 0x4BFFF191, "bl 0x2294a4c: input taken" },
++	{ 0x022958C8, 0x7E8C9379, "or. r12, r20, r18 (HOOK L)" },
++	{ 0x022958D0, 0x2C120000, "cmpwi r18, 0" },
++	{ 0x022958DC, 0x819F0148, "lwz r12, 0x148(r31): the list focused" },
++	{ 0x02295940, 0x815F07D4, "lwz r10, 0x7d4(r31): the list" },
++	{ 0x02295944, 0x816A0030, "lwz r11, 0x30(r10)" },
++	{ 0x02295948, 0x818B0038, "lwz r12, 0x38(r11)" },
++	{ 0x02295954, 0x280C0007, "cmplwi r12, 7" },
++	{ 0x02295988, 0x819F07D4, "lwz r12, 0x7d4(r31)" },
++	{ 0x02295990, 0x808C0048, "lwz r4, 0x48(r12): the row" },
++	{ 0x02295994, 0x4BFFC715, "bl 0x22920a8: the friends" },
++	{ 0x02295998, 0x4873A979, "bl 0x29d0310: the row's" },
++	{ 0x022959B0, 0x81830010, "lwz r12, 0x10(r3): its friend" },
++	{ 0x022959B4, 0x818C000C, "lwz r12, 0xc(r12): its status" },
++	{ 0x022959B8, 0x280C0001, "cmplwi r12, 1" },
++	{ 0x022959C0, 0x3980000C, "li r12, 0xc: the Join popup's state" },
++	{ 0x02295D84, 0x819F07D4, "lwz r12, 0x7d4(r31): the state 0xC: the row again" },
++	{ 0x02295D8C, 0x808C0048, "lwz r4, 0x48(r12)" },
++	{ 0x02295DFC, 0x809E0010, "lwz r4, 0x10(r30): the row's friend's data" },
++	{ 0x02295E10, 0x387F0988, "addi r3, r31, 0x988: to +0x988" },
++	{ 0x02295E4C, 0x3980000D, "li r12, 0xd: the popup" },
++	{ 0x022920AC, 0x818C711C, "lwz r12, 0x711c(r12): NETROOM" },
++	{ 0x022920B0, 0x3C6C0001, "addis r3, r12, 1" },
++	{ 0x022920B4, 0x38633748, "addi r3, r3, 0x3748: its friends" },
++	{ 0x029D02BC, 0x81830004, "lwz r12, 4(r3)" },
++	{ 0x029D02C8, 0x814C0004, "lwz r10, 4(r12): begin" },
++	{ 0x029D02D4, 0x812C0008, "lwz r9, 8(r12): end" },
++	{ 0x029D02FC, 0x1D64002C, "mulli r11, r4, 0x2c" },
++	{ 0x029D0328, 0x38630004, "addi r3, r3, 4" },
++	{ 0x02294A58, 0x7C0802A6, "mflr r0: the list focused (+0x148 = 1)" },
++	{ 0x02294AC0, 0x919E0148, "stw r12, 0x148(r30)" },
++	{ 0x02294C30, 0x4BFFFE29, "bl 0x2294a58: (the game's own call, r4 0)" },
++};
++
++enum BoStep { BO_OFF = 0, BO_MAIN, BO_MAIN_SELECT, BO_ONLINE, BO_WITH_FRIENDS, BO_FRIENDS_PAGE, BO_LIST_ROW, BO_DONE };
++static const char* BoStepName(int s)
++{
++	static const char* const t[] = { "off", "the main menu: Online", "the main menu: Online selected", "the Online menu", "the Online "
++		"menu: With Friends", "With Friends' page", "the With Friends list: the host's row", "done" };
++	return s >= 0 && s <= BO_DONE ? t[s] : "?";
++}
++static bool s_boTaken = false;                         // the boot marker taken (once per Cemu: a game started again shows its title)
++static bool s_boTitleOn = false, s_boPageOn = false, s_boListOn = false;   // the hooks placed
++static std::atomic<bool> s_boTitleArmed{ false };
++static int s_boStep = BO_OFF;                          // (the game's main thread)
++static bool s_boRejoin = false;
++static Smash4ModSync::BootMarker s_boMarker;
++static uint64 s_boStepAt = 0, s_boHostWaitAt = 0;
++static uint32 s_boStable = 0, s_boSeenPage = 0xFFFFFFFF, s_boFocusTries = 0;
++static uint32 s_boListScene = 0, s_boListObj = 0, s_boListOld = 0, s_boListSet = 0;   // a row press's list (+0x48 put back after)
++static bool s_boListRestore = false, s_boHostTold = false;
++static uint32 s_boTitleSkips = 0, s_boPresses = 0, s_boPrompts = 0;
++static std::atomic<bool> s_boInBattle{ false };        // the last scene asked for is a battle's (0249's restart waits: BoSceneSeen)
++
++static uint64 BoNowMs() { return (uint64)(NowNs() / 1000000); }
++static void BoLog(const std::string& t)
++{
++	Log("[boot] 0250 +{:.1f}: {}", RbFpSecs(), t);
++	Smash4ModSyncCemu::LogLine("0250: " + t);          // (Cemu's log too: written in normal play whatever the probe's log)
++}
++static uint32 (*s_boCall)(uint32 fn, uint32 a, uint32 b) = nullptr;   // the tests replace it
++static uint32 BoCallGuest(uint32 fn, uint32 a, uint32 b)
++{
++	if (s_boCall)
++		return s_boCall(fn, a, b);
++	if (!PPCInterpreter_getCurrentInstance())
++		return 0;
++	RbPcScope sc("0250's boot to the Online menu (a menu page's cursor / start, the With Friends list's focus)", a, fn, 0, s_frame);
++	return PPCCoreCallback(fn, a, b);
++}
++static bool BoMapped(uint32 a, uint32 n) { return a >= 0x10000000 && memory_isAddressRangeAccessible(a, n); }
++static void BoSetStep(int s)
++{
++	if (s != s_boStep)
++		BoLog(fmt::format("{} -> {}", BoStepName(s_boStep), BoStepName(s)));
++	s_boStep = s;
++	s_boStepAt = BoNowMs();
++	s_boStable = 0;
++	s_boSeenPage = 0xFFFFFFFF;
++}
++static void BoGiveUp(const std::string& why, const std::string& onScreen)
++{
++	BoLog("stopped: " + why);
++	if (!onScreen.empty())
++		RbRoomTell(onScreen, 12000);
++	BoSetStep(BO_DONE);
++}
++
++// the scene asked for: a battle's (MeleeScene; Smash Run's / Smash Tour's boards) or not. HLE_FpScene's (0168) push / change requests
++static void BoSceneSeen(const std::string& name)
++{
++	s_boInBattle = name == "MeleeScene" || name == "FieldSmashScene" || name == "WorldSmashScene";
++}
++static bool BoInBattle() { return s_boInBattle.load(); }
++
++// the button of a page whose result is r, shown and enabled: its index (the controller's cursor), -1 none
++static int BoButtonOf(uint32 page, uint32 r)
++{
++	if (!BoMapped(page + 0x144, 4))
++		return -1;
++	const uint32 n = memory_readU32(page + 0x144);
++	if (n > 16 || !BoMapped(page + 0x148, 0x1E8 - 0x148))
++		return -1;
++	for (uint32 i = 0; i < n; i++)
++		if (memory_readU32(page + 0x148 + 4 * i) == r && memory_readU8(page + 0x1C8 + i) && memory_readU8(page + 0x1D8 + i))
++			return (int)i;
++	return -1;
++}
++// the page idle: no result, its controller in (state 3), not decided, the screen fade not going out
++static bool BoPageIdle(uint32 page, uint32& ctrl)
++{
++	ctrl = 0;
++	if (!BoMapped(page + 0x138, 4) || !BoMapped(page + 0x228, 4) || memory_readU32(page + 0x138) != 0)
++		return false;
++	ctrl = memory_readU32(page + 0x228);
++	if (!BoMapped(ctrl, 0x80) || memory_readU32(ctrl + 0x20) != 3 || memory_readU8(ctrl + 0x48) != 0)
++		return false;
++	const uint32 fade = BoMapped(BO_FADE_PTR, 4) ? memory_readU32(BO_FADE_PTR) : 0;
++	return !(fade && BoMapped(fade, 0xC) && memory_readU32(fade + 8) == 1);
++}
++// the press of button idx made the controller's decision (the next frame the page's own update takes it)
++static bool BoPress(uint32 ctrl, uint32 idx)
++{
++	const uint32 list = memory_readU32(ctrl + 0x64);
++	const uint32 c = BoMapped(list + 0x1C, 4) ? memory_readU32(list + 0x1C) : 0;
++	if (!BoMapped(c + 0x10, 4) || memory_readU32(ctrl + 0x58) == 0)
++		return false;                                  // (+0x58: the object its state runs on: 0, no state runs)
++	memory_writeU32(c + 0x10, idx);
++	memory_writeU8(ctrl + 0x4A, 1);                    // A (not B)
++	memory_writeU8(ctrl + 0x49, 1);                    // pressed
++	memory_writeU8(ctrl + 0x48, 1);                    // decided
++	memory_writeU16(ctrl + 0x5C, 0);                   // the decided state, as 0x0299FB78 - 0x0299FB84 set it
++	memory_writeU16(ctrl + 0x5E, 0xFFFF);
++	memory_writeU32(ctrl + 0x60, BO_DECIDED);
++	return true;
++}
++
++// the host looked for at the Online menu: 1 its room has space (go), 0 not yet (wait), -1 not to be joined (the message given)
++static int BoHostCheck()
++{
++	std::vector<RbFrFriend> fr;
++	RbFrFriends(fr);
++	const auto it = std::find_if(fr.begin(), fr.end(), [](const RbFrFriend& e) { return e.f.pid == s_boMarker.hostPid; });
++	const std::string host = s_boMarker.host.empty() ? std::string("the host") : s_boMarker.host;
++	if (it != fr.end() && !it->invite.empty())
++		return 1;
++	if (BoNowMs() - s_boHostWaitAt < BO_HOST_WAIT_MS)
++	{
++		if (!s_boHostTold)
++		{
++			s_boHostTold = true;
++			RbRoomTell("Update installed: looking for " + host + "'s room...", 6000);
++		}
++		return 0;
++	}
++	if (it == fr.end())
++		BoGiveUp(fmt::format("the host (pid 0x{:08x}) isn't online in the friends' list ({} online)", s_boMarker.hostPid, fr.size()),
++			"Update installed. " + host + " isn't online any more: you're at the Online menu");
++	else if (it->f.groupId == 0)
++		BoGiveUp("the host is online, in no room", "Update installed. " + host + " has left the room (no room open now): you're at the "
++			"Online menu");
++	else
++		BoGiveUp("the host's room is full (its presence has no invite code)", "Update installed. " + host + "'s room is full now: you're at "
++			"the Online menu");
++	return -1;
++}
++
++static void BoPageStep(uint32 seq, uint32 page)
++{
++	if (!BoMapped(seq + 0x54, 4) || !BoMapped(seq + 0x90, 4) || memory_readU32(seq + 0x54) != BO_SEQ_VT)
++		return;
++	const uint32 shown = memory_readU32(seq + 0x90);
++	const uint64 now = BoNowMs();
++	if (now - s_boStepAt > BO_STEP_MS)
++	{
++		BoGiveUp(fmt::format("{}: not reached in {} s (the player went elsewhere?)", BoStepName(s_boStep), BO_STEP_MS / 1000), "");
++		return;
++	}
++	uint32 wantPage, wantResult;
++	switch (s_boStep)
++	{
++	case BO_MAIN: case BO_MAIN_SELECT: wantPage = 0, wantResult = 4; break;
++	case BO_ONLINE: case BO_WITH_FRIENDS: wantPage = 2, wantResult = 3; break;
++	case BO_FRIENDS_PAGE: wantPage = 3, wantResult = 3; break;
++	default: return;
++	}
++	uint32 ctrl;
++	if (shown != wantPage || !BoPageIdle(page, ctrl))
++	{
++		if (shown != s_boSeenPage)
++			s_boSeenPage = shown;
++		s_boStable = 0;
++		return;
++	}
++	if (++s_boStable < BO_STABLE)
++		return;
++	if (s_boStep == BO_ONLINE)
++	{
++		if (!s_boRejoin)
++		{
++			BoGiveUp("at the Online menu (no rejoin)", "Update installed: you're at the Online menu");
++			return;
++		}
++		if (!s_boHostWaitAt)
++			s_boHostWaitAt = now;
++		const int h = BoHostCheck();
++		if (h <= 0)
++			return;
++		RbRoomTell("Update installed: opening With Friends to rejoin " + (s_boMarker.host.empty() ? std::string("the host") : s_boMarker.host) +
++			"'s room", 8000);
++		BoSetStep(BO_WITH_FRIENDS);
++		s_boStable = BO_STABLE;
++	}
++	const int idx = BoButtonOf(page, wantResult);
++	if (idx < 0)
++	{
++		BoGiveUp(fmt::format("page {} has no button giving the result {} (this menu's data hides it?)", wantPage, wantResult),
++			wantPage == 0 ? std::string() : std::string("Update installed: With Friends isn't on this Online menu (choose it yourself)"));
++		return;
++	}
++	if (s_boStep == BO_MAIN_SELECT)
++	{
++		// CEMU_SMASH4_MODSYNC_BOOT=menu: the cursor stored for the page (its vt +0xD4 gives it to a new controller), the page started again
++		BoCallGuest(BO_CURSOR_SAVE, page, (uint32)idx);
++		BoCallGuest(BO_PAGE_START, page, 0);
++		BoLog(fmt::format("the main menu started again with Online selected (its button {})", idx));
++		BoSetStep(BO_DONE);
++		return;
++	}
++	if (!BoPress(ctrl, (uint32)idx))
++	{
++		BoGiveUp(fmt::format("page {}'s button controller unreadable (0x{:08x})", wantPage, ctrl), "");
++		return;
++	}
++	s_boPresses++;
++	BoLog(fmt::format("page {}: its button {} (result {}) pressed", wantPage, idx, wantResult));
++	if (s_boStep == BO_MAIN)
++		BoSetStep(BO_ONLINE);
++	else if (s_boStep == BO_WITH_FRIENDS)
++		BoSetStep(BO_FRIENDS_PAGE);
++	else
++		BoSetStep(BO_LIST_ROW);
++}
++
++// HOOK T (0x0224B1A8 cmplwi r3, 6)
++static void HLE_BoTitle(PPCInterpreter_t* hCPU)
++{
++	uint32 r3 = hCPU->gpr[3];
++	if (r3 <= 1 && s_boTitleArmed.exchange(false))
++	{
++		s_boTitleSkips++;
++		BoLog(fmt::format("the title skipped (TitleSequenceScene's state {} made 6: its own end, MenuSequenceScene next)", r3));
++		r3 = hCPU->gpr[3] = 6;
++	}
++	const uint32 b = 6;                                // the displaced cmplwi cr0, r3, 6 (unsigned)
++	hCPU->cr[0] = r3 < b;
++	hCPU->cr[1] = r3 > b;
++	hCPU->cr[2] = r3 == b;
++	hCPU->cr[3] = hCPU->xer_so;
++	hCPU->instructionPointer = BO_TITLE + 4;
++}
++
++// HOOK P (0x029AD4AC lwz r11, 0x138(r30))
++static void HLE_BoPage(PPCInterpreter_t* hCPU)
++{
++	if (s_boStep >= BO_MAIN && s_boStep <= BO_FRIENDS_PAGE)
++		BoPageStep(hCPU->gpr[31], hCPU->gpr[30]);
++	RunDisplacedDet(hCPU, BO_PAGE, BO_PAGE_WORD);
++}
++
++// HOOK L (0x022958C8 or. r12, r20, r18): r31 the list's scene
++static void BoListStep(PPCInterpreter_t* hCPU)
++{
++	const uint32 scene = hCPU->gpr[31];
++	const uint64 now = BoNowMs();
++	if (now - s_boStepAt > BO_STEP_MS)
++	{
++		BoGiveUp("the host's row: not found on the With Friends list in time", "Update installed: " + (s_boMarker.host.empty() ?
++			std::string("the host") : s_boMarker.host) + "'s room isn't on the With Friends list (they left or closed it)");
++		return;
++	}
++	if (++s_boStable < BO_STABLE || !BoMapped(scene + 0x7D4, 4) || !BoMapped(scene + 0x148, 4))
++		return;
++	const uint32 lst = memory_readU32(scene + 0x7D4);
++	const uint32 scr = BoMapped(lst + 0x30, 4) ? memory_readU32(lst + 0x30) : 0;
++	if (!BoMapped(lst + 0x48, 4) || !BoMapped(scr + 0x38, 4) || memory_readU32(scr + 0x38) >= 7)
++		return;                                        // (0x02295954's own test: wait)
++	const uint32 net = BoMapped(BO_NETROOM_PTR, 4) ? memory_readU32(BO_NETROOM_PTR) : 0;
++	const uint32 cont = net + 0x13748;
++	const uint32 v = BoMapped(cont + 4, 4) ? memory_readU32(cont + 4) : 0;
++	if (!BoMapped(v + 4, 8))
++		return;
++	const uint32 begin = memory_readU32(v + 4), end = memory_readU32(v + 8);
++	const uint32 n = end >= begin ? (end - begin) / 0x2C : 0;
++	int row = -1;
++	uint32 status = 0;
++	for (uint32 i = 0; i < n && i < 64; i++)
++	{
++		const uint32 info = begin + i * 0x2C + 4;
++		if (!BoMapped(info, 0x14) || !memory_readU8(info))
++			continue;
++		const uint32 f = memory_readU32(info + 0x10);
++		if (BoMapped(f, 0x10) && memory_readU32(f) == s_boMarker.hostPid)
++		{
++			row = (int)i;
++			status = memory_readU32(f + 0xC);
++			break;
++		}
++	}
++	if (row < 0)
++		return;                                        // (the list's rows still coming: wait, up to BO_STEP_MS)
++	const std::string host = s_boMarker.host.empty() ? std::string("the host") : s_boMarker.host;
++	if (status > 1)
++	{
++		BoGiveUp(fmt::format("the host's row's status {} (not to be joined)", status), "Update installed: " + host + "'s room can't be "
++			"joined now (full or closing): you're on the With Friends list");
++		return;
++	}
++	if (!memory_readU32(scene + 0x148))
++	{
++		if (s_boFocusTries++ == 0)
++		{
++			BoLog("the With Friends list not focused (+0x148 0): the game's own focus (0x02294A58(scene, 0))");
++			BoCallGuest(BO_LIST_FOCUS, scene, 0);
++			s_boStable = 0;
++			return;
++		}
++		BoGiveUp("the With Friends list stays unfocused", "Update installed: pick " + host + "'s room on the list to rejoin it");
++		return;
++	}
++	const uint32 old = memory_readU32(lst + 0x48);
++	if (old != (uint32)row)
++	{
++		s_boListRestore = true;
++		s_boListScene = scene, s_boListObj = lst, s_boListOld = old, s_boListSet = (uint32)row;
++		memory_writeU32(lst + 0x48, (uint32)row);      // (for the press and the popup's state 0xC: put back once the list is back)
++	}
++	hCPU->gpr[20] = 1;                                 // A on the host's row: the list's own Join popup ("join?")
++	hCPU->gpr[18] = 0;
++	s_boPrompts++;
++	BoLog(fmt::format("the With Friends list: the host's row {} (of {}{}) pressed: the game's Join popup for it", row, n, old != (uint32)row ?
++		fmt::format("; the cursor was on {}", old) : std::string()));
++	RbRoomTell("Update installed. Rejoin " + host + "'s room? Yes: Rejoin, No: Not now", 15000);
++	BoSetStep(BO_DONE);
++}
++static void HLE_BoList(PPCInterpreter_t* hCPU)
++{
++	if (s_boListRestore && hCPU->gpr[31] == s_boListScene && BoMapped(s_boListObj + 0x48, 4) && memory_readU32(hCPU->gpr[31] + 0x7D4) ==
++		s_boListObj)
++	{
++		s_boListRestore = false;                       // back on the list (No): its cursor as it was
++		if (memory_readU32(s_boListObj + 0x48) == s_boListSet)
++			memory_writeU32(s_boListObj + 0x48, s_boListOld);
++	}
++	if (s_boStep == BO_FRIENDS_PAGE)
++		BoSetStep(BO_LIST_ROW);                        // (the list came: With Friends' page passed, or this menu has none)
++	if (s_boStep == BO_LIST_ROW)
++		BoListStep(hCPU);
++	RunDisplacedDet(hCPU, BO_LIST, BO_LIST_WORD);
++}
++
++static void BoRegisterHLE()
++{
++	osLib_addFunction("smash4probe", "boTitle", HLE_BoTitle);
++	osLib_addFunction("smash4probe", "boPage", HLE_BoPage);
++	osLib_addFunction("smash4probe", "boList", HLE_BoList);
++}
++
++static void BoInstall()
++{
++	s_boTitleArmed = false;
++	s_boStep = BO_OFF;
++	s_boRejoin = false;
++	s_boTitleOn = s_boPageOn = s_boListOn = false;
++	s_boListRestore = s_boHostTold = false;
++	s_boHostWaitAt = 0;
++	s_boFocusTries = 0;
++	s_boInBattle = false;
++	if (s_boTaken)
++		return;                                        // (this Cemu's first game start only)
++	s_boTaken = true;
++	Smash4ModSync::BootMarker m;
++	if (!Smash4ModSyncCemu::BootTarget(m))
++	{
++		if (const std::string r = Smash4ModSyncCemu::BootReport(); !r.empty())
++			BoLog("the title as usual: " + r);
++		return;
++	}
++	const char* bv = Setting("CEMU_SMASH4_MODSYNC_BOOT");
++	const bool menuOnly = bv && IEq(bv, "menu");
++	if (!m.online || (bv && (IEq(bv, "title") || IEq(bv, "off"))))
++	{
++		BoLog("the update's restart: the title as usual (CEMU_SMASH4_MODSYNC_BOOT=title)");
++		return;
++	}
++	s_boMarker = m;
++	std::string bad;
++	const bool titleOk = RbNgWordsOk(s_boTitleWords, std::size(s_boTitleWords), bad);
++	std::string badP;
++	const bool pageOk = RbNgWordsOk(s_boPageWords, std::size(s_boPageWords), badP);
++	std::string badL;
++	const bool listOk = RbNgWordsOk(s_boListWords, std::size(s_boListWords), badL);
++	if (titleOk)
++		s_boTitleOn = HookExact(BO_TITLE, BO_TITLE_WORD, "boTitle", "the title's dispatcher (0250 T)");
++	if (pageOk)
++		s_boPageOn = HookExact(BO_PAGE, BO_PAGE_WORD, "boPage", "a menu page's result (0250 P)");
++	const char* rj = Setting("CEMU_SMASH4_MODSYNC_REJOIN");
++	const bool rejoinOff = rj && (IEq(rj, "off") || IEq(rj, "0") || IEq(rj, "no"));
++	const bool rejoinMode = RbFrWanted() && !s_olOn;
++	s_boRejoin = m.rejoin && m.hostPid && !rejoinOff && !menuOnly && rejoinMode && s_boPageOn && listOk;
++	if (s_boRejoin)
++		s_boListOn = HookExact(BO_LIST, BO_LIST_WORD, "boList", "the With Friends list's press (0250 L)");
++	s_boRejoin = s_boRejoin && s_boListOn;
++	s_boTitleArmed = s_boTitleOn;
++	if (s_boPageOn)
++		BoSetStep(menuOnly ? BO_MAIN_SELECT : BO_MAIN);
++	BoLog(fmt::format("the update's restart: {}; {}; {}", s_boTitleOn ? "the title skipped (T 0x0224B1A8)" : "the title NOT skipped (this "
++		"exe's code isn't the one read: " + bad + ")", !s_boPageOn ? "the main menu as usual (P: " + badP + ")" : menuOnly ?
++		"the main menu with Online selected (CEMU_SMASH4_MODSYNC_BOOT=menu)" : "Online pressed on the main menu (P 0x029AD4AC)",
++		s_boRejoin ? fmt::format("then {}'s room offered again (L 0x022958C8; the host as the room named it)", m.host.empty() ? "the host" : m.host) :
++		!m.rejoin || !m.hostPid ? std::string("no rejoin (none asked)") : rejoinOff ? std::string("no rejoin (CEMU_SMASH4_MODSYNC_REJOIN=off)") :
++		menuOnly ? std::string("no rejoin (BOOT=menu)") : !rejoinMode ? std::string("no rejoin (not the friends' rooms' mode: a bat's run, or "
++		"0157's Online redirect)") : !listOk ? "no rejoin (L: " + badL + ")" : std::string("no rejoin")));
++	if (s_boTitleOn || s_boPageOn)
++		RbRoomTell(s_boRejoin ? "Update installed: Smash 4 goes straight to the Online menu, then offers " + (m.host.empty() ?
++			std::string("the host") : m.host) + "'s room again" : "Update installed: Smash 4 goes straight to the Online menu", 10000);
++}
++
++// (RmmSummary)
++static void BoSummary(std::ofstream& f)
++{
++	f << fmt::format("0250 (the boot to the Online menu after an update's restart): title skipped {}, menu presses {}, rejoin prompts {}; "
++		"last step: {}\n", s_boTitleSkips, s_boPresses, s_boPrompts, BoStepName(s_boStep));
++}
+diff --git a/src/Cafe/Smash4/Smash4ModSync.inl b/src/Cafe/Smash4/Smash4ModSync.inl
+index 021831f..56baefa 100644
+--- a/src/Cafe/Smash4/Smash4ModSync.inl
++++ b/src/Cafe/Smash4/Smash4ModSync.inl
+@@ -172,7 +172,7 @@ static uint32 s_msAutoFires = 0, s_msAutoCancels = 0;
+ static void MsAutoTick(uint64 nowMs, bool busy, std::vector<std::pair<std::string, uint32>>& tells)
+ {
+ 	using S = Smash4ModSync::AutoRestart::State;
+-	Smash4ModSyncCemu::SetInMatch(busy);
++	Smash4ModSyncCemu::SetInMatch(busy || BoInBattle());   // (0250: a battle's scene, whatever its mode: training, a local Smash)
+ 	const Smash4ModSyncCemu::AutoView a = Smash4ModSyncCemu::AutoTick(nowMs);
+ 	if (a.prev == a.state)
+ 		return;
+diff --git a/src/Cafe/Smash4/Smash4Probe.cpp b/src/Cafe/Smash4/Smash4Probe.cpp
+index 6cd4c88..6dc1f1b 100644
+--- a/src/Cafe/Smash4/Smash4Probe.cpp
++++ b/src/Cafe/Smash4/Smash4Probe.cpp
+@@ -191,7 +191,10 @@ namespace Smash4Probe
+ 	static void RvSummary(std::ofstream& f);
+ 	static std::string MsRoomKeys();              // 0242: the modpack sync's 'V' keys (modsync=1, ~msd: its modpack's digest)
+ 	static void MsInstall();                      // 0242: the room's modpack sync (Smash4ModSync.inl, below)
++	static void BoSceneSeen(const std::string& name);   // 0250: the scene asked for (a battle's: 0249's restart waits; Smash4BootOnline.inl)
++	static bool BoInBattle();
+ 	static void MsSummary(std::ofstream& f);
++	static void BoSummary(std::ofstream& f);      // 0250 (Smash4BootOnline.inl)
+ 	static bool HrDirty(std::string& why);        // 0244: hot reload changed the mod files this run (Smash4HotReload.inl, below)
+ 	static void HrStop();
+ 	static std::string s_rbOffWhy;                // 0236: why this battle's Rb_SessionInit turned rollback off (its own words)
+@@ -35382,6 +35385,7 @@ namespace Smash4Probe
+ 			Log("[fp] 0168 +{:.1f}: scene {} {} (sequence 0x{:08x}, from 0x{:08x})", RbFpSecs(), site == RB_FP_PUSH ? "push" : "change", name,
+ 				hCPU->gpr[3], hCPU->spr.LR - 4);
+ 		PiSceneNote(name);                            // 0196: the last scene's Mii pictures (C1's tally)
++		BoSceneSeen(name);                            // 0250: a battle's scene or not (0249's automatic restart waits for the menus)
+ 		if (!s_fpPressed)
+ 			return;
+ 		RbFpSceneReach(name);
+@@ -38989,6 +38993,7 @@ namespace Smash4Probe
+ #include "Cafe/Smash4/Smash4NetPads.inl"           // patch 0239: the controllers Cemu presents in netplay
+ #include "Cafe/Smash4/Smash4SuddenDeathNet.inl"    // patch 0240: Sudden Death in a room match a netplay session of its own
+ #include "Cafe/Smash4/Smash4ModSync.inl"           // patch 0242: the room's modpack sync (the host's update offered when the files differ)
++#include "Cafe/Smash4/Smash4BootOnline.inl"        // patch 0250: the boot to the Online menu after an update's restart, the room offered again
+ 
+ 	// ---- 0184: the Profile screen's name editor (Online > Internet Options > Profile; docs/with-friends-piggyback.md 19) ----
+ 	// OptionViewProfileScene (its vtable 0x10029568 at +0x54, stored by the ctor at 0x021BEA4C) shows the own Mii's name in its purple oval:
+@@ -40879,6 +40884,7 @@ namespace Smash4Probe
+ 		AfRegisterHLE();                                          // 0214: the Online menu's Add Friend button
+ 		AfaRegisterHLE();                                         // 0221: its data made on the files the game loads
+ 		HrRegisterHLE();                                          // 0244: hot reload's safe points
++		BoRegisterHLE();                                          // 0250: the boot to the Online menu after an update's restart
+ 		WpRegisterHLE();                                          // 0225: the waiting stage's plates
+ 		RmqRegisterHLE();                                         // 0187: the room's Quit, the waiting stage's probe
+ 		RmmRegisterHLE();                                         // 0189: the room's match on the rollback session
+@@ -41355,6 +41361,7 @@ namespace Smash4Probe
+ 			AfInstall();                              // 0214: the Online menu's Add Friend button
+ 			AfaInstall();                             // 0221: its data made on the files the game loads (after 0214's)
+ 			HrInstall();                              // 0244: hot reload of mod files (local play only)
++			BoInstall();                              // 0250: the boot to the Online menu after an update's restart
+ 			return;
+ 		}
+ 		s_log.open(ActiveSettings::GetUserDataPath("smash4_probe.log"), std::ios::out | std::ios::trunc);
+@@ -41416,6 +41423,7 @@ namespace Smash4Probe
+ 			AfInstall();                              // 0214: the Online menu's Add Friend button
+ 			AfaInstall();                             // 0221: its data made on the files the game loads (after 0214's)
+ 			HrInstall();                              // 0244: hot reload of mod files (local play only)
++			BoInstall();                              // 0250: the boot to the Online menu after an update's restart
+ 			return;
+ 		}
+ 		s_active = true;
+@@ -41434,6 +41442,7 @@ namespace Smash4Probe
+ 		AfInstall();                              // 0214: the Online menu's Add Friend button
+ 		AfaInstall();                             // 0221: its data made on the files the game loads (after 0214's)
+ 		HrInstall();                              // 0244: hot reload of mod files (local play only)
++		BoInstall();                              // 0250: the boot to the Online menu after an update's restart
+ 	}
+ }
+ 
+diff --git a/src/Cafe/Smash4/Smash4RoomMatch.inl b/src/Cafe/Smash4/Smash4RoomMatch.inl
+index ba73c9f..52c9138 100644
+--- a/src/Cafe/Smash4/Smash4RoomMatch.inl
++++ b/src/Cafe/Smash4/Smash4RoomMatch.inl
+@@ -1827,6 +1827,7 @@ static void RmmSummary(std::ofstream& f)
+ 	MfSummary(f);                                  // 0235
+ 	RvSummary(f);                                  // 0236
+ 	MsSummary(f);                                  // 0242
++	BoSummary(f);                                  // 0250
+ }
+ 
+ static void RmmOff()

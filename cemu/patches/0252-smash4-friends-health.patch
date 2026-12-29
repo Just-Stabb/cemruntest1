@@ -1,0 +1,793 @@
+diff --git a/src/Cafe/Smash4/Smash4Friends.cpp b/src/Cafe/Smash4/Smash4Friends.cpp
+index 051f0a5..b46f545 100644
+--- a/src/Cafe/Smash4/Smash4Friends.cpp
++++ b/src/Cafe/Smash4/Smash4Friends.cpp
+@@ -15,6 +15,19 @@
+ static_assert(Smash4Friends::MAX_PICTURE == S4F_MAX_PICTURE, "0225: the picture limit is the library's");
+ #endif
+ 
++// patch 0252: the key's lock (KeyLock)
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#else
++#include <cerrno>
++#include <fcntl.h>
++#include <sys/file.h>
++#include <unistd.h>
++#endif
++
+ namespace fs = std::filesystem;
+ 
+ namespace Smash4Friends
+@@ -284,10 +297,264 @@ namespace Smash4Friends
+ 		case FRIEND_PENDING:
+ 			return reason == 3 ? "Removed you (or not added yet)" : "Waiting for them to add your code";
+ 		default:
++			// 0252: why the last dial failed (the window's Status column; the log has iroh's own words)
++			if (dial.reason == -13)
++				return "Offline (no answer)";
++			if (dial.reason == -21)
++				return "Offline (not found)";
++			if (dial.reason == -22)
++				return "Offline (refused)";
++			if (dial.reason == -23)
++				return "Offline (handshake failed)";
++			if (dial.reason == -11)
++				return "Offline (couldn't connect)";
+ 			return "Offline";
+ 		}
+ 	}
+ 
++	// ---- patch 0252: the health in words ----
++	std::string ReasonText(int r)
++	{
++		switch (r)
++		{
++		case 0: return {};
++		case 2: return "they haven't added your code (closed: not added)";
++		case 3: return "they removed you from their list";
++		case 4: return "a second connection between you two (the other one is kept)";
++		case 5: return "their Cemu closed (bye)";
++		case 6: return "a message that isn't this protocol";
++		case -11: return "couldn't connect";
++		case -13: return "the dial timed out (no answer through any relay tried)";
++		case -14: return "they closed the connection";
++		case -15: return "the connection timed out (lost: no answer from their side for a while)";
++		case -21: return "no route to them (discovery found no relay for them, and no relay tried answered)";
++		case -22: return "refused (their side reset or closed the attempt)";
++		case -23: return "the encrypted handshake failed (TLS / ALPN)";
++		case -24: return KEY_IN_USE_TEXT;
++		default:
++#ifdef SMASH4_IROH
++			return s4i_error_text(r);
++#else
++			return "code " + std::to_string(r);
++#endif
++		}
++	}
++
++	std::string RelayRegion(const std::string& host)
++	{
++		static const std::pair<const char*, const char*> regions[] = { { "use1", "North America, east" }, { "usw1", "North America, west" },
++			{ "euc1", "Europe" }, { "aps1", "Asia-Pacific" } };
++		if (host.find(".n0.iroh.link") == std::string::npos)
++			return {};
++		for (auto& [k, v] : regions)
++			if (host.rfind(k, 0) == 0)
++				return std::string(v) + (host.find("staging") != std::string::npos ? ", n0's staging" : "");
++		return "n0's";
++	}
++
++	const char* DiscoveryWord(int d)
++	{
++		switch (d)
++		{
++		case 1: return "published";
++		case 2: return "not published";
++		case 3: return "can't be asked";
++		case 4: return "names another relay";
++		case 5: return "off";
++		case 6: return "published, DNS failing here";
++		case 7: return "out of date";
++		default: return "not checked yet";
++		}
++	}
++
++	// 0252: a relay URL's host name for the log ("(named by an IP address)" for one named by an address: never the address)
++	static std::string RelayHostOfUrl(const std::string& url)
++	{
++		size_t a = url.find("://");
++		a = a == std::string::npos ? 0 : a + 3;
++		std::string host;
++		if (a < url.size() && url[a] == '[')
++			host = url.substr(a, url.find(']', a) == std::string::npos ? std::string::npos : url.find(']', a) - a + 1);
++		else
++			host = url.substr(a, url.find_first_of(":/", a) == std::string::npos ? std::string::npos : url.find_first_of(":/", a) - a);
++		const bool v4 = !host.empty() && host.find_first_not_of("0123456789.") == std::string::npos;
++		if (v4 || (!host.empty() && host[0] == '[') || host.find(':') != std::string::npos)
++			return "(named by an IP address)";
++		return host;
++	}
++
++	static std::string RelayWithRegion(const std::string& host)
++	{
++		const std::string r = RelayRegion(host);
++		return host + (r.empty() ? std::string() : " (" + r + ")");
++	}
++
++	// a reason's class: its kind and iroh's words with the numbers left out (so "after 31 s" and "after 32 s" are one)
++	static std::string ReasonClass(const DialView& d)
++	{
++		std::string c = std::to_string(d.reason) + ":";
++		for (char ch : d.error)
++			if (!(ch >= '0' && ch <= '9'))
++				c.push_back(ch);
++		return c;
++	}
++
++	void HealthLog::NoteService(uint64_t nowMs, int svcState, const HealthView& h, std::vector<std::string>& out)
++	{
++		(void)nowMs;
++		if (!h.have)
++			return;
++		if (h.relayConnected && (!m_connected || h.relay != m_relay))
++		{
++			if (m_everConnected && !m_relay.empty() && h.relay != m_relay)
++				out.push_back("the home relay changed: " + m_relay + " -> " + RelayWithRegion(h.relay));
++			else
++				out.push_back(std::string(m_everConnected ? "the relay reached again: " : "the relay reached: ") + RelayWithRegion(h.relay));
++			m_everConnected = m_connected = true;
++			m_relay = h.relay;
++			m_relayError.clear();
++		}
++		else if (!h.relayConnected && m_connected)
++		{
++			out.push_back("the relay lost: " + m_relay + (h.relayError.empty() ? std::string() : " (" + h.relayError + ")") +
++				"; friends can't reach you until it's back (it keeps trying)");
++			m_connected = false;
++			m_relayError = h.relayError;
++		}
++		else if (!h.relayConnected && !m_everConnected && svcState == 3 && !m_noRelayLogged)
++		{
++			out.push_back("no relay reached yet (offline, or blocked by a firewall); trying" + (h.relay.empty() ? std::string() : ": " + h.relay) +
++				(h.relayError.empty() ? std::string() : " (" + h.relayError + ")"));
++			m_noRelayLogged = true;
++			m_relayError = h.relayError;
++		}
++		else if (!h.relayConnected && !h.relayError.empty() && h.relayError != m_relayError && (m_noRelayLogged || m_everConnected))
++		{
++			out.push_back("the relay still not reached: " + (h.relay.empty() ? std::string("(none chosen)") : h.relay) + " (" + h.relayError + ")");
++			m_relayError = h.relayError;
++		}
++		// the code's hint against the home relay (once, when the relay is first reached)
++		if (!m_hintLogged && m_everConnected)
++		{
++			m_hintLogged = true;
++			out.push_back(h.codeHint == 0 ? "your Friend Code names no relay (n0's relays): friends find your home relay " + h.relay +
++				" through discovery at dns.iroh.link, and (0252 builds) by dialling through all four of n0's relays" :
++				"your Friend Code names your own relay (CEMU_SMASH4_FRIENDS_RELAY); your home relay: " + h.relay);
++		}
++		// discovery: the check's result when it changes (its kind; a clock sign appearing or going)
++		if (h.discovery != m_disc && (h.discovery != 0 || m_disc > 0))
++		{
++			if (h.discovery == 5)
++				out.push_back("discovery: off (" + h.discoveryDetail + ")");
++			else if (h.discovery != 0)
++				out.push_back(std::string("discovery: ") + (h.discovery == 1 ? "ok: " : "problem: ") + h.discoveryDetail);
++			m_disc = h.discovery;
++		}
++		if ((h.clockSkewS > 0) != (m_skew > 0))
++		{
++			out.push_back(h.clockSkewS > 0 ? "clock: your own discovery record is signed " + std::to_string(h.clockSkewS) + " s ahead of this "
++				"PC's clock: is the clock wrong (the time itself, not the time zone)?" : std::string("clock: no sign of a wrong clock any more"));
++			m_skew = h.clockSkewS;
++		}
++	}
++
++	void HealthLog::NoteFriend(uint64_t nowMs, const std::string& tag, int state, const DialView& d, std::vector<std::string>& out)
++	{
++		F& f = m_f[tag];
++		if (state != FRIEND_OFFLINE)
++		{
++			if (state == FRIEND_ONLINE)
++				f = F();                       // a later failure is told again
++			return;
++		}
++		if (!d.reason && d.error.empty())
++			return;
++		const std::string cls = ReasonClass(d);
++		const bool due = !f.any || nowMs - f.at >= FRIEND_MIN_MS;
++		if (cls != f.cls && due)
++		{
++			const uint32_t since = f.any && d.failures > f.failuresAt + 1 ? d.failures - f.failuresAt - 1 : 0;
++			std::string line = tag + ": can't reach them: reason " + std::to_string(d.reason) + ": " + ReasonText(d.reason);
++			if (!d.error.empty())
++				line += " (iroh: " + d.error + ")";
++			if (!d.relay.empty())
++				line += "; last reached on " + d.relay;
++			if (!d.discovery.empty())
++				line += "; " + d.discovery;
++			if (since)
++				line += " (" + std::to_string(since) + " more failed dial" + (since == 1 ? "" : "s") + " since the last line)";
++			out.push_back(line);
++			f.cls = cls;
++			f.at = nowMs;
++			f.failuresAt = d.failures;
++			f.disc = d.discovery;
++			f.any = true;
++		}
++		else if (!d.discovery.empty() && d.discovery != f.disc && due)
++		{
++			out.push_back(tag + ": discovery: " + d.discovery);
++			f.disc = d.discovery;
++			f.at = nowMs;
++		}
++	}
++
++	// ---- patch 0252: the key's lock ----
++	KeyLock::Result KeyLock::TryLock()
++	{
++		if (m_held)
++			return Result::Locked;
++		m_error.clear();
++		std::error_code ec;
++		fs::create_directories(m_file.parent_path(), ec);
++#ifdef _WIN32
++		// opened with no sharing: a second Cemu's open fails with a sharing violation while this handle is open; Windows closes the
++		// handle when the process ends (a crash too)
++		HANDLE h = CreateFileW(m_file.wstring().c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++		if (h == INVALID_HANDLE_VALUE)
++		{
++			const DWORD e = GetLastError();
++			if (e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION)
++				return Result::HeldElsewhere;
++			m_error = "error " + std::to_string((unsigned)e);
++			return Result::Unavailable;
++		}
++		m_h = (intptr_t)h;
++#else
++		const int fd = open(m_file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
++		if (fd < 0)
++		{
++			m_error = std::strerror(errno);
++			return Result::Unavailable;
++		}
++		if (flock(fd, LOCK_EX | LOCK_NB) != 0)
++		{
++			const int e = errno;
++			close(fd);
++			if (e == EWOULDBLOCK)
++				return Result::HeldElsewhere;
++			m_error = std::strerror(e);
++			return Result::Unavailable;
++		}
++		m_h = fd;
++#endif
++		m_held = true;
++		return Result::Locked;
++	}
++
++	void KeyLock::Unlock()
++	{
++		if (!m_held)
++			return;
++#ifdef _WIN32
++		CloseHandle((HANDLE)m_h);
++#else
++		flock((int)m_h, LOCK_UN);
++		close((int)m_h);
++#endif
++		m_h = -1;
++		m_held = false;
++	}
++
+ 	std::string ServiceView::IncomingLine() const
+ 	{
+ 		if (!incoming)
+@@ -295,6 +562,20 @@ namespace Smash4Friends
+ 		return std::to_string(incoming) + (incoming == 1 ? " player added" : " players added") + " your Friend Code: add theirs to see each other";
+ 	}
+ 
++	std::string ServiceView::HealthText() const
++	{
++		if (!health.have)
++			return {};
++		std::string t = "Home relay: " + (health.relay.empty() ? std::string("none yet") : RelayWithRegion(health.relay)) +
++			(health.relayConnected ? ", connected" : ", not connected") + (health.relayError.empty() ? std::string() : " (" + health.relayError + ")");
++		t += std::string("\nYour code's relay hint: ") + (health.codeHint == 0 ? "none (n0's relays: found by discovery, and by trying n0's four relays)" :
++			"your own relay");
++		t += "\nDiscovery: " + std::string(DiscoveryWord(health.discovery)) + (health.discoveryDetail.empty() ? std::string() : ": " + health.discoveryDetail);
++		if (health.clockSkewS > 0)
++			t += "\nClock: your record is signed " + std::to_string(health.clockSkewS) + " s ahead of this PC's clock";
++		return t;
++	}
++
+ 	std::string ServiceView::StatusLine() const
+ 	{
+ 		if (!built)
+@@ -315,6 +596,16 @@ namespace Smash4Friends
+ 		case 6: s = "Friends: couldn't start (" + why + ")"; break;
+ 		default: s = "Friends: closed"; break;
+ 		}
++		// 0252: the home relay and discovery, by name
++		if (svcState == 2 && health.have && !health.relay.empty() && health.relay[0] != '(')   // (a relay named by an address: not shown)
++		{
++			s += " (relay " + health.relay;
++			if (health.discovery != 5)
++				s += std::string("; discovery ") + DiscoveryWord(health.discovery);
++			if (health.clockSkewS > 0)
++				s += "; clock?";
++			s += ")";
++		}
+ 		if (svcState == 2 && friends.empty())
+ 			s += " - no friends added yet";
+ 		else if (svcState == 2)
+@@ -510,6 +801,22 @@ namespace Smash4Friends
+ 		while (std::getline(f, line))
+ 		{
+ 			line = Trim(line);
++			// 0252: a recently removed friend ("#removed CODE<TAB>name"): a comment to builds before 0252
++			if (line.rfind("#removed ", 0) == 0)
++			{
++				const std::string rest = Trim(line.substr(9));
++				const size_t t2 = rest.find('\t');
++				Entry r;
++				r.code = Normalize(Trim(rest.substr(0, t2)));
++				if (!r.code.empty() && t2 != std::string::npos)
++					r.name = Trim(rest.substr(t2 + 1));
++				if (!r.code.empty() && !r.name.empty())
++				{
++					m_removed.erase(std::remove_if(m_removed.begin(), m_removed.end(), [&](const Entry& x) { return x.code == r.code; }), m_removed.end());
++					m_removed.push_back(r);
++				}
++				continue;
++			}
+ 			if (line.empty() || line[0] == '#')
+ 				continue;
+ 			const size_t tab = line.find('\t');
+@@ -525,6 +832,21 @@ namespace Smash4Friends
+ 			if (std::none_of(m_list.begin(), m_list.end(), [&](const Entry& x) { return x.code == e.code; }))
+ 				m_list.push_back(e);
+ 		}
++		// 0252: a code in the list isn't also a removed one; the newest REMOVED_MAX kept
++		m_removed.erase(std::remove_if(m_removed.begin(), m_removed.end(), [&](const Entry& r) {
++			return std::any_of(m_list.begin(), m_list.end(), [&](const Entry& e) { return e.code == r.code; }); }), m_removed.end());
++		if (m_removed.size() > REMOVED_MAX)
++			m_removed.erase(m_removed.begin(), m_removed.begin() + (m_removed.size() - REMOVED_MAX));
++	}
++
++	std::vector<std::pair<std::string, std::string>> Service::RecentlyRemoved()
++	{
++		std::unique_lock _l(m_mu);
++		LoadList();
++		std::vector<std::pair<std::string, std::string>> v;
++		for (auto& r : m_removed)
++			v.emplace_back(r.code, r.name);
++		return v;
+ 	}
+ 
+ 	bool Service::SaveList()
+@@ -538,6 +860,14 @@ namespace Smash4Friends
+ 			f << "# Edit it with Cemu's Friends window (Tools > Smash 4 friends, or the game's Add Friend button).\n";
+ 			for (auto& e : m_list)
+ 				f << e.code << '\t' << e.name << '\n';
++			// 0252: the recently removed with their last names, so a code added again shows its name at once ("#": builds before 0252
++			// skip these lines, and drop them when they write the file)
++			if (!m_removed.empty())
++			{
++				f << "# Recently removed (Cemu patch 0252): a code added again gets its last name back. Older builds skip these lines.\n";
++				for (auto& r : m_removed)
++					f << "#removed " << r.code << '\t' << r.name << '\n';
++			}
+ 			f.flush();
+ 			if (!f.good())
+ 				return false;
+@@ -590,13 +920,26 @@ namespace Smash4Friends
+ 			}
+ 		}
+ #endif
+-		m_list.push_back({ norm, std::string() });
++		// 0252: a code removed lately comes back with its last name (and, this run, its picture) until a live connection updates them
++		std::string kept;
++		auto rit = std::find_if(m_removed.begin(), m_removed.end(), [&](const Entry& r) { return r.code == norm; });
++		if (rit != m_removed.end())
++		{
++			kept = rit->name;
++			m_removed.erase(rit);
++		}
++		if (auto pit = m_removedPictures.find(norm); pit != m_removedPictures.end())
++		{
++			m_pictures[norm].data = pit->second;
++			m_removedPictures.erase(pit);
++		}
++		m_list.push_back({ norm, kept });
+ 		if (!SaveList())
+ 		{
+ 			why = "couldn't write smash4_friends.txt";
+ 			return false;
+ 		}
+-		Log("added " + Tag(norm));
++		Log("added " + Tag(norm) + (kept.empty() ? std::string() : std::string(" (the name it had before it was removed kept)")));
+ 		m_viewUpdates++;
+ 		return true;
+ 	}
+@@ -609,8 +952,19 @@ namespace Smash4Friends
+ 		auto it = std::find_if(m_list.begin(), m_list.end(), [&](const Entry& e) { return e.code == norm; });
+ 		if (it == m_list.end())
+ 			return false;
++		// 0252: its last name kept among the recently removed (the newest REMOVED_MAX), its picture for this run
++		if (!it->name.empty())
++		{
++			m_removed.erase(std::remove_if(m_removed.begin(), m_removed.end(), [&](const Entry& r) { return r.code == norm; }), m_removed.end());
++			m_removed.push_back(*it);
++			if (m_removed.size() > REMOVED_MAX)
++				m_removed.erase(m_removed.begin(), m_removed.begin() + (m_removed.size() - REMOVED_MAX));
++		}
++		if (auto pit = m_pictures.find(norm); pit != m_pictures.end() && pit->second.data)
++			m_removedPictures[norm] = pit->second.data;
+ 		m_list.erase(it);
+ 		m_pictures.erase(norm);   // 0225
++		m_health.Forget(Tag(norm));
+ 		SaveList();
+ #ifdef SMASH4_IROH
+ 		if (m_net)
+@@ -661,10 +1015,29 @@ namespace Smash4Friends
+ 	void Service::StartLocked()
+ 	{
+ #ifdef SMASH4_IROH
++		// 0252: one Cemu per key on this PC (two endpoints with one id on the relay take each other's connections: both unreachable)
++		if (!m_keyLock)
++			m_keyLock = std::make_unique<KeyLock>(KeyLockPath());
++		const KeyLock::Result lr = m_keyLock->TryLock();
++		if (lr == KeyLock::Result::HeldElsewhere)
++		{
++			if (m_why != KEY_IN_USE_TEXT)
++				Log(std::string(KEY_IN_USE_TEXT) + " (smash4_friend_key.lock is held): this Cemu's friends service waits until it's free");
++			m_why = KEY_IN_USE_TEXT;
++			return;
++		}
++		if (lr == KeyLock::Result::Unavailable && !m_lockWarned)
++		{
++			m_lockWarned = true;
++			Log("smash4_friend_key.lock couldn't be opened (" + m_keyLock->Error() + "): the friends service starts without the one-Cemu check");
++		}
++		if (m_why == KEY_IN_USE_TEXT)
++			Log("smash4_friend_key.lock is free now: starting the friends service");
+ 		uint8_t key[32];
+ 		if (!LoadKey(key))
+ 		{
+ 			m_why = "no Friend Code key";
++			m_keyLock->Unlock();
+ 			return;
+ 		}
+ 		S4fNet* n = s4f_create(key, m_opt.relay.empty() ? nullptr : m_opt.relay.c_str(), m_opt.flags);
+@@ -673,10 +1046,13 @@ namespace Smash4Friends
+ 		{
+ 			m_why = m_opt.relay.empty() ? "couldn't start the friends service" : "couldn't start the friends service (the relay URL " + m_opt.relay + ")";
+ 			Log(m_why);
++			m_keyLock->Unlock();
+ 			return;
+ 		}
+ 		if (m_opt.retryMinMs)
+ 			s4f_set_retry(n, m_opt.retryMinMs, m_opt.retryMaxMs, m_opt.pendingMs);
++		if (!m_opt.dialRelays.empty())
++			s4f_set_dial_relays(n, m_opt.dialRelays.c_str());   // 0252 (the tests)
+ 		for (auto& e : m_list)
+ 			if (s4f_add(n, e.code.c_str()) != S4I_OK)
+ 				Log("couldn't add " + Tag(e.code) + " to the service");
+@@ -689,7 +1065,7 @@ namespace Smash4Friends
+ 		m_net = n;
+ 		m_why.clear();
+ 		Log("the friends service started (" + std::to_string(m_list.size()) + " friend" + (m_list.size() == 1 ? "" : "s") + ", " +
+-			(m_opt.relay.empty() ? std::string("n0's relays") : "the relay " + m_opt.relay) + ")");
++			(m_opt.relay.empty() ? std::string("n0's relays") : "the relay " + RelayHostOfUrl(m_opt.relay)) + ")");   // 0252: its host name only
+ #endif
+ 	}
+ 
+@@ -707,6 +1083,11 @@ namespace Smash4Friends
+ 			m_why = "Friends are off (CEMU_SMASH4_FRIENDS=off).";
+ 			return;
+ 		}
++		if (m_held)
++		{
++			m_why = "Friends: stopped while Cemu restarts (the new Cemu takes your Friend Code)";
++			return;
++		}
+ 		std::error_code ec;
+ 		if (!fs::exists(KeyPath(), ec) && m_opt.makeKey)
+ 		{
+@@ -770,6 +1151,18 @@ namespace Smash4Friends
+ 					f.rttMs = info->rtt_ms;
+ 					f.reason = info->reason;
+ 					f.seconds = info->seconds;
++					// 0252: the last failed dial (its kind, iroh's words, the relay last reached on, discovery's word on them)
++					{
++						auto d = std::make_unique<S4fFriendDetail>();
++						if (s4f_friend_detail(n, i, d.get()) == S4I_OK)
++						{
++							f.dial.reason = d->dial_reason;
++							f.dial.failures = d->dial_failures;
++							f.dial.error = std::string(d->dial_error, strnlen(d->dial_error, sizeof(d->dial_error)));
++							f.dial.relay = std::string(d->relay, strnlen(d->relay, sizeof(d->relay)));
++							f.dial.discovery = std::string(d->discovery, strnlen(d->discovery, sizeof(d->discovery)));
++						}
++					}
+ 					Profile p;
+ 					if (info->profile_len > 0 && DecodeProfile(info->profile, (size_t)info->profile_len, p))
+ 					{
+@@ -842,6 +1235,26 @@ namespace Smash4Friends
+ 				if (st.state == S4F_SVC_FAILED)
+ 					v.why = s4i_error_text(st.error);
+ 			}
++			// 0252: the health (the home relay, the code's hint, the discovery check, a clock sign)
++			S4fHealth h;
++			if (s4f_health((S4fNet*)m_net, &h) == S4I_OK)
++			{
++				v.health.have = true;
++				v.health.relayConnected = h.relay_connected != 0;
++				v.health.relay = std::string(h.home_relay, strnlen(h.home_relay, sizeof(h.home_relay)));
++				v.health.relayError = std::string(h.relay_error, strnlen(h.relay_error, sizeof(h.relay_error)));
++				v.health.relayChanges = h.relay_changes;
++				v.health.discovery = h.discovery;
++				v.health.discoveryDetail = std::string(h.discovery_detail, strnlen(h.discovery_detail, sizeof(h.discovery_detail)));
++				v.health.clockSkewS = h.clock_skew_s;
++				v.health.codeHint = h.code_hint;
++				v.health.checks = h.checks;
++				if (h.updates != m_lastHealthUpdates)
++				{
++					m_lastHealthUpdates = h.updates;
++					m_viewUpdates++;
++				}
++			}
+ 		}
+ #endif
+ 		// what the log keeps: each friend's state changes (the code's first group and the name the friend gave)
+@@ -850,10 +1263,23 @@ namespace Smash4Friends
+ 			for (size_t i = 0; i < v.friends.size(); i++)
+ 				if (i >= m_lastStates.size() || m_lastStates[i] != states[i])
+ 					Log(v.friends[i].tag + " (" + (v.friends[i].name.empty() ? std::string("no name yet") : v.friends[i].name) + "): " +
+-						v.friends[i].Status() + (v.friends[i].reason ? " (reason " + std::to_string(v.friends[i].reason) + ")" : std::string()));
++						v.friends[i].Status() + (v.friends[i].reason ? " (reason " + std::to_string(v.friends[i].reason) + ": " +
++						ReasonText(v.friends[i].reason) + ")" : std::string()));
+ 			m_lastStates = states;
+ 			m_viewUpdates++;
+ 		}
++		// 0252: the health's changes and each offline friend's failed dials (rate-limited: HealthLog)
++		{
++			const uint64_t nowMs = (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++			std::vector<std::string> lines;
++			m_health.NoteService(nowMs, v.svcState, v.health, lines);
++			for (const FriendView& f : v.friends)
++				m_health.NoteFriend(nowMs, f.tag, f.state, f.dial, lines);
++			for (const std::string& l : lines)
++				Log(l);
++			if (!lines.empty())
++				m_viewUpdates++;
++		}
+ 		if (namesChanged)
+ 		{
+ 			SaveList();
+@@ -885,6 +1311,15 @@ namespace Smash4Friends
+ 			Log("the friends service stopped");
+ 		}
+ #endif
++		if (m_keyLock)
++			m_keyLock->Unlock();               // 0252: after the endpoint closed (another Cemu may take the key now)
++		m_health = HealthLog();
++	}
++
++	void Service::Hold(bool on)
++	{
++		std::unique_lock _l(m_mu);
++		m_held = on;
+ 	}
+ 
+ 	// ---- Cemu's instance and the notes ----
+diff --git a/src/Cafe/Smash4/Smash4Friends.h b/src/Cafe/Smash4/Smash4Friends.h
+index 864113b..37fdcc8 100644
+--- a/src/Cafe/Smash4/Smash4Friends.h
++++ b/src/Cafe/Smash4/Smash4Friends.h
+@@ -84,6 +84,88 @@ namespace Smash4Friends
+ 	// the friend states (smash4_iroh.h's S4F_*)
+ 	enum FriendState { FRIEND_OFFLINE = 0, FRIEND_CONNECTING = 1, FRIEND_PENDING = 2, FRIEND_ONLINE = 3 };
+ 
++	// ---- patch 0252: the connection's health in words (smash4_friends.log, the window) ----
++	// a friend's reason (smash4_iroh.h: a close code > 0, an S4I_ERR_* < 0) in words: "the connection timed out (...)"; "" for 0
++	std::string ReasonText(int reason);
++	// n0's relay regions by host name ("use1-1.relay.n0.iroh.link" -> "North America, east"); "" for one that isn't n0's
++	std::string RelayRegion(const std::string& host);
++	// the discovery check's code (smash4_iroh.h's S4F_DISC_*) in a few words ("published", "not found", ...)
++	const char* DiscoveryWord(int disc);
++	// the service's health as the library gives it (s4f_health): host names only, never an address
++	struct HealthView
++	{
++		bool have = false;                  // the service runs (and gave one)
++		bool relayConnected = false;
++		std::string relay;                  // the home relay's host name ("" none yet)
++		std::string relayError;             // its last connection error (iroh's words, addresses taken out)
++		uint32_t relayChanges = 0;
++		int discovery = 0;                  // S4F_DISC_*
++		std::string discoveryDetail;
++		int clockSkewS = 0;                 // > 0: the own record is signed this far ahead of this PC's clock
++		int codeHint = 0;                   // the own Friend Code's relay hint (0 none: n0's relays; 5 one's own)
++		uint32_t checks = 0;
++	};
++	// a friend's last failed dial (s4f_friend_detail)
++	struct DialView
++	{
++		int reason = 0;                     // S4I_ERR_TIMEOUT, _NO_ROUTE, _REFUSED, _TLS, _CONNECT_FAILED (0 none)
++		uint32_t failures = 0;
++		std::string error;                  // iroh's words (addresses and ids taken out)
++		std::string relay;                  // the relay they were last reached on ("" not yet)
++		std::string discovery;              // what n0's discovery says about them ("" not asked)
++	};
++	// What smash4_friends.log keeps of the health: a line when something changes, never a line a second. The service's lines (the
++	// relay reached / changed / lost, no relay yet, the code's hint against the home relay, the discovery check's result, a clock
++	// sign) at each change; a friend's failed dials while they're offline, named by the code's first group: a line when the reason
++	// changes (its kind, or iroh's words with the numbers left out), at most one a friend per FRIEND_MIN_MS (a change within it is
++	// logged once that has passed, with the count of failed dials since); again after the friend was online
++	class HealthLog
++	{
++	public:
++		static constexpr uint64_t FRIEND_MIN_MS = 60000;
++		void NoteService(uint64_t nowMs, int svcState, const HealthView& h, std::vector<std::string>& out);
++		void NoteFriend(uint64_t nowMs, const std::string& tag, int state, const DialView& d, std::vector<std::string>& out);
++		void Forget(const std::string& tag) { m_f.erase(tag); }
++	private:
++		bool m_everConnected = false, m_connected = false, m_noRelayLogged = false, m_hintLogged = false;
++		std::string m_relay, m_relayError;
++		int m_disc = -1, m_skew = 0;
++		struct F
++		{
++			std::string cls;                // the last logged reason (kind + words without numbers)
++			uint64_t at = 0;                // when
++			uint32_t failuresAt = 0;        // the failure count then
++			std::string disc;
++			bool any = false;
++		};
++		std::map<std::string, F> m_f;
++	};
++
++	// ---- patch 0252: one Cemu per Friend Code key on a PC ----
++	// An OS-level lock on smash4_friend_key.lock next to the key (Windows: the file opened with no sharing; elsewhere: flock), taken
++	// before the friends service starts and let go when it stops. The OS lets it go when the process ends, a crash included, so a
++	// lock is never left stale (the file itself stays: it isn't the lock)
++	class KeyLock
++	{
++	public:
++		enum class Result { Locked, HeldElsewhere, Unavailable };
++		explicit KeyLock(std::filesystem::path file) : m_file(std::move(file)) {}
++		~KeyLock() { Unlock(); }
++		KeyLock(const KeyLock&) = delete;
++		KeyLock& operator=(const KeyLock&) = delete;
++		Result TryLock();                   // Locked also when this one holds it already
++		void Unlock();
++		bool Held() const { return m_held; }
++		const std::string& Error() const { return m_error; }   // (Unavailable) why
++	private:
++		std::filesystem::path m_file;
++		intptr_t m_h = -1;
++		bool m_held = false;
++		std::string m_error;
++	};
++	constexpr const char* KEY_IN_USE_TEXT = "another Cemu on this PC is already using your Friend Code; close it";
++	constexpr size_t REMOVED_MAX = 50;     // patch 0252: the recently removed friends' names kept (smash4_friends.txt's #removed lines)
++
+ 	struct FriendView
+ 	{
+ 		std::string code;          // printed form
+@@ -110,6 +192,7 @@ namespace Smash4Friends
+ 		// count of pictures taken from them (it changes when the picture does). Kept while the friend is offline; shown while online
+ 		std::shared_ptr<const std::vector<uint8_t>> picture;
+ 		uint32_t pictureUpdates = 0;
++		DialView dial;                // 0252: the last failed dial (while offline: why)
+ 		std::string Status() const;   // "Online: in a room", "Waiting for them to add your code", ...
+ 	};
+ 
+@@ -125,8 +208,10 @@ namespace Smash4Friends
+ 		uint32_t incoming = 0;     // 0216: players who added this code and aren't in the list (a count only: their names are never taken)
+ 		uint32_t updates = 0;      // changes when anything below changed
+ 		std::vector<FriendView> friends;
++		HealthView health;         // 0252
+ 		std::string StatusLine() const;
+ 		std::string IncomingLine() const;   // 0216: "" (none), else "2 players added your Friend Code: add theirs to see each other"
++		std::string HealthText() const;     // 0252: the home relay, the code's hint, discovery, a clock sign (the window's tooltip)
+ 	};
+ 
+ 	struct Options
+@@ -136,6 +221,7 @@ namespace Smash4Friends
+ 		uint32_t flags = 0;        // smash4_iroh's S4I_FLAG_NO_DISCOVERY (the tests)
+ 		uint32_t retryMinMs = 0, retryMaxMs = 0, pendingMs = 0;   // 0: the library's (5 s / 60 s / 60 s)
+ 		bool makeKey = false;      // 0216: Poll makes the key when there is none (Friends on by default: no window needed first)
++		std::string dialRelays;    // 0252: the tests: the relays every dial also goes through (smash4_iroh's s4f_set_dial_relays; "": the library's)
+ 	};
+ 
+ 	// one player's friends: the files in `folder` and the service
+@@ -161,10 +247,15 @@ namespace Smash4Friends
+ 		// 0216: the online mutual friends as the last View (or Poll) saw them, in the list's order (nn_fp's With Friends list)
+ 		std::vector<FriendView> OnlineFriends();
+ 		void Stop();
++		// patch 0252: held (Cemu restarting itself, 0249): Poll doesn't start the service again until Hold(false)
++		void Hold(bool on);
+ 		// the files
+ 		std::filesystem::path KeyPath() const { return m_folder / "smash4_friend_key.bin"; }
+ 		std::filesystem::path ListPath() const { return m_folder / "smash4_friends.txt"; }
+ 		std::filesystem::path LogPath() const { return m_folder / "smash4_friends.log"; }
++		std::filesystem::path KeyLockPath() const { return m_folder / "smash4_friend_key.lock"; }   // 0252
++		// 0252: the recently removed friends kept with their last names (newest last, at most REMOVED_MAX)
++		std::vector<std::pair<std::string, std::string>> RecentlyRemoved();
+ 
+ 	private:
+ 		struct Entry { std::string code; std::string name; };
+@@ -187,10 +278,17 @@ namespace Smash4Friends
+ 		bool m_pictureSet = false;
+ 		struct Picture { uint32_t updates = 0; std::shared_ptr<const std::vector<uint8_t>> data; };
+ 		std::map<std::string, Picture> m_pictures;      // 0225: by code (fetched again only when the friend's count changes)
+-		uint32_t m_viewUpdates = 0, m_lastSvcUpdates = 0;
++		uint32_t m_viewUpdates = 0, m_lastSvcUpdates = 0, m_lastHealthUpdates = 0;
+ 		std::vector<int> m_lastStates;
+ 		std::vector<FriendView> m_online;   // 0216
+ 		uint32_t m_lastIncoming = 0;
++		// 0252
++		std::vector<Entry> m_removed;                   // the recently removed (smash4_friends.txt's #removed lines)
++		std::map<std::string, std::shared_ptr<const std::vector<uint8_t>>> m_removedPictures;   // their pictures (this run only)
++		std::unique_ptr<KeyLock> m_keyLock;
++		bool m_lockWarned = false;
++		bool m_held = false;               // 0252: Hold
++		HealthLog m_health;
+ 	};
+ 
+ 	// Cemu's instance (Smash4FriendsWindow.cpp makes it with Cemu's settings folder)
+diff --git a/src/Cafe/Smash4/Smash4ModSyncCemu.cpp b/src/Cafe/Smash4/Smash4ModSyncCemu.cpp
+index df6634d..3e52dd8 100644
+--- a/src/Cafe/Smash4/Smash4ModSyncCemu.cpp
++++ b/src/Cafe/Smash4/Smash4ModSyncCemu.cpp
+@@ -5,6 +5,7 @@
+ #include "config/CemuConfig.h"
+ #include "Cemu/Logging/CemuLogging.h"
+ #include "Cafe/Smash4/Smash4NetName.h"
++#include "Cafe/Smash4/Smash4Friends.h"           // patch 0252: the friends service stopped before the restart starts the new Cemu
+ 
+ #include <algorithm>
+ #include <set>
+@@ -418,6 +419,15 @@ namespace Smash4ModSyncCemu
+ 
+ 	bool Relaunch(uint64_t titleId, std::string& why)
+ 	{
++		// patch 0252: this Cemu's friends service stops first (its endpoint closed, its key's lock let go): the new Cemu, started
++		// before this one has closed (and which goes on after 60 s if this one hangs on its way out), never runs a second endpoint
++		// with the same key beside it; held so the window's poll doesn't start it again while this Cemu closes (let go if the start fails)
++		if (Smash4Friends::Service* f = Smash4Friends::Global())
++		{
++			f->Hold(true);
++			f->Stop();
++			LogLine("0252: the friends service stopped before Cemu starts again (the new Cemu takes the Friend Code)");
++		}
+ 		const fs::path exe = ActiveSettings::GetExecutablePath();
+ 		const std::string tid = fmt::format("{:016x}", titleId);
+ #if BOOST_OS_WINDOWS
+@@ -576,6 +586,8 @@ namespace Smash4ModSyncCemu
+ 		{
+ 			if (marker)
+ 				DropBootMarker(ws);
++			if (Smash4Friends::Service* f = Smash4Friends::Global())
++				f->Hold(false);                    // 0252: this Cemu goes on: its friends service starts again at the next poll
+ 			return false;
+ 		}
+ 		if (marker)
+diff --git a/src/gui/wxgui/Smash4FriendsWindow.cpp b/src/gui/wxgui/Smash4FriendsWindow.cpp
+index 8e52554..2f72aae 100644
+--- a/src/gui/wxgui/Smash4FriendsWindow.cpp
++++ b/src/gui/wxgui/Smash4FriendsWindow.cpp
+@@ -269,6 +269,8 @@ void Smash4FriendsWindow::Reload(bool force)
+ 	if (const std::string incoming = v.IncomingLine(); !incoming.empty())
+ 		line += "\n" + incoming;
+ 	m_status->SetLabel(wxString::FromUTF8(line));
++	// patch 0252: the home relay, the code's relay hint, the discovery check and a clock sign, by host name (never an address)
++	m_status->SetToolTip(wxString::FromUTF8(v.HealthText()));
+ 	m_remove->Enable(m_list->GetSelectedItemCount() > 0);
+ 	CheckTyped();
+ 	Layout();

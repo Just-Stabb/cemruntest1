@@ -1,0 +1,1401 @@
+diff --git a/src/Cafe/CMakeLists.txt b/src/Cafe/CMakeLists.txt
+index c942b096..d69c2df8 100644
+--- a/src/Cafe/CMakeLists.txt
++++ b/src/Cafe/CMakeLists.txt
+@@ -39,6 +39,8 @@ add_library(CemuCafe
+   Smash4/Smash4PeerGone.inl
+   Smash4/Smash4RoomCheck.inl
+   Smash4/Smash4RoomN.inl
++  Smash4/Smash4NetPads.h
++  Smash4/Smash4NetPads.inl
+   Smash4/Smash4CpuMode.h
+   Smash4/Smash4Net.cpp
+   Smash4/Smash4Net.h
+diff --git a/src/Cafe/CafeSystem.cpp b/src/Cafe/CafeSystem.cpp
+index f34ffd1a..c4e306d7 100644
+--- a/src/Cafe/CafeSystem.cpp
++++ b/src/Cafe/CafeSystem.cpp
+@@ -454,35 +454,86 @@ void cemu_initForGame()
+ 	{
+ 		// patch 0155: one controller per PC: the netplay stand-in's controller (a Wii U Pro Controller with no device, not saved) when the
+ 		// probe wants one on a KPAD channel Cemu has none on (the game only reads a channel it was told is connected)
+-		auto& im = InputManager::instance();
+-		bool wpadHave[InputManager::kMaxWPADControllers], playerHave[InputManager::kMaxController];
+-		for (size_t i = 0; i < InputManager::kMaxWPADControllers; i++)
+-			wpadHave[i] = im.get_wpad_controller(i) != nullptr;
+-		for (size_t i = 0; i < InputManager::kMaxController; i++)
+-			playerHave[i] = im.get_controller(i) != nullptr;
+ 		// patch 0220: a room of 3 - 4 players: one per other player (Controllers 2 - N), asked again after each one made
+-		for (int k = 0; k < Smash4Probe::VirtualStandinCount(); k++)
++		// patch 0239: in netplay every controller but this PC's own set aside for the session (its file untouched), the stand-ins always
++		// the virtual ones, none of them saved (Smash4NetPads.h; the probe decides and says what was done). Normal play's With Friends
++		// room (0215's preset, the role decided in the game): set aside only while this PC is in a room (the probe's room link thread,
++		// through the same adapter: NetPadsSetHost), every controller as set otherwise
++		static struct CemuPadsHost : Smash4NetPads::Host
+ 		{
+-			size_t player = 0;
+-			std::string why;
+-			const int ch = Smash4Probe::VirtualStandinWanted(wpadHave, InputManager::kMaxWPADControllers, playerHave, InputManager::kMaxController,
+-				player, why);
+-			bool made = false;
+-			if (ch >= 0)
++			InputManager& im = InputManager::instance();
++			size_t Controllers() const override { return InputManager::kMaxController; }
++			size_t Wpads() const override { return InputManager::kMaxWPADControllers; }
++			Smash4NetPads::Slot Get(size_t i) override
+ 			{
+-				const auto c = im.set_controller(player, EmulatedController::Type::Pro);
+-				const auto w = c ? im.get_wpad_controller((size_t)ch) : nullptr;
+-				made = c && w && static_cast<EmulatedController*>(w.get()) == c.get();
++				Smash4NetPads::Slot s;
++				s.hold = im.session_hold(i);
++				s.gameProfile = im.is_gameprofile_set(i);
++				const auto c = im.get_controller(i);
++				if (!c)
++					return s;
++				s.set = true;
++				s.device = !c->get_controllers().empty();
++				switch (c->type())
++				{
++				case EmulatedController::Type::VPAD: s.type = Smash4NetPads::T_GAMEPAD; break;
++				case EmulatedController::Type::Pro: s.type = Smash4NetPads::T_PRO; break;
++				case EmulatedController::Type::Classic: s.type = Smash4NetPads::T_CLASSIC; break;
++				case EmulatedController::Type::Wiimote: s.type = Smash4NetPads::T_WIIMOTE; break;
++				default: break;
++				}
++				if (s.type == Smash4NetPads::T_GAMEPAD)
++				{
++					for (size_t k = 0; k < InputManager::kMaxVPADControllers && s.channel < 0; k++)
++						if (const auto v = im.get_vpad_controller(k); v && static_cast<EmulatedController*>(v.get()) == c.get())
++							s.channel = (int)k;
++				}
++				else
++				{
++					for (size_t k = 0; k < InputManager::kMaxWPADControllers && s.channel < 0; k++)
++						if (const auto w = im.get_wpad_controller(k); w && static_cast<EmulatedController*>(w.get()) == c.get())
++							s.channel = (int)k;
++				}
++				return s;
++			}
++			bool WpadHas(size_t ch) override { return im.get_wpad_controller(ch) != nullptr; }
++			bool SetAside(size_t i) override { return im.set_aside_controller(i); }
++			bool Reseat(size_t i) override
++			{
++				const auto c = im.delete_controller(i, false);
++				if (!c)
++					return false;
++				im.set_controller(c);
++				return true;
++			}
++			bool MakeStandin(size_t i, size_t ch) override
++			{
++				const auto c = im.set_controller(i, EmulatedController::Type::Pro);
++				const auto w = c ? im.get_wpad_controller(ch) : nullptr;
++				const bool made = c && w && static_cast<EmulatedController*>(w.get()) == c.get();
+ 				if (c && !made)
+-					im.delete_controller(player);
++					im.delete_controller(i, false);
++				return made;
+ 			}
+-			Smash4Probe::OnVirtualStandin(ch, player, made, why);
+-			if (ch < 0 || !made)
+-				break;
+-			wpadHave[ch] = true;
+-			if (player < InputManager::kMaxController)
+-				playerHave[player] = true;
+-		}
++			void SetHold(size_t i, uint8_t h) override { im.set_session_hold(i, h); }
++			std::string EndHolds() override { return im.end_session_holds(); }
++			bool Restore(size_t i) override { return im.restore_set_aside(i); }
++			bool RemoveStandin(size_t i) override
++			{
++				if (im.session_hold(i) != Smash4NetPads::HOLD_STANDIN || !im.delete_controller(i, false))
++					return false;
++				im.set_session_hold(i, Smash4NetPads::HOLD_NONE);
++				return true;
++			}
++		} host;
++		Smash4Probe::NetPadsSetHost(&host);
++		const Smash4NetPads::StartResult r = Smash4NetPads::Start(host, Smash4Probe::NetPadsOptions(),
++			[](const bool* wpadHave, size_t wpadCount, const bool* playerHave, size_t playerCount, size_t& player, std::string& why) {
++				return Smash4Probe::VirtualStandinWanted(wpadHave, wpadCount, playerHave, playerCount, player, why);
++			},
++			[](int ch, size_t player, bool made, const std::string& why) { Smash4Probe::OnVirtualStandin(ch, player, made, why); },
++			Smash4Probe::VirtualStandinCount());
++		Smash4Probe::OnNetPads(r);
+ 	}
+ 	// print audio log
+ 	IAudioAPI::PrintLogging();
+@@ -1132,6 +1183,12 @@ namespace CafeSystem
+ 		if(!sSystemRunning)
+ 			return;
+ 		Smash4Probe::OnTitleShutdown(); // patch 0200: before the scheduler ends and the title's memory goes
++		{
++			// patch 0239: the netplay session's controllers put back (the stand-ins out, the set-aside controllers back; no file written)
++			const std::string padsBack = InputManager::instance().end_session_holds();
++			if (!padsBack.empty())
++				cemuLog_log(LogType::Force, "[net] 0239: the game closed: {}", padsBack);
++		}
+ 		coreinit::OSSchedulerEnd();
+ 		Latte_Stop();
+ 		// reset Cafe OS userspace modules
+diff --git a/src/Cafe/Smash4/Smash4Net.cpp b/src/Cafe/Smash4/Smash4Net.cpp
+index 22b80d66..6cace4d5 100644
+--- a/src/Cafe/Smash4/Smash4Net.cpp
++++ b/src/Cafe/Smash4/Smash4Net.cpp
+@@ -1,5 +1,6 @@
+ // Smash 4 rollback netplay over GekkoNet (patch 0120, phase 3 stage 1): see Smash4Net.h and docs/rollback-phase3.md
+ #include "Cafe/Smash4/Smash4Net.h"
++#include "Cafe/Smash4/Smash4NetPads.h"                  // 0239: the room check's controllers words
+ #include "gekkonet.h"
+ #ifdef SMASH4_IROH
+ #include "smash4_iroh.h"                               // 0162: tools/iroh_spike's C API (the Rust staticlib)
+@@ -1374,6 +1375,41 @@ namespace Smash4Net
+ 				logs.push_back("the settings: " + w);
+ 			}
+ 		}
++		// 6. 0239: the controllers the game reads on each PC (ctl: aside / keep / off; ctl_own: this PC's own controller's kind; ctl_extra:
++		// the user's other controllers in play, "none" when set aside), each key only when both PCs sent it (an older 'V' has none)
++		if (both("ctl_own"))
++		{
++			auto own = [&](const std::string& v, bool here) {
++				if (v == "pro")
++					return;
++				if (v == "none")
++					lines.push_back(std::string(here ? "This PC's Cemu has" : "The other player's Cemu has") + " no controller set: set Controller 1 "
++						"to Wii U Pro Controller in Cemu's input settings" + (here ? "" : " on that PC") + ".");
++				else
++					lines.push_back(std::string(here ? "Your controller is a " : "The other player's controller is a ") +
++						Smash4NetPads::TypeWords(Smash4NetPads::TypeOfKey(v)) + ", but every PC plays " + (here ? "you" : "them") + " on a Wii U Pro "
++						"Controller stand-in: set Controller 1 to Wii U Pro Controller in Cemu's input settings" + (here ? "" : " on that PC") + ".");
++				logs.push_back(std::string("the own controller ") + (here ? "here: " : "there: ") + v);
++			};
++			own(va("ctl_own"), true);
++			own(vb("ctl_own"), false);
++		}
++		if (both("ctl_extra"))
++		{
++			if (differ("ctl_extra"))
++			{
++				lines.push_back("The two PCs' controllers differ: other controllers in play here: " + Smash4NetPads::ExtraWords(va("ctl_extra")) +
++					"; there: " + Smash4NetPads::ExtraWords(vb("ctl_extra")) + " (only Controller 1 plays in netplay: take "
++					"CEMU_SMASH4_NET_EXTRA_PADS=keep out, or set the other controllers to Disabled).");
++				logs.push_back("the other controllers in play: here " + va("ctl_extra") + " (" + va("ctl") + "), there " + vb("ctl_extra") + " (" +
++					vb("ctl") + ")");
++			}
++			else if (va("ctl_extra") != "none")
++				logs.push_back("the other controllers in play (information: the same on both PCs): " + va("ctl_extra"));
++		}
++		for (const char* k : { "ctl", "~ctl_aside", "~ctl_standins" })
++			if (differ(k))
++				logs.push_back(std::string(k[0] == '~' ? k + 1 : k) + " (information): here " + va(k) + ", there " + vb(k));
+ 		for (size_t i = 0; i < lines.size(); i++)
+ 			r.screen += (i ? "\n" : "") + lines[i];
+ 		for (size_t i = 0; i < logs.size(); i++)
+diff --git a/src/Cafe/Smash4/Smash4NetPads.h b/src/Cafe/Smash4/Smash4NetPads.h
+new file mode 100644
+index 00000000..b87891cd
+--- /dev/null
++++ b/src/Cafe/Smash4/Smash4NetPads.h
+@@ -0,0 +1,499 @@
++#pragma once
++// Smash 4 (patch 0239): the controllers Cemu presents to the game in netplay (the user: "If a player has any controllers in Cemu marked
++// as not disabled, the match desyncs due to differing controls. Even when the controllers are disabled, the next time the emulator is
++// open they're re-enabled").
++//
++// What was read (29f2f1f + 0101 - 0238):
++//  - Cemu's InputManager puts each controller on a pad by its kind, in the order it was set (load(): Controller 1 - 8): a Wii U GamePad
++//    on the next free VPAD channel, every other kind (Pro, Classic, Wii Remote) on the next free KPAD channel. So "Controller 2" is kpad1
++//    only when Controllers 1 and 2 are both WPAD kinds.
++//  - 0155 / 0220's stand-ins (CafeSystem.cpp, Smash4Probe::VirtualStandinWanted): a Wii U Pro Controller with no device on each stand-in
++//    channel (KPAD 1 - (N - 1)) that has no controller; a channel that has one keeps it ("the two-controller way"), whatever it is.
++//  - In a battle session 0127's virtual reads give each port's pad its port's record; every other pad is a GamePad at rest (VPAD) or no
++//    controller (KPAD). Outside the battle sessions (menus, the character select, the room's waiting stage, the results) every pad is
++//    live: Cemu's own reads, on this PC only.
++//  - CEMU_SMASH4_NET_LOCAL_PAD=auto picks the first pad the game read as connected, the GamePad first: a GamePad set as any Controller
++//    makes it this PC's pad, while the room puts this PC's fighter on Controller 1's (kpad0, the pad index 2).
++//  - Cemu's input window saves every controller present when it closes (InputManager::save()), the virtual stand-ins too; a "Disabled"
++//    pick on a page deletes that Controller's file and its live controller (a stand-in mid-session).
++// 0239's rule (in netplay: host / join with CEMU_SMASH4_NET_PADS=remap, the With Friends room included; CEMU_SMASH4_NET_EXTRA_PADS=keep
++// opts out):
++//  - this PC's own controller: Controller 1 (CEMU_SMASH4_NET_LOCAL_PAD's pad when it names one); when Controller 1 isn't set, or is a Wii U
++//    Pro Controller with no device (an earlier build's saved stand-in), the first Controller set with a device (said in the log and on screen);
++//  - every other controller set in Cemu is set aside for the session: out of InputManager, its profile file untouched, back when the game
++//    closes (InputManager::end_session_holds);
++//  - the stand-ins always the virtual Wii U Pro Controllers on KPAD 1 - (N - 1), as Controllers nobody set (not those set aside, not
++//    Controller 1, while enough others are free);
++//  - InputManager::save() never writes a held Controller (a stand-in, one set aside, any other but this PC's own in netplay), the input
++//    window shows those pages as not editable, and a held Controller's file is never deleted;
++//  - a Wii U Pro Controller with no device found in the user's settings at the start (an earlier build saved the stand-in): logged, with
++//    how to disable it once; never deleted.
++// When (Options::atRoom): a run whose netplay starts at the game's start (a bat's CEMU_SMASH4_NET=host / join, F6's
++// CEMU_SMASH4_NET_FRIENDS_ROLE) sets the others aside at the start (Start). Normal play (0215's preset, the With Friends room with the role
++// decided in the game: 0216) can be single-player all run, so its start keeps every controller the user set (only the stand-ins made, on
++// the free channels, never saved: 0238's start but the saving) and the rule runs while this PC is in a With Friends room: RoomBegin when it
++// creates or joins one (the room link's pump thread, at the menus), RoomEnd when it is out of the room again (not mid-match): every
++// controller back on its channel as set, the stand-ins the room made taken out.
++// Header-only (CafeSystem.cpp, InputManager, the probe and the tests); no game memory, nothing in a battle frame.
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <string>
++#include <vector>
++
++namespace Smash4NetPads
++{
++	constexpr size_t MAX_CONTROLLERS = 8;             // InputManager::kMaxController
++	enum : uint8_t { T_NONE = 0, T_GAMEPAD = 1, T_PRO = 2, T_CLASSIC = 3, T_WIIMOTE = 4 };
++	enum : uint8_t { PAD_NONE = 0, PAD_VPAD = 1, PAD_KPAD = 2 };   // (Smash4Net::PAD_VPAD / PAD_KPAD's values)
++
++	inline const char* TypeWords(uint8_t t)
++	{
++		return t == T_GAMEPAD ? "Wii U GamePad" : t == T_PRO ? "Wii U Pro Controller" : t == T_CLASSIC ? "Classic Controller" : t == T_WIIMOTE ?
++			"Wii Remote" : "no controller";
++	}
++	inline const char* TypeKey(uint8_t t)
++	{
++		return t == T_GAMEPAD ? "gamepad" : t == T_PRO ? "pro" : t == T_CLASSIC ? "classic" : t == T_WIIMOTE ? "wiimote" : "none";
++	}
++	inline uint8_t TypeOfKey(const std::string& k)
++	{
++		return k == "gamepad" ? T_GAMEPAD : k == "pro" ? T_PRO : k == "classic" ? T_CLASSIC : k == "wiimote" ? T_WIIMOTE : T_NONE;
++	}
++
++	// what holds a Controller (its page in Cemu's input window) for the session
++	enum Hold : uint8_t
++	{
++		HOLD_NONE = 0,
++		HOLD_STANDIN = 1,                             // a virtual stand-in (0155 / 0220): never saved, taken out when the game closes
++		HOLD_ASIDE = 2,                               // the user's controller set aside for the session: its file untouched, back at the end
++		HOLD_RESERVED = 3,                            // in netplay, a Controller nobody set: not set mid-session (only this PC's own plays)
++	};
++	inline bool SaveAllowed(uint8_t h) { return h == HOLD_NONE; }
++	inline bool ProfileDeleteAllowed(uint8_t h) { return h == HOLD_NONE; }
++	inline bool PageEditable(uint8_t h) { return h == HOLD_NONE; }
++	inline const char* HoldWords(uint8_t h)
++	{
++		return h == HOLD_STANDIN ? "Netplay: another player's stand-in (a Wii U Pro Controller with no device). Never saved; it goes when "
++			"the game closes." : h == HOLD_ASIDE ? "Netplay: set aside (only your own controller plays). Your settings for it are kept; it "
++			"comes back when you leave the With Friends room, or when the game closes." : h == HOLD_RESERVED ? "Netplay: only your own "
++			"controller plays. Set other controllers after you leave the With Friends room, or after the game closes." : "";
++	}
++	// InputManager's per-Controller holds (read by its save / delete and the input window; set by the session's start and end)
++	class Holds
++	{
++	public:
++		uint8_t Get(size_t i) const { return i < MAX_CONTROLLERS ? m_h[i].load() : (uint8_t)HOLD_NONE; }
++		void Set(size_t i, uint8_t h) { if (i < MAX_CONTROLLERS) m_h[i].store(h); }
++		void Clear() { for (auto& h : m_h) h.store(HOLD_NONE); }
++		bool Any() const { for (auto& h : m_h) if (h.load() != HOLD_NONE) return true; return false; }
++	private:
++		std::array<std::atomic<uint8_t>, MAX_CONTROLLERS> m_h{};
++	};
++
++	// a Controller as Cemu has it at the start
++	struct Slot
++	{
++		bool set = false;                             // Cemu has a controller as Controller i + 1
++		uint8_t type = T_NONE;
++		bool device = false;                          // at least one device (keyboard, gamepad, ...) assigned
++		int channel = -1;                             // its pad's channel (a GamePad's VPAD, the others' KPAD); -1 not on one
++		bool gameProfile = false;                     // set by the game profile
++		uint8_t hold = HOLD_NONE;
++	};
++	inline uint8_t PadKind(const Slot& s) { return !s.set || s.channel < 0 ? PAD_NONE : s.type == T_GAMEPAD ? PAD_VPAD : PAD_KPAD; }
++	inline std::string PadName(uint8_t kind, int channel)
++	{
++		return kind == PAD_VPAD ? "vpad" + std::to_string(channel) : kind == PAD_KPAD ? "kpad" + std::to_string(channel) : std::string("none");
++	}
++	inline std::string SlotWords(size_t i, const Slot& s)
++	{
++		std::string t = "Controller " + std::to_string(i + 1) + " (" + TypeWords(s.type);
++		if (s.set && !s.device)
++			t += " with no device";
++		return t + ")";
++	}
++	inline bool OldStandin(const Slot& s) { return s.set && s.type == T_PRO && !s.device; }
++
++	enum Mode : uint8_t { MODE_OFF = 0, MODE_ASIDE = 1, MODE_KEEP = 2 };
++	inline const char* ModeKey(uint8_t m) { return m == MODE_ASIDE ? "aside" : m == MODE_KEEP ? "keep" : "off"; }
++	struct Options
++	{
++		uint8_t mode = MODE_OFF;
++		std::string modeWhy;                          // why that mode (not netplay, the opt-out, VIRTUAL_PAD=off ...)
++		bool atRoom = false;                          // MODE_ASIDE only while in a With Friends room (RoomBegin / RoomEnd), not at the start
++		bool localAuto = true;                        // CEMU_SMASH4_NET_LOCAL_PAD auto (else localKind / localChannel; PAD_NONE: none)
++		uint8_t localKind = PAD_NONE;
++		int localChannel = 0;
++	};
++	struct Plan
++	{
++		uint8_t mode = MODE_OFF;
++		int local = -1;                               // the Controller kept as this PC's own (-1: none)
++		std::string localHow;
++		std::vector<int> aside;                       // the Controllers set aside (MODE_ASIDE)
++		std::vector<int> oldStandins;                 // Wii U Pro Controllers with no device in the user's settings (any mode)
++		bool reseat = false;                          // the own WPAD controller isn't on kpad0: put on the first free KPAD channel after
++	};
++
++	// the decision on the Controllers as set (slots[i]: Controller i + 1)
++	inline Plan Decide(const Slot* slots, size_t n, const Options& o)
++	{
++		Plan p;
++		p.mode = o.mode;
++		for (size_t i = 0; i < n; i++)
++			if (OldStandin(slots[i]))
++				p.oldStandins.push_back((int)i);
++		if (o.mode == MODE_OFF)
++			return p;
++		if (!o.localAuto)
++		{
++			if (o.localKind == PAD_NONE)
++				p.localHow = "CEMU_SMASH4_NET_LOCAL_PAD=none: no controller of this PC plays";
++			else
++			{
++				for (size_t i = 0; i < n && p.local < 0; i++)
++					if (PadKind(slots[i]) == o.localKind && slots[i].channel == o.localChannel)
++						p.local = (int)i;
++				p.localHow = "CEMU_SMASH4_NET_LOCAL_PAD=" + PadName(o.localKind, o.localChannel) + (p.local < 0 ? ": no controller is on it" : "");
++			}
++		}
++		else
++		{
++			for (size_t i = 0; i < n && p.local < 0; i++)
++				if (slots[i].set && slots[i].device)
++					p.local = (int)i;
++			if (p.local == 0)
++				p.localHow = "Controller 1";
++			else if (p.local > 0)
++				p.localHow = std::string(slots[0].set ? "Controller 1 has no device" : "Controller 1 isn't set") + ": the first Controller set with a device";
++			else
++			{
++				for (size_t i = 0; i < n && p.local < 0; i++)
++					if (slots[i].set)
++						p.local = (int)i;
++				p.localHow = p.local < 0 ? "no controller is set in Cemu's input settings" : "no Controller has a device: the first one set";
++			}
++		}
++		if (o.mode == MODE_ASIDE)
++			for (size_t i = 0; i < n; i++)
++				if (slots[i].set && (int)i != p.local)
++					p.aside.push_back((int)i);
++		p.reseat = o.mode == MODE_ASIDE && o.localAuto && p.local >= 0 && slots[p.local].type != T_GAMEPAD && slots[p.local].channel != 0;
++		return p;
++	}
++
++	// which Controller indices a stand-in may be made as (taken[i]: not): those set now, and (while enough others are free) those set
++	// aside and Controller 1 (Cemu's hotkeys read Controller 1)
++	inline std::vector<bool> StandinTaken(const Slot* now, size_t n, const Plan& p, size_t needed)
++	{
++		std::vector<bool> taken(n, false);
++		size_t freeStrict = 0;
++		for (size_t i = 0; i < n; i++)
++		{
++			const bool aside = std::find(p.aside.begin(), p.aside.end(), (int)i) != p.aside.end();
++			taken[i] = now[i].set;
++			if (!now[i].set && !aside && i != 0)
++				freeStrict++;
++		}
++		if (freeStrict >= needed)
++			for (size_t i = 0; i < n; i++)
++				if (std::find(p.aside.begin(), p.aside.end(), (int)i) != p.aside.end() || i == 0)
++					taken[i] = true;
++		return taken;
++	}
++
++	// what the start did (the probe logs it, shows it, and sends its summary in the room check 'V')
++	struct StartResult
++	{
++		Options opt;
++		Plan plan;
++		std::vector<Slot> before;                     // the Controllers as the user set them (after the previous session's were put back)
++		std::vector<Slot> after;                      // as the game gets them
++		std::vector<int> standins;                    // the Controllers made as stand-ins
++		std::vector<int> standinChannels;             // their KPAD channels
++		std::vector<int> asideFailed;                 // set aside asked, not done
++		bool reseated = false;
++		uint8_t ownKind = PAD_NONE;                   // this PC's own controller's pad after the start
++		int ownChannel = 0;
++		uint8_t ownType = T_NONE;
++		std::string ended;                            // what the previous session's end put back (a second game start in one Cemu run)
++		bool deferred = false;                        // the start of an atRoom run: nothing set aside yet (roomPlan: what a room will do)
++		bool room = false;                            // RoomBegin's (a With Friends room entered)
++		Plan roomPlan;                                // (deferred) the plan a room entered now would follow
++		int standinCount = 0;                         // the stand-ins wanted (VirtualStandinCount)
++	};
++	// what RoomEnd did
++	struct EndResult
++	{
++		std::vector<int> removed;                     // the stand-ins the room made, taken out
++		std::vector<int> back;                        // the controllers put back (set aside, and this PC's own when the room moved it)
++		std::vector<int> failed;                      // asked back, not put back (a Controller set there meanwhile)
++	};
++
++	// what the start needs of Cemu's InputManager (CafeSystem.cpp's adapter, the tests' model)
++	struct Host
++	{
++		virtual ~Host() = default;
++		virtual size_t Controllers() const = 0;       // kMaxController
++		virtual size_t Wpads() const = 0;             // kMaxWPADControllers
++		virtual Slot Get(size_t i) = 0;
++		virtual bool WpadHas(size_t ch) = 0;
++		virtual bool SetAside(size_t i) = 0;          // out of the live set, kept for the end; its file untouched
++		virtual bool Reseat(size_t i) = 0;            // taken out and put back on the first free channel of its kind
++		virtual bool MakeStandin(size_t i, size_t ch) = 0;   // a Pro Controller with no device as Controller i + 1; true when it landed on kpad ch
++		virtual void SetHold(size_t i, uint8_t h) = 0;
++		virtual bool Restore(size_t i) = 0;           // a controller SetAside kept put back (the first free channel of its kind), its hold cleared
++		virtual bool RemoveStandin(size_t i) = 0;     // a stand-in taken out (only a HOLD_STANDIN Controller), its hold cleared
++		virtual std::string EndHolds() = 0;           // the previous session's stand-ins out, its set-aside controllers back, the holds cleared
++	};
++	// the probe's stand-in decision (0155 / 0220) and its note of what was done
++	using WantedFn = std::function<int(const bool* wpadHave, size_t wpadCount, const bool* playerHave, size_t playerCount, size_t& playerIndex,
++		std::string& why)>;
++	using MadeFn = std::function<void(int channel, size_t playerIndex, bool made, const std::string& why)>;
++
++	inline StartResult Start(Host& h, const Options& o, const WantedFn& wanted, const MadeFn& made, int standinCount)
++	{
++		StartResult r;
++		r.opt = o;
++		r.standinCount = standinCount;
++		r.ended = h.EndHolds();
++		const size_t n = (std::min)(h.Controllers(), MAX_CONTROLLERS), nw = h.Wpads();
++		for (size_t i = 0; i < n; i++)
++			r.before.push_back(h.Get(i));
++		r.deferred = o.mode == MODE_ASIDE && o.atRoom;
++		if (r.deferred)
++		{
++			// normal play: the user's controllers as set (a single-player run plays them all); the room's rule at RoomBegin
++			r.roomPlan = Decide(r.before.data(), n, o);
++			Options keep = o;
++			keep.mode = MODE_KEEP;
++			r.plan = Decide(r.before.data(), n, keep);
++		}
++		else
++			r.plan = Decide(r.before.data(), n, o);
++		const Plan& p = r.plan;
++		if (p.mode == MODE_ASIDE)
++		{
++			for (int i : p.aside)
++				if (!h.SetAside((size_t)i))
++					r.asideFailed.push_back(i);
++			for (size_t i = 0; i < n; i++)
++				if ((int)i != p.local && !r.before[i].set)
++					h.SetHold(i, HOLD_RESERVED);
++			if (p.reseat)
++				r.reseated = h.Reseat((size_t)p.local);
++		}
++		// the stand-ins (0155 / 0220's decision, asked again after each one made)
++		std::vector<Slot> now;
++		for (size_t i = 0; i < n; i++)
++			now.push_back(h.Get(i));
++		const std::vector<bool> taken = StandinTaken(now.data(), n, p, (size_t)(std::max)(standinCount, 0));
++		std::unique_ptr<bool[]> wpadHave(new bool[nw ? nw : 1]()), playerHave(new bool[n ? n : 1]());
++		for (size_t c = 0; c < nw; c++)
++			wpadHave[c] = h.WpadHas(c);
++		for (size_t i = 0; i < n; i++)
++			playerHave[i] = taken[i];
++		for (int k = 0; k < standinCount; k++)
++		{
++			size_t player = 0;
++			std::string why;
++			const int ch = wanted ? wanted(wpadHave.get(), nw, playerHave.get(), n, player, why) : -1;
++			bool ok = false;
++			if (ch >= 0 && player < n)
++				ok = h.MakeStandin(player, (size_t)ch);
++			if (made)
++				made(ch, player, ok, why);
++			if (ch < 0 || !ok)
++				break;
++			h.SetHold(player, HOLD_STANDIN);
++			r.standins.push_back((int)player);
++			r.standinChannels.push_back(ch);
++			if ((size_t)ch < nw)
++				wpadHave[ch] = true;
++			playerHave[player] = true;
++		}
++		for (size_t i = 0; i < n; i++)
++			r.after.push_back(h.Get(i));
++		if (p.local >= 0 && (size_t)p.local < n && r.after[p.local].set)
++		{
++			r.ownKind = PadKind(r.after[p.local]);
++			r.ownChannel = r.after[p.local].channel;
++			r.ownType = r.after[p.local].type;
++		}
++		return r;
++	}
++
++	// a With Friends room entered (an atRoom run, o.mode MODE_ASIDE): the start's rule now, over the controllers as they are (the start's
++	// stand-ins kept where they are, not the user's): every controller of the user's but this PC's own set aside, this PC's own moved to
++	// kpad0 when it isn't there, the stand-ins the room needs made on the channels that freed
++	inline StartResult RoomBegin(Host& h, const Options& o, const WantedFn& wanted, const MadeFn& made, int standinCount)
++	{
++		StartResult r;
++		r.opt = o;
++		r.room = true;
++		r.standinCount = standinCount;
++		const size_t n = (std::min)(h.Controllers(), MAX_CONTROLLERS), nw = h.Wpads();
++		std::vector<Slot> user;
++		int present = 0;                              // the stand-ins there already (the start's)
++		for (size_t i = 0; i < n; i++)
++		{
++			r.before.push_back(h.Get(i));
++			Slot u = r.before.back();
++			if (u.hold == HOLD_STANDIN)
++			{
++				u = Slot();
++				u.hold = HOLD_STANDIN;
++				present++;
++			}
++			user.push_back(u);
++		}
++		r.plan = Decide(user.data(), n, o);
++		const Plan& p = r.plan;
++		if (p.mode == MODE_ASIDE)
++		{
++			for (int i : p.aside)
++				if (!h.SetAside((size_t)i))
++					r.asideFailed.push_back(i);
++			for (size_t i = 0; i < n; i++)
++				if ((int)i != p.local && !user[i].set && user[i].hold == HOLD_NONE)
++					h.SetHold(i, HOLD_RESERVED);
++			if (p.reseat)
++				r.reseated = h.Reseat((size_t)p.local);
++		}
++		std::vector<Slot> now;
++		for (size_t i = 0; i < n; i++)
++			now.push_back(h.Get(i));
++		const std::vector<bool> taken = StandinTaken(now.data(), n, p, (size_t)(std::max)(standinCount - present, 0));
++		std::unique_ptr<bool[]> wpadHave(new bool[nw ? nw : 1]()), playerHave(new bool[n ? n : 1]());
++		for (size_t c = 0; c < nw; c++)
++			wpadHave[c] = h.WpadHas(c);
++		for (size_t i = 0; i < n; i++)
++			playerHave[i] = taken[i];
++		for (int k = present; k < standinCount; k++)
++		{
++			size_t player = 0;
++			std::string why;
++			const int ch = wanted ? wanted(wpadHave.get(), nw, playerHave.get(), n, player, why) : -1;
++			bool ok = false;
++			if (ch >= 0 && player < n)
++				ok = h.MakeStandin(player, (size_t)ch);
++			if (made)
++				made(ch, player, ok, why);
++			if (ch < 0 || !ok)
++				break;
++			h.SetHold(player, HOLD_STANDIN);
++			r.standins.push_back((int)player);
++			r.standinChannels.push_back(ch);
++			if ((size_t)ch < nw)
++				wpadHave[ch] = true;
++			playerHave[player] = true;
++		}
++		for (size_t i = 0; i < n; i++)
++			r.after.push_back(h.Get(i));
++		if (p.local >= 0 && (size_t)p.local < n && r.after[p.local].set)
++		{
++			r.ownKind = PadKind(r.after[p.local]);
++			r.ownChannel = r.after[p.local].channel;
++			r.ownType = r.after[p.local].type;
++		}
++		return r;
++	}
++
++	// out of the room again (RoomBegin's result b): the stand-ins it made out, then every controller it set aside (and this PC's own, when
++	// it moved it) taken out and put back in the Controllers' order, as Cemu's load sets them: each on the channel it had before the room
++	// (the start's stand-ins stay where they are); the Controllers it reserved free again
++	inline EndResult RoomEnd(Host& h, const StartResult& b)
++	{
++		EndResult e;
++		const size_t n = (std::min)(h.Controllers(), MAX_CONTROLLERS);
++		for (int i : b.standins)
++			if (h.RemoveStandin((size_t)i))
++				e.removed.push_back(i);
++		std::vector<int> back;
++		for (int i : b.plan.aside)
++			if (std::find(b.asideFailed.begin(), b.asideFailed.end(), i) == b.asideFailed.end())
++				back.push_back(i);
++		if (b.reseated && b.plan.local >= 0 && h.SetAside((size_t)b.plan.local))
++			back.push_back(b.plan.local);
++		std::sort(back.begin(), back.end());
++		for (int i : back)
++			(h.Restore((size_t)i) ? e.back : e.failed).push_back(i);
++		for (size_t i = 0; i < n; i++)
++			if (h.Get(i).hold == HOLD_RESERVED)
++				h.SetHold(i, HOLD_NONE);
++		return e;
++	}
++
++	// "Controller 2 (Wii U Pro Controller) and Controller 3 (Wii U GamePad)"
++	inline std::string ListWords(const std::vector<int>& idx, const std::vector<Slot>& slots)
++	{
++		std::string t;
++		for (size_t k = 0; k < idx.size(); k++)
++		{
++			const int i = idx[k];
++			t += (k == 0 ? "" : k + 1 == idx.size() ? " and " : ", ") + SlotWords((size_t)i, i >= 0 && (size_t)i < slots.size() ? slots[i] : Slot());
++		}
++		return t;
++	}
++	// the room check's keys ('V', 0236): ctl (aside / keep / off), ctl_own (this PC's own controller's kind), ctl_extra (the user's other
++	// controllers the game reads too: "c3:gamepad,..." or none), ~ctl_aside (those set aside), ~ctl_standins (the stand-ins made)
++	inline std::string RoomKeys(const StartResult& r)
++	{
++		std::string extra, aside;
++		if (r.deferred)
++		{
++			// (an atRoom run's start: what a room entered now does; this PC's 'V' is sent as its room link comes up, before Join)
++			const Plan& q = r.roomPlan;
++			const uint8_t own = q.local >= 0 && (size_t)q.local < r.before.size() ? r.before[q.local].type : (uint8_t)T_NONE;
++			for (int i : q.aside)
++				aside += (aside.empty() ? "" : ",") + std::string("c") + std::to_string(i + 1) + ":" + TypeKey(r.before[i].type);
++			return std::string("ctl=aside\nctl_own=") + TypeKey(own) + "\nctl_extra=none\n~ctl_aside=" + (aside.empty() ? std::string("none") :
++				aside) + "\n~ctl_standins=" + std::to_string((std::max)(r.standinCount, 0)) + "\n";
++		}
++		const uint8_t own = r.plan.local >= 0 && (size_t)r.plan.local < r.before.size() ? r.before[r.plan.local].type : (uint8_t)T_NONE;
++		size_t standins = 0;                          // (a room's: the start's stand-ins and those it made)
++		for (size_t i = 0; i < r.after.size(); i++)
++		{
++			const bool standin = std::find(r.standins.begin(), r.standins.end(), (int)i) != r.standins.end() || r.after[i].hold == HOLD_STANDIN;
++			if (standin && r.after[i].set)
++				standins++;
++			if (r.after[i].set && (int)i != r.plan.local && !standin)
++				extra += (extra.empty() ? "" : ",") + std::string("c") + std::to_string(i + 1) + ":" + TypeKey(r.after[i].type) +
++					(r.after[i].device ? "" : "-nodevice");
++		}
++		for (int i : r.plan.aside)
++			aside += (aside.empty() ? "" : ",") + std::string("c") + std::to_string(i + 1) + ":" + TypeKey(r.before[i].type);
++		return std::string("ctl=") + ModeKey(r.plan.mode) + "\nctl_own=" + TypeKey(own) + "\nctl_extra=" + (extra.empty() ? std::string("none") :
++			extra) + "\n~ctl_aside=" + (aside.empty() ? std::string("none") : aside) + "\n~ctl_standins=" +
++			std::to_string((std::max)(standins, r.standins.size())) + "\n";
++	}
++	// ctl_extra's words ("Controller 3 (Wii U GamePad)")
++	inline std::string ExtraWords(const std::string& v)
++	{
++		if (v.empty() || v == "none")
++			return "none";
++		std::string out;
++		size_t at = 0;
++		while (at < v.size())
++		{
++			size_t e = v.find(',', at);
++			if (e == std::string::npos)
++				e = v.size();
++			const std::string one = v.substr(at, e - at);
++			const size_t c = one.find(':');
++			std::string t = c == std::string::npos ? one : one.substr(c + 1);
++			const bool nodev = t.size() > 9 && t.compare(t.size() - 9, 9, "-nodevice") == 0;
++			if (nodev)
++				t = t.substr(0, t.size() - 9);
++			const std::string num = one.size() > 1 && one[0] == 'c' && c != std::string::npos ? one.substr(1, c - 1) : std::string("?");
++			out += (out.empty() ? "" : ", ") + std::string("Controller ") + num + " (" + TypeWords(TypeOfKey(t)) + (nodev ? " with no device" : "") + ")";
++			at = e + 1;
++		}
++		return out;
++	}
++}
+diff --git a/src/Cafe/Smash4/Smash4NetPads.inl b/src/Cafe/Smash4/Smash4NetPads.inl
+new file mode 100644
+index 00000000..1122e31b
+--- /dev/null
++++ b/src/Cafe/Smash4/Smash4NetPads.inl
+@@ -0,0 +1,285 @@
++// ============================================================================================================================================
++// patch 0239: the controllers Cemu presents to the game in netplay (Smash4NetPads.h has the reading and the rule; the user: "If a player
++// has any controllers in Cemu marked as not disabled, the match desyncs due to differing controls. Even when the controllers are
++// disabled, the next time the emulator is open they're re-enabled").
++// The probe's part: NetPadsOptions (from the settings read at the install: netplay or not, CEMU_SMASH4_NET_EXTRA_PADS, the stand-ins'
++// settings, CEMU_SMASH4_NET_LOCAL_PAD) before CafeSystem.cpp's start; OnNetPads after it: the log ("[net] 0239: ..."), one notification
++// naming what was set aside (and what to fix: no controller, Controller 1 not a Wii U Pro Controller), the room check's keys ('V':
++// RvOwnTextLocked), this PC's own pad for RbNetChooseLocal. No hook, no game word, nothing in a battle frame or the snapshot.
++// Normal play (0215's preset: the With Friends room with the role decided in the game, 0216; no bat): the start keeps the user's
++// controllers (a run with no room is single-player as before), NpRoomPoll (the room link's thread, after each pump) applies the rule
++// while this PC is in a With Friends room (s_fp7MyState: Create Room's hosting, Join's guest) and puts every controller back once it is
++// out again (not while a room match is under way).
++// ============================================================================================================================================
++
++Smash4NetPads::Options NetPadsOptions()
++{
++	using namespace Smash4NetPads;
++	Options o;
++	if (!s_active)
++	{
++		o.modeWhy = "the probe isn't on (not Smash 4)";
++		return o;
++	}
++	o.localAuto = s_netLocalAuto;
++	o.localKind = s_netLocalAuto ? (uint8)PAD_NONE : s_netLocal.kind == Smash4Net::PAD_VPAD ? (uint8)PAD_VPAD : s_netLocal.kind ==
++		Smash4Net::PAD_KPAD ? (uint8)PAD_KPAD : (uint8)PAD_NONE;
++	o.localChannel = s_netLocal.channel;
++	const bool peer = RbNetOn() && Smash4Net::IsPeer(s_netCfg.kind);
++	if (!peer || !s_netRemap)
++	{
++		o.mode = MODE_OFF;
++		o.modeWhy = !RbNetOn() ? "no rollback netplay this run" : !Smash4Net::IsPeer(s_netCfg.kind) ? "not a host / join session (a replay "
++			"plays its recording's pads)" : "CEMU_SMASH4_NET_PADS isn't remap (two Cemus on one PC: each names its own pads)";
++	}
++	else if (s_npKeep)
++	{
++		o.mode = MODE_KEEP;
++		o.modeWhy = "CEMU_SMASH4_NET_EXTRA_PADS=keep: the user's other controllers stay in play (0238's)";
++	}
++	else if (!s_vpadOn)
++	{
++		o.mode = MODE_KEEP;
++		o.modeWhy = "CEMU_SMASH4_NET_VIRTUAL_PAD=off: the stand-ins are the user's own controllers, so none is set aside";
++	}
++	else if (VirtualStandinCount() == 1 && !s_netStandinAuto && !(s_netStandin.kind == Smash4Net::PAD_KPAD && s_netStandin.channel == 1))
++	{
++		o.mode = MODE_KEEP;
++		o.modeWhy = fmt::format("CEMU_SMASH4_NET_OTHER_PAD={}: the stand-in isn't kpad1, so none is set aside", s_netStandin.Name());
++	}
++	else if (s_frOn.load())
++	{
++		o.mode = MODE_ASIDE;
++		o.atRoom = true;
++		o.modeWhy = "normal play's With Friends room (the role decided in the game, CEMU_SMASH4_NET_PADS=remap): only this PC's own controller "
++			"plays while this PC is in a room";
++	}
++	else
++	{
++		o.mode = MODE_ASIDE;
++		o.modeWhy = "netplay (host / join, CEMU_SMASH4_NET_PADS=remap): only this PC's own controller plays";
++	}
++	return o;
++}
++
++void NetPadsSetHost(Smash4NetPads::Host* host)
++{
++	s_npHost.store(host);
++}
++
++// "Controller 1 (Wii U Pro Controller, kpad0), Controller 3 (Wii U GamePad, vpad0)" (as set: before the start)
++static std::string NpSetText(const std::vector<Smash4NetPads::Slot>& slots)
++{
++	std::string t;
++	for (size_t i = 0; i < slots.size(); i++)
++	{
++		const Smash4NetPads::Slot& s = slots[i];
++		if (!s.set)
++			continue;
++		std::string w = Smash4NetPads::SlotWords(i, s);
++		w.pop_back();
++		w += ", " + Smash4NetPads::PadName(Smash4NetPads::PadKind(s), s.channel) + (s.gameProfile ? ", set by the game profile" : "") + ")";
++		t += (t.empty() ? "" : ", ") + w;
++	}
++	return t.empty() ? std::string("none") : t;
++}
++
++void OnNetPads(const Smash4NetPads::StartResult& r)
++{
++	using namespace Smash4NetPads;
++	const Plan& p = r.plan;
++	{
++		std::unique_lock _l(s_npMu);
++		s_npRoomKeys = p.mode == MODE_OFF ? std::string() : RoomKeys(r);
++		s_npOwn = Smash4Net::PadId();
++		if (p.mode == MODE_ASIDE && r.ownKind != PAD_NONE)
++			s_npOwn = Smash4Net::PadId{ (uint8)(r.ownKind == PAD_VPAD ? Smash4Net::PAD_VPAD : Smash4Net::PAD_KPAD), (uint8)r.ownChannel };
++	}
++	{
++		std::unique_lock _l(s_npRoomMu);
++		s_npOpt = r.opt;
++		s_npInRoom = false;
++		s_npBegun = StartResult();
++		s_npSeenAt = 0;
++		s_npAtRoom.store(r.deferred);
++	}
++	if (!s_active)
++		return;
++	if (!r.ended.empty())
++		Log("[net] 0239: the last game's netplay controllers put back: {}", r.ended);
++	// an earlier build's saved stand-in (0155 / 0220's virtual controller written by the input window's save): named, never deleted
++	for (int i : p.oldStandins)
++		Log("[net] 0239: Controller {} in Cemu's input settings (controllerProfiles/controller{}.xml) is a Wii U Pro Controller with no device: "
++			"an earlier build saved netplay's stand-in there (0239 never saves one). {} It isn't deleted: if you didn't set it up yourself, set "
++			"Controller {} to Disabled once in Cemu's input settings", i + 1, i, p.mode == MODE_ASIDE ? "It's set aside in this netplay session." :
++			r.deferred ? "It's set aside while you're in a With Friends room; outside one the game sees it as an extra controller nobody holds." :
++			"Outside netplay the game sees it as an extra controller nobody holds.", i + 1);
++	const std::string standins = r.standinChannels.empty() ? std::string("none made") : [&] {
++		std::string t;
++		for (size_t k = 0; k < r.standinChannels.size(); k++)
++			t += fmt::format("{}kpad{} (Controller {})", k ? ", " : "", r.standinChannels[k], r.standins[k] + 1);
++		return t;
++	}();
++	if (r.deferred)
++	{
++		const Plan& q = r.roomPlan;
++		Log("[net] 0239: {}: the controllers as set stay in play until this PC creates or joins a room: {}; "
++			"in a room only this PC's own controller plays ({}: {}){}, back when it leaves the room; the other players' stand-ins (virtual Wii "
++			"U Pro Controllers, never saved): {}", r.opt.modeWhy, NpSetText(r.before), q.local >= 0 ? SlotWords((size_t)q.local,
++			r.before[q.local]) : std::string("none"), q.localHow, q.aside.empty() ? std::string(", nothing to set aside") : ", " +
++			ListWords(q.aside, r.before) + " set aside", standins);
++		return;
++	}
++	if (p.mode == MODE_OFF)
++	{
++		if (RbNetOn())
++			Log("[net] 0239: the controllers as set in Cemu: {}; none set aside ({})", NpSetText(r.before), r.opt.modeWhy);
++		return;
++	}
++	const std::string own = p.local >= 0 ? fmt::format("{} on {}", SlotWords((size_t)p.local, r.before[p.local]), PadName(r.ownKind,
++		r.ownChannel)) : std::string("none");
++	if (p.mode == MODE_KEEP)
++	{
++		std::vector<int> extra;
++		for (size_t i = 0; i < r.after.size(); i++)
++			if (r.after[i].set && (int)i != p.local && std::find(r.standins.begin(), r.standins.end(), (int)i) == r.standins.end())
++				extra.push_back((int)i);
++		Log("[net] 0239: netplay with the user's other controllers KEPT ({}): the controllers as set: {}; the stand-ins made: {}; WARNING: a "
++			"controller beyond this PC's own is read by the game on this PC only outside the battles, and a real one on a stand-in channel is "
++			"that stand-in (0155's two-controller way)", r.opt.modeWhy, NpSetText(r.before), standins);
++		if (!extra.empty() && s_npKeep)
++			RbF2Notify(ListWords(extra, r.after) + " kept in play (CEMU_SMASH4_NET_EXTRA_PADS=keep): extra controllers can make the PCs' "
++				"matches differ", 15000);
++		return;
++	}
++	Log("[net] 0239: netplay: this PC's own controller: {} ({}); set aside for this session: {} (out of Cemu's input manager until the game "
++		"closes; their files in controllerProfiles untouched){}{}; the other players' stand-ins (virtual Wii U Pro Controllers, never saved): "
++		"{}; the other Controllers held (not saved, not editable in the input window) until the game closes (CEMU_SMASH4_NET_EXTRA_PADS="
++		"aside; keep: 0238's)", own, p.localHow, p.aside.empty() ? std::string("none") : ListWords(p.aside, r.before), r.reseated ?
++		"; this PC's own controller moved to kpad0 (the room plays it there)" : "", r.asideFailed.empty() ? "" : fmt::format("; WARNING: "
++		"{} couldn't be set aside", ListWords(r.asideFailed, r.before)), standins);
++	if (!p.aside.empty())
++		RbF2Notify(ListWords(p.aside, r.before) + " set aside for this session; your input settings are kept", 15000);
++	if (p.local < 0)
++		RbF2Notify("no controller is set in Cemu's input settings: set Controller 1 to Wii U Pro Controller", 15000);
++	else
++	{
++		if (p.local != 0)
++			RbF2Notify(std::string(r.before[0].set ? "Controller 1 has no device" : "Controller 1 isn't set") + ": your controller in netplay is " +
++				SlotWords((size_t)p.local, r.before[p.local]), 15000);
++		if (r.ownType != T_PRO)
++			RbF2Notify("your controller is a " + std::string(TypeWords(r.ownType)) + ": netplay plays the other players on Wii U Pro Controllers, "
++				"so set Controller 1 to Wii U Pro Controller in Cemu's input settings", 15000);
++	}
++}
++
++// ---- normal play's With Friends room (Options::atRoom): the rule while this PC is in a room ----
++static constexpr uint64 NP_ROOM_IN_MS = 250;        // in a room this long (a Create Room / Join undone at once isn't one)
++static constexpr uint64 NP_ROOM_OUT_MS = 1500;      // out of it this long (and no room match under way)
++
++static Smash4Net::PadId NpPadOf(const Smash4NetPads::StartResult& r)
++{
++	using namespace Smash4NetPads;
++	if (r.plan.mode != MODE_ASIDE || r.ownKind == PAD_NONE)
++		return Smash4Net::PadId();
++	return Smash4Net::PadId{ (uint8)(r.ownKind == PAD_VPAD ? Smash4Net::PAD_VPAD : Smash4Net::PAD_KPAD), (uint8)r.ownChannel };
++}
++
++// (s_npRoomMu) this PC created or joined a With Friends room: the start's rule now
++static void NpRoomBeginLocked(Smash4NetPads::Host& h, uint32 my)
++{
++	using namespace Smash4NetPads;
++	s_npBegun = RoomBegin(h, s_npOpt,
++		[](const bool* w, size_t wc, const bool* pl, size_t pc, size_t& pi, std::string& why) { return VirtualStandinWanted(w, wc, pl, pc, pi, why); },
++		[](int ch, size_t pi, bool made, const std::string& why) { OnVirtualStandin(ch, pi, made, why); }, VirtualStandinCount());
++	s_npInRoom = true;
++	s_npRooms++;
++	const StartResult& r = s_npBegun;
++	const Plan& p = r.plan;
++	{
++		std::unique_lock _l(s_npMu);
++		s_npRoomKeys = RoomKeys(r);
++		s_npOwn = NpPadOf(r);
++	}
++	std::string standins = r.standinChannels.empty() ? std::string("none made") : std::string();
++	for (size_t k = 0; k < r.standinChannels.size(); k++)
++		standins += fmt::format("{}kpad{} (Controller {})", k ? ", " : "", r.standinChannels[k], r.standins[k] + 1);
++	const std::string own = p.local >= 0 ? fmt::format("{} on {}", SlotWords((size_t)p.local, r.before[p.local]), PadName(r.ownKind,
++		r.ownChannel)) : std::string("none");
++	Log("[net] 0239 +{:.1f}: this PC is in a With Friends room ({}, the {} time): its own controller: {} ({}); set aside while it is in "
++		"the room: {} (out of Cemu's input manager, their files untouched){}{}; the stand-ins the room made: {}{}; back when this PC leaves "
++		"the room", RbFpSecs(), my == 1 ? "hosting" : "a guest", s_npRooms, own, p.localHow,
++		p.aside.empty() ? std::string("none") : ListWords(p.aside, r.before), r.reseated ? "; this PC's own controller moved to kpad0" : "",
++		r.asideFailed.empty() ? "" : fmt::format("; WARNING: {} couldn't be set aside", ListWords(r.asideFailed, r.before)), standins,
++		std::any_of(r.before.begin(), r.before.end(), [](const Slot& x) { return x.hold == HOLD_STANDIN; }) ? " (the game's start made the "
++		"others)" : "");
++	if (!p.aside.empty())
++		RbF2Notify(ListWords(p.aside, r.before) + " set aside while you're in the room (only your own controller plays); they come back when "
++			"you leave it", 15000);
++	if (p.local < 0)
++		RbF2Notify("no controller is set in Cemu's input settings: set Controller 1 to Wii U Pro Controller", 15000);
++	else
++	{
++		if (p.local != 0)
++			RbF2Notify(std::string(r.before[0].set ? "Controller 1 has no device" : "Controller 1 isn't set") + ": your controller in netplay is " +
++				SlotWords((size_t)p.local, r.before[p.local]), 15000);
++		if (r.ownType != T_PRO)
++			RbF2Notify("your controller is a " + std::string(TypeWords(r.ownType)) + ": netplay plays the other players on Wii U Pro Controllers, "
++				"so set Controller 1 to Wii U Pro Controller in Cemu's input settings", 15000);
++	}
++}
++
++// (s_npRoomMu) out of the room: every controller back as set
++static void NpRoomEndLocked(Smash4NetPads::Host& h)
++{
++	using namespace Smash4NetPads;
++	const EndResult e = RoomEnd(h, s_npBegun);
++	s_npInRoom = false;
++	s_npRoomEnds++;
++	{
++		std::unique_lock _l(s_npMu);
++		s_npOwn = Smash4Net::PadId();               // (outside a room: 0238's auto pick, the start's rule; the room's next begin sets it)
++	}
++	const std::vector<Slot>& was = s_npBegun.before;
++	Log("[net] 0239 +{:.1f}: this PC left its With Friends room: back: {}; the room's stand-ins taken out: {}{} (nothing written to "
++		"controllerProfiles)", RbFpSecs(), e.back.empty() ? std::string("none") : ListWords(e.back, was), e.removed.empty() ?
++		std::string("none") : ListWords(e.removed, s_npBegun.after), e.failed.empty() ? "" : fmt::format("; NOT put back (a Controller set "
++		"there meanwhile): {} (their files untouched: back at Cemu's next start)", ListWords(e.failed, was)));
++	if (!s_npBegun.plan.aside.empty())
++		RbF2Notify(ListWords(s_npBegun.plan.aside, was) + " back (you left the room)", 8000);
++	s_npBegun = StartResult();
++}
++
++// the room link's thread, after each pump (the tests call it): this PC in a room (s_fp7MyState 1 / 2) for NP_ROOM_IN_MS: the rule; out
++// of it for NP_ROOM_OUT_MS with no room match under way: everything back
++static void NpRoomPoll(uint64 nowMs)
++{
++	if (!s_npAtRoom.load() || s_titleGone.load())
++		return;
++	Smash4NetPads::Host* h = s_npHost.load();
++	if (!h)
++		return;
++	uint32 my;
++	{
++		std::unique_lock _l7(s_fp7Mu);
++		my = s_fp7MyState;
++	}
++	std::unique_lock _l(s_npRoomMu);
++	if (s_titleGone.load() || !s_npAtRoom.load())
++		return;
++	const bool in = my != 0;
++	if (in == s_npInRoom || (!in && s_rmmMark.load()))
++	{
++		s_npSeenAt = 0;
++		return;
++	}
++	if (!s_npSeenAt)
++		s_npSeenAt = nowMs ? nowMs : 1;
++	if ((nowMs >= s_npSeenAt ? nowMs - s_npSeenAt : 0) < (in ? NP_ROOM_IN_MS : NP_ROOM_OUT_MS))
++		return;
++	s_npSeenAt = 0;
++	if (in)
++		NpRoomBeginLocked(*h, my);
++	else
++		NpRoomEndLocked(*h);
++}
+diff --git a/src/Cafe/Smash4/Smash4Probe.cpp b/src/Cafe/Smash4/Smash4Probe.cpp
+index 8b054233..1b7ecb66 100644
+--- a/src/Cafe/Smash4/Smash4Probe.cpp
++++ b/src/Cafe/Smash4/Smash4Probe.cpp
+@@ -15,6 +15,7 @@
+ #include "Cafe/Smash4/Smash4AddFriendData.h"       // patch 0221: the Add Friend button's data made on the menu files the game loads
+ #include "Cafe/Smash4/Smash4RoomMatch.h"            // patch 0189: the room match's seed, round trip and messages
+ #include "Cafe/Smash4/Smash4CpuMode.h"              // patch 0236: the CPU mode Cemu runs Smash 4 with (forced single-core)
++#include "Cafe/Smash4/Smash4NetPads.h"              // patch 0239: the controllers Cemu presents in netplay
+ #include "Cafe/Filesystem/fsc.h"                     // patch 0127: the hello's file hashes
+ #include "Cafe/HW/Latte/Core/LatteOverlay.h"         // patch 0127: netplay's messages on screen
+ #include "Cafe/OS/RPL/rpl_structs.h"                // patch 0007
+@@ -22020,6 +22021,22 @@ namespace Smash4Probe
+ 	static Smash4Net::PadId s_netStandin;
+ 	static bool s_netStandinAuto = true;
+ 	static uint8 s_netStandinDev = 0, s_netStandinFmt = 0;
++	// 0239: the controllers Cemu presents in netplay (Smash4NetPads.h, Smash4NetPads.inl): every controller but this PC's own set aside for
++	// the session, the stand-ins the virtual ones (CEMU_SMASH4_NET_EXTRA_PADS=aside, the default; keep: 0238's)
++	static bool s_npKeep = false;
++	static Smash4Net::PadId s_npOwn;                  // (s_npMu) this PC's own controller's pad as the start (or its room) left it, else none
++	static std::mutex s_npMu;
++	static std::string s_npRoomKeys;                  // (s_npMu) the room check's controllers keys ('V'), "" before a game's start
++	// normal play's With Friends room (Options::atRoom): the rule while this PC is in a room (NpRoomPoll on the room link's thread)
++	static std::atomic<Smash4NetPads::Host*> s_npHost{ nullptr };   // CafeSystem.cpp's adapter over InputManager (NetPadsSetHost)
++	static std::mutex s_npRoomMu;                     // held over a room's begin / end (OnTitleShutdown waits for one under way)
++	static std::atomic<bool> s_npAtRoom{ false };     // this game's start was an atRoom one (OnNetPads)
++	static Smash4NetPads::Options s_npOpt;            // (s_npRoomMu) its options
++	static bool s_npInRoom = false;                   // (s_npRoomMu) the room's rule applied (RoomBegin done, RoomEnd not yet)
++	static Smash4NetPads::StartResult s_npBegun;      // (s_npRoomMu) RoomBegin's result
++	static uint64 s_npSeenAt = 0;                     // (s_npRoomMu) since when the room state differs from what is applied (0: it doesn't)
++	static uint32 s_npRooms = 0, s_npRoomEnds = 0;    // (s_npRoomMu) the rooms' begins and ends this run
++	static void NpRoomPoll(uint64 nowMs);             // (Smash4NetPads.inl) the room link's thread, after each pump
+ 	// 0147: the results screen (CEMU_SMASH4_NET_RESULTS): each side confirms only for its own player
+ 	enum { RB_RRES_OFF = 0, RB_RRES_AUTO = 1, RB_RRES_UNPLUG = 2 };
+ 	static int s_rresMode = RB_RRES_AUTO;
+@@ -22527,6 +22544,18 @@ namespace Smash4Probe
+ 			return;
+ 		s_netLocal = Smash4Net::PadId();
+ 		std::string how;
++		Smash4Net::PadId npOwn;
++		{
++			std::unique_lock _l(s_npMu);
++			npOwn = s_npOwn;
++		}
++		if (!s_netLocalTape && npOwn.kind)
++		{
++			// 0239: the one controller kept for netplay (the others set aside at the game's start, or as this PC entered its With
++			// Friends room): not the first pad read (a GamePad set as any Controller sorted first)
++			s_netLocal = npOwn;
++			how = "0239: this PC's own controller, the only one of the user's kept for netplay";
++		}
+ 		if (s_netLocalTape)
+ 		{
+ 			std::map<uint32, uint64> active;          // read index -> frames pressed
+@@ -30003,6 +30032,16 @@ namespace Smash4Probe
+ 				else
+ 					Log("[net] CEMU_SMASH4_NET_LOCAL_PAD={}: not none, vpad0, kpad0 - kpad6 or auto; chosen at the barrier", lp);
+ 			}
++			// 0239: CEMU_SMASH4_NET_EXTRA_PADS=aside (the default: in netplay every controller but this PC's own set aside for the session)
++			// / keep (0238's: the user's other controllers stay in play)
++			s_npKeep = false;
++			if (const char* xp = Setting("CEMU_SMASH4_NET_EXTRA_PADS"); xp && *xp)
++			{
++				if (IEq(xp, "keep"))
++					s_npKeep = true;
++				else if (!IEq(xp, "aside"))
++					Log("[net] 0239: CEMU_SMASH4_NET_EXTRA_PADS={}: not aside or keep; aside", xp);
++			}
+ 			// 0147: CEMU_SMASH4_NET_PADS=same (the default: each side names its own pad, the two must differ: one PC) / remap (two PCs:
+ 			// each side's own controller on its own port, the stand-in, CEMU_SMASH4_NET_OTHER_PAD, auto by default, on the other's)
+ 			s_netRemap = false;
+@@ -34672,6 +34711,7 @@ namespace Smash4Probe
+ 			{
+ 				RbFp7Pump((uint64)(NowNs() / 1000000));
+ 				RbFrTick((uint64)(NowNs() / 1000000));   // 0216: the friends' rooms (no lock held)
++				NpRoomPoll((uint64)(NowNs() / 1000000)); // 0239: in a With Friends room: only this PC's own controller (no lock held)
+ 				std::this_thread::sleep_for(std::chrono::milliseconds(RmmFastPump() ? 2 : 10));   // 0189: 2 ms while the room pings
+ 			}
+ 			s_fp7ThreadOn = false;
+@@ -38886,6 +38926,7 @@ namespace Smash4Probe
+ #include "Cafe/Smash4/Smash4MiiFighters.inl"       // patch 0235: Mii Fighters in the room's battles
+ #include "Cafe/Smash4/Smash4RoomCheck.inl"         // patch 0236: the room's check before any match; a match rollback can't run on ended on both
+ #include "Cafe/Smash4/Smash4RoomN.inl"             // patch 0237: the With Friends room for 3 - 4 players
++#include "Cafe/Smash4/Smash4NetPads.inl"           // patch 0239: the controllers Cemu presents in netplay
+ 
+ 	// ---- 0184: the Profile screen's name editor (Online > Internet Options > Profile; docs/with-friends-piggyback.md 19) ----
+ 	// OptionViewProfileScene (its vtable 0x10029568 at +0x54, stored by the ctor at 0x021BEA4C) shows the own Mii's name in its purple oval:
+@@ -41207,6 +41248,11 @@ namespace Smash4Probe
+ 		{
+ 			std::unique_lock _l(s_fp7Mu);             // a pump in flight has finished
+ 		}
++		{
++			std::unique_lock _l(s_npRoomMu);          // 0239: a room's begin / end in flight has finished (CafeSystem.cpp puts all back next)
++			s_npAtRoom.store(false);                  // (the next game's start decides again)
++			s_npInRoom = false;
++		}
+ 		{
+ 			std::unique_lock _l(s_ncFireMu);          // a fire in flight has finished
+ 		}
+diff --git a/src/Cafe/Smash4/Smash4Probe.h b/src/Cafe/Smash4/Smash4Probe.h
+index 311cf509..17901a36 100644
+--- a/src/Cafe/Smash4/Smash4Probe.h
++++ b/src/Cafe/Smash4/Smash4Probe.h
+@@ -5,6 +5,7 @@
+ // running game's code matches Smash 4's executable (vanilla or modded) at the hooked addresses.
+ struct PPCInterpreter_t;
+ namespace Smash4Net { struct RoomView; }    // patch 0162 (Smash4Net.h)
++namespace Smash4NetPads { struct Options; struct StartResult; struct Host; }   // patch 0239 (Smash4NetPads.h)
+ 
+ namespace Smash4Probe
+ {
+@@ -31,6 +32,13 @@ namespace Smash4Probe
+ 	int VirtualStandinWanted(const bool* wpadHave, size_t wpadCount, const bool* playerHave, size_t playerCount, size_t& playerIndex, std::string& why);
+ 	void OnVirtualStandin(int channel, size_t playerIndex, bool made, const std::string& why);
+ 	int VirtualStandinCount();                    // patch 0220: 1, or N - 1 for a room of N (3 - 4) players
++	// patch 0239: the controllers Cemu presents in netplay (Smash4NetPads.h): CafeSystem.cpp asks NetPadsOptions (set the user's other
++	// controllers aside, keep them, or not netplay) before the stand-ins, runs Smash4NetPads::Start on Cemu's InputManager, and hands what
++	// it did to OnNetPads (the log, the notification, the room check's keys, this PC's own pad)
++	Smash4NetPads::Options NetPadsOptions();
++	void OnNetPads(const Smash4NetPads::StartResult& r);
++	// normal play's With Friends room: the adapter the room's begin and end use (from the room link's thread, while this PC is in a room)
++	void NetPadsSetHost(Smash4NetPads::Host* host);
+ 	bool IsActive();
+ 	// patch 0162: the netplay room over iroh (CEMU_SMASH4_NET_TRANSPORT=iroh, the F4 bats). The room window
+ 	// (src/gui/wxgui/Smash4RoomWindow.cpp) polls NetRoomGet (false: no room: udp, or not a host / join); the guest's pasted code goes to
+diff --git a/src/Cafe/Smash4/Smash4RoomCheck.inl b/src/Cafe/Smash4/Smash4RoomCheck.inl
+index 47f96e99..2515c9ad 100644
+--- a/src/Cafe/Smash4/Smash4RoomCheck.inl
++++ b/src/Cafe/Smash4/Smash4RoomCheck.inl
+@@ -97,6 +97,10 @@ static std::string RvOwnTextLocked()
+ 		GraphicPacksText(), GraphicPacksAllText(), s_netCfg.window, s_netCfg.inputSize, s_netTagFrame ? "frame" : "input",
+ 		Smash4Net::LateName(s_netCfg.late), s_cdOn ? fmt::format("free:{}", s_cdControlAt) : std::string("lockstep"), s_lpApplied ? "on" : "off",
+ 		s_netRemap ? "remap" : "same");
++	{
++		std::unique_lock _l2(s_npMu);
++		t += s_npRoomKeys;                             // 0239: the controllers the game reads (ctl, ctl_own, ctl_extra; an older reader skips them)
++	}
+ 	return t;
+ }
+ static std::string RvKey(const std::string& text, const char* k)
+@@ -113,7 +117,9 @@ static std::string RvBrief(const std::string& text)
+ 		"0236)" : RvKey(text, "cpuoptout") == "1" ? " (CEMU_SMASH4_CPU_MODE=profile)" : "", RvKey(text, "rb") == "no" ? "CAN'T run: " : "can run",
+ 		RvKey(text, "rb") == "no" ? RvKey(text, "rbwhy") : std::string(), RvKey(text, "~build"), RvKey(text, "patches"), ex.empty() ?
+ 		std::string("(the hashes not done yet)") : ex.substr(0, 8), RvKey(text, "~patch_files"), RvKey(text, "~patch_gp_files"),
+-		RvKey(text, "~code_files"), RvKey(text, "mem2"), RvKey(text, "gpacks"));
++		RvKey(text, "~code_files"), RvKey(text, "mem2"), RvKey(text, "gpacks")) + (RvKey(text, "ctl").empty() ? std::string() : fmt::format(
++		", 0239's controllers: own {}, others in play {} ({}; set aside {}, stand-ins {})", RvKey(text, "ctl_own"), RvKey(text, "ctl_extra"),
++		RvKey(text, "ctl"), RvKey(text, "~ctl_aside"), RvKey(text, "~ctl_standins")));
+ }
+ // a message wrapped as drawn (its prefix, "Room: " / "Netplay: ", on its first line: LatteOverlay draws each line as it is)
+ static std::string RvWrap(const std::string& prefix, const std::string& text)
+diff --git a/src/gui/wxgui/input/InputSettings2.cpp b/src/gui/wxgui/input/InputSettings2.cpp
+index d77e1430..8fda8011 100644
+--- a/src/gui/wxgui/input/InputSettings2.cpp
++++ b/src/gui/wxgui/input/InputSettings2.cpp
+@@ -334,6 +334,12 @@ bool InputSettings2::has_settings(InputAPI::Type type)
+ 	}
+ }
+ 
++// patch 0239: a Controller held for a Smash 4 netplay session (a virtual stand-in, a controller set aside, one not to be set now)
++static bool InputPageHeld(size_t index)
++{
++	return !Smash4NetPads::PageEditable(InputManager::instance().session_hold(index));
++}
++
+ void InputSettings2::update_state()
+ {
+ 	auto* page = m_notebook->GetCurrentPage();
+@@ -344,6 +350,29 @@ void InputSettings2::update_state()
+ 	auto& page_data = page_data_ptr->ref();
+ 
+ 	page_data.m_profile_status->Hide();
++	// patch 0239: a held page shows why and can't be changed (nothing on it is saved; its own file is kept)
++	const size_t page_index = (size_t)m_notebook->GetSelection();
++	const uint8_t hold = InputManager::instance().session_hold(page_index);
++	const bool held = !Smash4NetPads::PageEditable(hold);
++	if (held)
++	{
++		page_data.m_profile_status->SetLabelText(wxString::FromUTF8(Smash4NetPads::HoldWords(hold)));
++		page_data.m_profile_status->SetForegroundColour(wxTheColourDatabase->Find("ERROR"));
++		page_data.m_profile_status->Wrap(200);
++		page_data.m_profile_status->Show();
++		page->Layout();
++	}
++	page_data.m_emulated_controller->Enable(!held);
++	page_data.m_profiles->Enable(!held);
++	page_data.m_controllers->Enable(!held);
++	page_data.m_controller_api_add->Enable(!held);
++	page_data.m_controller_clear->Enable(!held);
++	if (held)
++	{
++		page_data.m_profile_load->Disable();
++		page_data.m_profile_save->Disable();
++		page_data.m_profile_delete->Disable();
++	}
+ 
+ 	EmulatedControllerPtr emulated_controller = page_data.m_controller;
+ 	auto has_controllers = false;
+@@ -392,9 +421,9 @@ void InputSettings2::update_state()
+ 		page_data.m_controller_connected->SetBitmap(m_disconnected);
+ 
+ 	// update controller
+-	page_data.m_controller_calibrate->Enable(has_controllers);
+-	page_data.m_controller_api_remove->Enable(has_controllers);
+-	page_data.m_controller_settings->Enable(controller && has_settings(controller->api()));
++	page_data.m_controller_calibrate->Enable(has_controllers && !held);
++	page_data.m_controller_api_remove->Enable(has_controllers && !held);
++	page_data.m_controller_settings->Enable(controller && has_settings(controller->api()) && !held);
+ 
+ 	// update settings
+ 	// update panel
+@@ -584,6 +613,8 @@ void InputSettings2::on_profile_text_changed(wxCommandEvent& event)
+ 
+ void InputSettings2::on_profile_load(wxCommandEvent& event)
+ {
++	if (InputPageHeld((size_t)m_notebook->GetSelection()))
++		return;                                         // patch 0239
+ 	auto& page_data = get_current_page_data();
+ 
+ 	auto* profile_names = page_data.m_profiles;
+@@ -620,6 +651,8 @@ void InputSettings2::on_profile_load(wxCommandEvent& event)
+ 
+ void InputSettings2::on_profile_save(wxCommandEvent& event)
+ {
++	if (InputPageHeld((size_t)m_notebook->GetSelection()))
++		return;                                         // patch 0239
+ 	auto& page_data = get_current_page_data();
+ 
+ 	auto* profile_names = page_data.m_profiles;
+@@ -702,6 +735,11 @@ void InputSettings2::on_emulated_controller_selected(wxCommandEvent& event)
+ {
+ 	const auto page_index = m_notebook->GetSelection();
+ 	auto& page_data = get_current_page_data();
++	if (InputPageHeld((size_t)page_index))
++	{
++		update_state();                                 // patch 0239: a held Controller isn't changed mid-session (its pick put back)
++		return;
++	}
+ 
+ 	const auto selection = event.GetSelection();
+ 	if(selection == 0) // disabled selected
+@@ -850,6 +888,8 @@ void InputSettings2::on_controller_connect(wxCommandEvent& event)
+ 
+ void InputSettings2::on_controller_add(wxCommandEvent& event)
+ {
++	if (InputPageHeld((size_t)m_notebook->GetSelection()))
++		return;                                         // patch 0239
+ 	auto& page_data = get_current_page_data();
+ 
+ 	std::vector<ControllerPtr> controllers;
+@@ -891,6 +931,8 @@ void InputSettings2::on_controller_add(wxCommandEvent& event)
+ 
+ void InputSettings2::on_controller_remove(wxCommandEvent& event)
+ {
++	if (InputPageHeld((size_t)m_notebook->GetSelection()))
++		return;                                         // patch 0239
+ 	auto& page_data = get_current_page_data();
+ 
+ 	auto* api_box = page_data.m_controllers;
+@@ -930,6 +972,8 @@ void InputSettings2::on_controller_calibrate(wxCommandEvent& event)
+ 
+ void InputSettings2::on_controller_clear(wxCommandEvent& event)
+ {
++	if (InputPageHeld((size_t)m_notebook->GetSelection()))
++		return;                                         // patch 0239
+ 	auto& page_data = get_current_page_data();
+ 	if (page_data.m_controller) {
+ 		const auto type = page_data.m_controller->type();
+diff --git a/src/input/InputManager.cpp b/src/input/InputManager.cpp
+index 42b1db26..3d739a47 100644
+--- a/src/input/InputManager.cpp
++++ b/src/input/InputManager.cpp
+@@ -442,6 +442,10 @@ void InputManager::save() noexcept
+ 
+ bool InputManager::save(size_t player_index, std::string_view filename)
+ {
++	// patch 0239: a Controller held for the netplay session (a virtual stand-in, a controller set aside) is never written
++	if (!Smash4NetPads::SaveAllowed(m_session_holds.Get(player_index)))
++		return true;
++
+ 	// dont overwrite files if set by gameprofile
+ 	if (m_is_gameprofile_set[player_index])
+ 		return true;
+@@ -652,6 +656,12 @@ EmulatedControllerPtr InputManager::get_controller(size_t player_index) const
+ 
+ EmulatedControllerPtr InputManager::delete_controller(size_t player_index, bool delete_profile)
+ {
++	// patch 0239: a held Controller's file (the user's controller set aside, or none of theirs) is never removed during the session
++	if (delete_profile && !Smash4NetPads::ProfileDeleteAllowed(m_session_holds.Get(player_index)))
++	{
++		cemuLog_log(LogType::Force, "[net] 0239: Controller {}'s profile file kept (held for the netplay session)", player_index + 1);
++		delete_profile = false;
++	}
+ 	std::scoped_lock lock(m_mutex);
+ 	for (auto& controller : m_vpad)
+ 	{
+@@ -693,6 +703,71 @@ EmulatedControllerPtr InputManager::delete_controller(size_t player_index, bool
+ }
+ 
+ 
++// patch 0239: the netplay session's set-aside controllers and stand-ins
++bool InputManager::set_aside_controller(size_t player_index)
++{
++	if (player_index >= kMaxController)
++		return false;
++	std::scoped_lock hold_lock(m_set_aside_mutex);
++	if (m_set_aside[player_index])
++		return false;
++	auto c = delete_controller(player_index, false);
++	if (!c)
++		return false;
++	m_set_aside[player_index] = c;
++	m_session_holds.Set(player_index, Smash4NetPads::HOLD_ASIDE);
++	return true;
++}
++
++bool InputManager::restore_set_aside_locked(size_t player_index)
++{
++	if (player_index >= kMaxController || !m_set_aside[player_index] || get_controller(player_index))
++		return false;
++	auto c = std::move(m_set_aside[player_index]);
++	m_set_aside[player_index] = {};
++	if (const auto w = std::dynamic_pointer_cast<WPADController>(c))
++	{
++		// back mid-run (a With Friends room left): the game's connect and extension callbacks told again, as for a controller just set
++		w->m_status = WPADController::ConnectCallbackStatus::ReportConnect;
++		w->m_extension_status = WPADController::ConnectCallbackStatus::ReportConnect;
++	}
++	set_controller(c);
++	m_session_holds.Set(player_index, Smash4NetPads::HOLD_NONE);
++	return true;
++}
++
++bool InputManager::restore_set_aside(size_t player_index)
++{
++	std::scoped_lock hold_lock(m_set_aside_mutex);
++	return restore_set_aside_locked(player_index);
++}
++
++std::string InputManager::end_session_holds()
++{
++	std::scoped_lock hold_lock(m_set_aside_mutex);
++	std::string removed, back;
++	for (size_t i = 0; i < kMaxController; ++i)
++		if (m_session_holds.Get(i) == Smash4NetPads::HOLD_STANDIN && delete_controller(i, false))
++			removed += (removed.empty() ? "" : ", ") + std::to_string(i + 1);
++	for (size_t i = 0; i < kMaxController; ++i)
++	{
++		if (!m_set_aside[i])
++			continue;
++		if (!restore_set_aside_locked(i))
++		{
++			m_set_aside[i] = {};                      // (one there already: the set-aside one stays out, its file as it was)
++			continue;
++		}
++		back += (back.empty() ? "" : ", ") + std::to_string(i + 1);
++	}
++	const bool any = m_session_holds.Any();
++	m_session_holds.Clear();
++	if (removed.empty() && back.empty() && !any)
++		return {};
++	return fmt::format("the stand-ins taken out: {}; the set-aside controllers back: {}; nothing written to controllerProfiles",
++		removed.empty() ? std::string("none") : "Controller " + removed, back.empty() ? std::string("none") : "Controller " + back);
++}
++
+ std::shared_ptr<VPADController> InputManager::get_vpad_controller(size_t index) const
+ {
+ 	if (index >= m_vpad.size())
+diff --git a/src/input/InputManager.h b/src/input/InputManager.h
+index b510474b..3b19c3d6 100644
+--- a/src/input/InputManager.h
++++ b/src/input/InputManager.h
+@@ -21,6 +21,7 @@
+ #include "input/emulated/WPADController.h"
+ 
+ #include "util/helpers/Singleton.h"
++#include "Cafe/Smash4/Smash4NetPads.h" // patch 0239: the netplay session's held Controllers
+ 
+ class InputManager : public Singleton<InputManager>
+ {
+@@ -46,6 +47,19 @@ public:
+ 
+ 	bool is_gameprofile_set(size_t player_index) const;
+ 
++	// patch 0239 (Smash 4 netplay): a Controller held for the game's session (a virtual stand-in, the user's controller set aside, one not
++	// to be set mid-session): save() never writes it, delete_controller never removes its file, the input window doesn't edit it
++	uint8_t session_hold(size_t player_index) const { return m_session_holds.Get(player_index); }
++	void set_session_hold(size_t player_index, uint8_t hold) { m_session_holds.Set(player_index, hold); }
++	// out of the live controllers (kept for end_session_holds), its profile file untouched; false: none there
++	bool set_aside_controller(size_t player_index);
++	// a set-aside controller put back (the first free channel of its kind, as set; the game told it connected), its hold cleared; false:
++	// none kept, or a Controller there meanwhile (it stays kept: end_session_holds)
++	bool restore_set_aside(size_t player_index);
++	// the session's end (the game closes, or the next game's start): the stand-ins taken out (no file touched), the set-aside controllers
++	// back, the holds cleared; what was done ("" nothing)
++	std::string end_session_holds();
++
+ 	void Shutdown(); 
+ 	
+ 	EmulatedControllerPtr set_controller(EmulatedControllerPtr controller);
+@@ -107,6 +121,10 @@ private:
+ 	std::array<EmulatedControllerPtr, kMaxWPADControllers> m_wpad;
+ 
+ 	std::array<bool, kMaxController> m_is_gameprofile_set{};
++	Smash4NetPads::Holds m_session_holds;                             // patch 0239
++	std::array<EmulatedControllerPtr, kMaxController> m_set_aside{}; // patch 0239 (m_set_aside_mutex)
++	std::recursive_mutex m_set_aside_mutex;                          // (the game's start / end, the room's begin / end on the room link's thread)
++	bool restore_set_aside_locked(size_t player_index);
+ 
+ 	template<std::derived_from<ControllerProviderBase> TProvider>
+ 	void create_provider()

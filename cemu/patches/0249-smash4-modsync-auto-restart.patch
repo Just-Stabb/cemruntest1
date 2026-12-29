@@ -1,0 +1,739 @@
+diff --git a/src/Cafe/Smash4/Smash4Logs.cpp b/src/Cafe/Smash4/Smash4Logs.cpp
+index a588f42..cc3df17 100644
+--- a/src/Cafe/Smash4/Smash4Logs.cpp
++++ b/src/Cafe/Smash4/Smash4Logs.cpp
+@@ -13,7 +13,8 @@ namespace Smash4Logs
+ 	static bool IsSessionFile(const std::string& n)
+ 	{
+ 		static const char* const fixed[] = { "smash4_probe.log", "smash4_probe.1.log", "smash4_checksums.log", "smash4_checksums.1.log",
+-			"smash4_net_result.txt", "smash4_net_replay.bin", "smash4_friends_probe.txt" };
++			"smash4_net_result.txt", "smash4_net_replay.bin", "smash4_friends_probe.txt",
++			"cemu_log_before_restart.txt" };           // patch 0249: the Cemu that restarted for a modpack update: its log.txt
+ 		for (const char* f : fixed)
+ 			if (n == f)
+ 				return true;
+diff --git a/src/Cafe/Smash4/Smash4ModSync.cpp b/src/Cafe/Smash4/Smash4ModSync.cpp
+index a696424..4260955 100644
+--- a/src/Cafe/Smash4/Smash4ModSync.cpp
++++ b/src/Cafe/Smash4/Smash4ModSync.cpp
+@@ -4815,4 +4815,191 @@ namespace Smash4ModSync
+ 			return false;
+ 		return !lk.Try();
+ 	}
++
++	// ---- patch 0249 ----
++	const char* AutoRestart::Name(State s)
++	{
++		switch (s)
++		{
++		case State::Idle: return "idle";
++		case State::WaitMatch: return "waiting for the match to end";
++		case State::Settle: return "back in the menus";
++		case State::Countdown: return "counting down";
++		case State::Cancelled: return "cancelled";
++		case State::Fire: return "restarting";
++		case State::Fired: return "restarted";
++		}
++		return "?";
++	}
++	AutoRestart::State AutoRestart::Tick(uint64_t nowMs, bool staged, const std::string& key, bool inMatch)
++	{
++		if (m_state == State::Fire)
++			m_state = State::Fired;                    // (Fire is given once)
++		if (m_state == State::Fired)
++			return m_state;
++		if (!staged)
++		{
++			m_state = State::Idle;
++			m_key.clear();
++			m_remaining = 0;
++			return m_state;
++		}
++		if (key != m_key || m_state == State::Idle)
++		{
++			m_key = key;
++			m_state = inMatch ? State::WaitMatch : State::Settle;
++			m_since = nowMs;
++			m_remaining = 0;
++		}
++		if (m_state == State::Cancelled)
++			return m_state;
++		if (inMatch)
++		{
++			m_state = State::WaitMatch;                // (a countdown under way stops: it starts again after the match)
++			m_remaining = 0;
++			return m_state;
++		}
++		if (m_state == State::WaitMatch)
++		{
++			m_state = State::Settle;
++			m_since = nowMs;
++		}
++		if (m_state == State::Settle && nowMs - m_since >= m_o.settleMs)
++		{
++			m_state = State::Countdown;
++			m_since = nowMs;
++		}
++		if (m_state == State::Countdown)
++		{
++			const uint64_t gone = nowMs - m_since;
++			m_remaining = gone >= m_o.countdownMs ? 0 : m_o.countdownMs - gone;
++			if (!m_remaining)
++				m_state = State::Fire;
++		}
++		return m_state;
++	}
++	bool AutoRestart::Cancel()
++	{
++		if (m_state == State::WaitMatch || m_state == State::Settle || m_state == State::Countdown)
++		{
++			m_state = State::Cancelled;
++			m_remaining = 0;
++			return true;
++		}
++		return false;
++	}
++
++	uint64_t NowMsSystem()
++	{
++		return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
++	}
++	static std::string OneLine(const std::string& t, size_t max)
++	{
++		std::string o;
++		for (unsigned char c : t)
++			if (c >= 0x20 && c != 0x7F && o.size() < max)
++				o.push_back((char)c);
++		while (!o.empty() && ((unsigned char)o.back() & 0xC0) == 0x80)
++			o.pop_back();                              // (a cut UTF-8 sequence's tail)
++		if (!o.empty() && ((unsigned char)o.back() & 0x80))
++			o.pop_back();
++		return o;
++	}
++	std::string BootMarker::Text() const
++	{
++		return "smash4-boot-online 1\npid " + std::to_string(oldPid) + "\nwritten " + std::to_string(writtenMs) + "\nhost-pid " +
++			std::to_string(hostPid) + "\nonline " + (online ? "1" : "0") + "\nrejoin " + (rejoin ? "1" : "0") + "\nhost " + OneLine(host, 64) + "\n";
++	}
++	bool BootMarker::Parse(const std::string& t, BootMarker& out, std::string& why)
++	{
++		out = BootMarker();
++		std::istringstream in(t);
++		std::string line;
++		bool head = false;
++		while (std::getline(in, line))
++		{
++			if (!line.empty() && line.back() == '\r')
++				line.pop_back();
++			const size_t sp = line.find(' ');
++			const std::string k = line.substr(0, sp), v = sp == std::string::npos ? std::string() : line.substr(sp + 1);
++			try
++			{
++				if (k == "smash4-boot-online")
++					head = v == "1";
++				else if (k == "pid")
++					out.oldPid = (uint32_t)std::stoul(v);
++				else if (k == "written")
++					out.writtenMs = std::stoull(v);
++				else if (k == "host-pid")
++					out.hostPid = (uint32_t)std::stoul(v);
++				else if (k == "online")
++					out.online = v == "1";
++				else if (k == "rejoin")
++					out.rejoin = v == "1";
++				else if (k == "host")
++					out.host = OneLine(v, 64);
++			}
++			catch (...)
++			{
++				why = "a bad line in the boot marker";
++				return false;
++			}
++		}
++		if (!head || !out.oldPid || !out.writtenMs)
++		{
++			why = "not a boot marker";
++			return false;
++		}
++		return true;
++	}
++	fs::path BootMarkerFile(const Workspace& ws)
++	{
++		return ws.dir / "boot_online.txt";
++	}
++	bool WriteBootMarker(const Workspace& ws, const BootMarker& m, std::string& why)
++	{
++		std::error_code ec;
++		fs::create_directories(ws.dir, ec);
++		return WriteText(BootMarkerFile(ws), m.Text(), why);
++	}
++	void DropBootMarker(const Workspace& ws)
++	{
++		std::error_code ec;
++		fs::remove(BootMarkerFile(ws), ec);
++	}
++	bool TakeBootMarker(const Workspace& ws, uint32_t waitPid, uint64_t nowMs, BootMarker& out, std::string& why, uint64_t maxAgeMs)
++	{
++		why.clear();
++		std::error_code ec;
++		const fs::path f = BootMarkerFile(ws);
++		if (!fs::exists(f, ec))
++			return false;
++		const std::string t = ReadText(f);
++		fs::remove(f, ec);                             // one-shot: whatever it holds, it is gone now
++		if (fs::exists(f, ec))
++		{
++			why = "the boot marker couldn't be removed (ignored)";
++			return false;
++		}
++		BootMarker m;
++		if (!BootMarker::Parse(t, m, why))
++		{
++			why = "a boot marker that can't be read (" + why + "): removed";
++			return false;
++		}
++		if (!waitPid || m.oldPid != waitPid)
++		{
++			why = waitPid ? "a boot marker from another Cemu (not the one that started this one): removed" :
++				"a boot marker left from a restart that didn't come (this Cemu was started by hand): removed";
++			return false;
++		}
++		if (m.writtenMs > nowMs + 60000 || nowMs - m.writtenMs > maxAgeMs)
++		{
++			why = "a boot marker too old (" + std::to_string((nowMs - m.writtenMs) / 1000) + " s): removed";
++			return false;
++		}
++		out = m;
++		why = "this start is the update's restart";
++		return true;
++	}
+ }
+diff --git a/src/Cafe/Smash4/Smash4ModSync.h b/src/Cafe/Smash4/Smash4ModSync.h
+index 02ff4fb..3a77cb1 100644
+--- a/src/Cafe/Smash4/Smash4ModSync.h
++++ b/src/Cafe/Smash4/Smash4ModSync.h
+@@ -354,6 +354,60 @@ namespace Smash4ModSync
+ 	// name in env.installed / env.packs), each pack on here that the target hasn't, off. false: a target pack isn't installed here
+ 	bool SwitchesFor(const Env& env, const Manifest& target, std::vector<PackSwitch>& out, std::string& why);
+ 
++	// ---- patch 0249: the automatic restart after a room update is staged, and the boot marker ----
++	// The decision (Cemu-free; the probe's sync thread ticks it, the window shows it and fires the restart): an update the room host sent
++	// is staged -> once no match runs on this PC (and none has for settleMs: back in the menus) a countdown of countdownMs, shown on screen
++	// and in the window -> Fire (once). A match starting during the countdown stops it (it starts again after that match). Cancel: the
++	// update stays staged (the window's Restart Smash 4 now still works); nothing more for that update. A new update (another key) starts
++	// over; nothing staged: Idle
++	class AutoRestart
++	{
++	public:
++		enum class State { Idle, WaitMatch, Settle, Countdown, Cancelled, Fire, Fired };
++		struct Options
++		{
++			uint64_t countdownMs = 5000;
++			uint64_t settleMs = 3000;
++		};
++		AutoRestart() = default;
++		explicit AutoRestart(Options o) : m_o(o) {}
++		// staged: a room update is staged (key: its id, any text that changes with the update); inMatch: a battle runs on this PC
++		State Tick(uint64_t nowMs, bool staged, const std::string& key, bool inMatch);
++		bool Cancel();                                 // true: a restart was coming (now cancelled)
++		State Now() const { return m_state; }
++		uint64_t RemainingMs() const { return m_remaining; }   // (Countdown) until Fire
++		const std::string& Key() const { return m_key; }
++		static const char* Name(State s);
++	private:
++		Options m_o;
++		State m_state = State::Idle;
++		std::string m_key;
++		uint64_t m_since = 0, m_remaining = 0;
++	};
++	// One-shot: written by the Cemu that restarts for a room update (just before it starts the new one), read and removed by the next
++	// Cemu's start whatever it holds. It counts only for the Cemu that one started (oldPid: the CEMU_SMASH4_MODSYNC_WAITPID it was given)
++	// and only when fresh (a stale file from a restart that never came is dropped): then the game skips the title to the Online menu, and
++	// the room host (as the room named them: their player name and the made-up id of their Friend Code, nothing else) is offered again
++	struct BootMarker
++	{
++		uint32_t oldPid = 0;                           // the process that wrote it
++		uint64_t writtenMs = 0;                        // the system clock, ms since 1970
++		std::string host;                              // the room host's player name (as the room showed it; one line, at most 64 bytes)
++		uint32_t hostPid = 0;                          // its made-up principal id (Smash4Friends::PidOfCode of its Friend Code; 0: none)
++		bool online = true;                            // skip the title to the Online menu
++		bool rejoin = true;                            // offer the host's room again
++		std::string Text() const;
++		static bool Parse(const std::string& t, BootMarker& out, std::string& why);
++	};
++	fs::path BootMarkerFile(const Workspace& ws);      // smash4_modsync/boot_online.txt
++	bool WriteBootMarker(const Workspace& ws, const BootMarker& m, std::string& why);
++	void DropBootMarker(const Workspace& ws);
++	// Cemu's start: the marker read and removed (always). true: it is this start's (oldPid == waitPid, written at most maxAgeMs before
++	// nowMs, not in the future by more than a minute); why says what was found either way ("" nothing)
++	bool TakeBootMarker(const Workspace& ws, uint32_t waitPid, uint64_t nowMs, BootMarker& out, std::string& why,
++		uint64_t maxAgeMs = 10ull * 60 * 1000);
++	uint64_t NowMsSystem();
++
+ 	// ---- the transfer ----
+ 	// a datagram wire to one other PC (the room connection's CH_SYNC; a test's UDP socket): unreliable, unordered, at most MAX_DATAGRAM
+ 	class Wire
+diff --git a/src/Cafe/Smash4/Smash4ModSync.inl b/src/Cafe/Smash4/Smash4ModSync.inl
+index c0eef6e..021831f 100644
+--- a/src/Cafe/Smash4/Smash4ModSync.inl
++++ b/src/Cafe/Smash4/Smash4ModSync.inl
+@@ -165,6 +165,36 @@ static std::vector<MsSeen> MsSnapshot(bool& busy)
+ 	return v;
+ }
+ 
++// 0249: the automatic restart once the room host's update is staged (Smash4ModSync::AutoRestart, ticked here: no match on this PC, then
++// 5 s on screen, then the window restarts Cemu on the game; a match starting stops the countdown until it has ended; Cancel in the window).
++// busy: the battle session or the room match's mark (MsSnapshot): never during a match. Messages at each change, on screen and logged
++static uint32 s_msAutoFires = 0, s_msAutoCancels = 0;
++static void MsAutoTick(uint64 nowMs, bool busy, std::vector<std::pair<std::string, uint32>>& tells)
++{
++	using S = Smash4ModSync::AutoRestart::State;
++	Smash4ModSyncCemu::SetInMatch(busy);
++	const Smash4ModSyncCemu::AutoView a = Smash4ModSyncCemu::AutoTick(nowMs);
++	if (a.prev == a.state)
++		return;
++	Log("[sync] 0249 +{:.1f}: the update's automatic restart: {} -> {}{}", RbFpSecs(), Smash4ModSync::AutoRestart::Name(a.prev),
++		Smash4ModSync::AutoRestart::Name(a.state), a.state == S::Countdown ? fmt::format(" ({} ms)", a.remainingMs) : std::string());
++	if (a.state == S::WaitMatch)
++		tells.emplace_back("Update ready: Smash 4 restarts to install it once this match is over", 8000);
++	else if (a.state == S::Countdown)
++		tells.emplace_back(fmt::format("Update ready: restarting Smash 4 in {} s to install it (Cancel: Cemu's Smash 4 modpack window)",
++			(a.remainingMs + 999) / 1000), (uint32)a.remainingMs + 1000);
++	else if (a.state == S::Cancelled)
++	{
++		s_msAutoCancels++;
++		tells.emplace_back("Restart cancelled: the update stays ready (Smash 4 modpack window: Restart Smash 4 now, or the next start)", 10000);
++	}
++	else if (a.state == S::Fire)
++	{
++		s_msAutoFires++;
++		tells.emplace_back("Restarting Smash 4 to install the update...", 5000);
++	}
++}
++
+ static void MsTick(uint64 nowMs)
+ {
+ 	using namespace Smash4ModSync;
+@@ -244,7 +274,10 @@ static void MsTick(uint64 nowMs)
+ 				else if (v.stage == OfferView::Stage::Staged)
+ 				{
+ 					s_msStaged++;
+-					tells.emplace_back("the host's modpack is downloaded and checked: restart Smash 4 to use it (Cemu's window: Restart now)", 15000);
++					Smash4ModSyncCemu::NoteRoomStaged(Smash4ModSync::Hex(v.updateId), p.name, p.pid);   // 0249: the automatic restart's
++					tells.emplace_back(Smash4ModSyncCemu::AutoRestartOn() ? "the host's modpack is downloaded and checked: Smash 4 restarts by "
++						"itself to install it once no match runs (5 s on screen first; Cancel in Cemu's Smash 4 modpack window)" :
++						"the host's modpack is downloaded and checked: restart Smash 4 to use it (Cemu's window: Restart now)", 15000);
+ 				}
+ 				p.lastStage = v.stage;
+ 			}
+@@ -265,6 +298,7 @@ static void MsTick(uint64 nowMs)
+ 	ui.hostServing = serving;
+ 	Smash4ModSyncCemu::SetRoomUi(ui);
+ 	_l.unlock();
++	MsAutoTick(nowMs, busy, tells);                    // 0249
+ 	for (auto& [t, ms] : tells)
+ 		RbRoomTell(t, ms);
+ }
+@@ -382,6 +416,6 @@ static void MsInstall()
+ // (RmmSummary, s_fp7Mu held)
+ static void MsSummary(std::ofstream& f)
+ {
+-	f << fmt::format("0242 (the modpack sync): {}; asked {}, offers {}, accepted {}, staged {}\n", s_msOn ? "on" : "off", s_msAsks, s_msOffers,
+-		s_msAccepted, s_msStaged);
++	f << fmt::format("0242 (the modpack sync): {}; asked {}, offers {}, accepted {}, staged {}; 0249: automatic restarts {}, cancelled {}\n",
++		s_msOn ? "on" : "off", s_msAsks, s_msOffers, s_msAccepted, s_msStaged, s_msAutoFires, s_msAutoCancels);
+ }
+diff --git a/src/Cafe/Smash4/Smash4ModSyncCemu.cpp b/src/Cafe/Smash4/Smash4ModSyncCemu.cpp
+index fa39c4d..df6634d 100644
+--- a/src/Cafe/Smash4/Smash4ModSyncCemu.cpp
++++ b/src/Cafe/Smash4/Smash4ModSyncCemu.cpp
+@@ -107,14 +107,62 @@ namespace Smash4ModSyncCemu
+ 		return true;
+ 	}
+ 
++	// ---- 0249: the boot marker taken at the start ----
++	static bool s_bootHave = false;
++	static Smash4ModSync::BootMarker s_boot;
++	static std::string s_bootReport;
++	static void TakeMarker(uint32_t waitPid)
++	{
++		Smash4ModSync::BootMarker m;
++		std::string why;
++		const bool ok = Smash4ModSync::TakeBootMarker(Ws(), waitPid, Smash4ModSync::NowMsSystem(), m, why);
++		if (!why.empty())
++			LogLine("0249: " + why + (ok ? std::string(": Smash 4 skips its title to the Online menu") + (m.rejoin && !m.host.empty() ? ", " + m.host +
++				"'s room offered again" : std::string()) : std::string()));
++		std::unique_lock _l(s_mu);
++		s_bootHave = ok;
++		s_boot = m;
++		s_bootReport = why;
++	}
++	bool BootTarget(Smash4ModSync::BootMarker& out)
++	{
++		std::unique_lock _l(s_mu);
++		out = s_boot;
++		return s_bootHave;
++	}
++	std::string BootReport()
++	{
++		std::unique_lock _l(s_mu);
++		return s_bootReport;
++	}
++	// 0249: the old Cemu's log.txt kept (the new one's log, made at its game start, would write over it): beside it, as a session file
++	// that the next game start moves into smash4_logs/sessions/ with the probe's logs (Smash4Logs), so Save logs carries it
++	static void KeepOldLog()
++	{
++		std::error_code ec;
++		const fs::path log = ActiveSettings::GetUserDataPath("log.txt");
++		if (!fs::is_regular_file(log, ec))
++			return;
++		const fs::path keep = ActiveSettings::GetUserDataPath("cemu_log_before_restart.txt");
++		fs::copy_file(log, keep, fs::copy_options::overwrite_existing, ec);
++		LogLine(ec ? "0249: the Cemu that restarted for the update: its log.txt couldn't be kept (" + ec.message() + ")" :
++			"0249: the Cemu that restarted for the update: its log.txt kept as cemu_log_before_restart.txt");
++	}
++
+ 	void WaitForOldCemu()
+ 	{
+ 		const char* v = std::getenv("CEMU_SMASH4_MODSYNC_WAITPID");
+ 		if (!v || !*v)
++		{
++			TakeMarker(0);                             // 0249: a marker here is stale (this Cemu wasn't started by the update's restart)
+ 			return;
++		}
+ 		const unsigned long pid = std::strtoul(v, nullptr, 10);
+ 		if (!pid)
++		{
++			TakeMarker(0);
+ 			return;
++		}
+ 		// 0247: up to 60 s (was 20: an old Cemu still closing its game when this one applies could save its settings over the switches)
+ 		bool gone = true;
+ #if BOOST_OS_WINDOWS
+@@ -133,6 +181,9 @@ namespace Smash4ModSyncCemu
+ #endif
+ 		if (!gone)
+ 			LogLine("0247: the Cemu that started this one to apply an update was still open after 60 s: applying anyway");
++		else
++			KeepOldLog();
++		TakeMarker((uint32_t)pid);                     // 0249
+ 	}
+ 
+ 	void ApplyAtStart()
+@@ -414,6 +465,124 @@ namespace Smash4ModSyncCemu
+ 		return true;
+ 	}
+ 
++	// ---- 0249: the automatic restart ----
++	static Smash4ModSync::AutoRestart s_auto;
++	static std::atomic<bool> s_inMatch{ false }, s_fire{ false };
++	static std::string s_roomKey, s_roomHost;          // (s_mu) the room's staged update (this run), its host
++	static uint32_t s_roomHostPid = 0;
++	static uint64_t s_pendingCheckedAt = 0;
++	static bool s_pendingNow = false;
++	bool AutoRestartOn()
++	{
++		const char* v = std::getenv("CEMU_SMASH4_MODSYNC_RESTART");
++		return !(v && (std::string(v) == "ask" || std::string(v) == "off" || std::string(v) == "0"));
++	}
++	void SetInMatch(bool inMatch) { s_inMatch = inMatch; }
++	bool InMatch() { return s_inMatch; }
++	void NoteRoomStaged(const std::string& key, const std::string& host, uint32_t hostPid)
++	{
++		std::unique_lock _l(s_mu);
++		if (s_roomKey != key)
++			LogLine("0249: the room host's update is staged" + (host.empty() ? std::string() : " (from " + host + ")") + (AutoRestartOn() ?
++				": Smash 4 restarts by itself to install it once no match runs (5 s on screen first; Cancel in the Smash 4 modpack window)" :
++				": CEMU_SMASH4_MODSYNC_RESTART=ask: the window's Restart Smash 4 now"));
++		s_roomKey = key;
++		s_roomHost = host;
++		s_roomHostPid = hostPid;
++		s_pendingCheckedAt = 0;
++	}
++	bool RoomStaged(std::string* host)
++	{
++		std::unique_lock _l(s_mu);
++		if (host)
++			*host = s_roomHost;
++		return !s_roomKey.empty();
++	}
++	AutoView AutoTick(uint64_t nowMs)
++	{
++		std::unique_lock _l(s_mu);
++		AutoView v;
++		v.prev = s_auto.Now();
++		if (!s_roomKey.empty() && (!s_pendingCheckedAt || nowMs - s_pendingCheckedAt >= 1000))
++		{
++			// (still waiting for the next start: not undone, not applied by another Cemu)
++			s_pendingCheckedAt = nowMs ? nowMs : 1;
++			s_pendingNow = Smash4ModSync::HavePending(Ws()) && !UndoWanted();
++		}
++		const bool staged = AutoRestartOn() && !s_roomKey.empty() && s_pendingNow;
++		v.state = s_auto.Tick(nowMs, staged, s_roomKey, s_inMatch.load());
++		v.remainingMs = s_auto.RemainingMs();
++		v.host = s_roomHost;
++		if (v.state == Smash4ModSync::AutoRestart::State::Fire)
++		{
++			s_fire = true;
++			LogLine("0249: no match on this PC: restarting Smash 4 to install the room host's update");
++		}
++		else if (v.prev != v.state && v.state == Smash4ModSync::AutoRestart::State::Countdown)
++			LogLine("0249: back in the menus: Smash 4 restarts in " + std::to_string((v.remainingMs + 999) / 1000) + " s to install the update");
++		else if (v.prev != v.state && v.state == Smash4ModSync::AutoRestart::State::WaitMatch)
++			LogLine("0249: a match runs on this PC: the update's restart waits until it has ended");
++		return v;
++	}
++	AutoView GetAuto()
++	{
++		std::unique_lock _l(s_mu);
++		AutoView v;
++		v.prev = v.state = s_auto.Now();
++		v.remainingMs = s_auto.RemainingMs();
++		v.host = s_roomHost;
++		return v;
++	}
++	bool CancelAutoRestart()
++	{
++		std::unique_lock _l(s_mu);
++		const bool was = s_auto.Cancel();
++		if (was)
++			LogLine("0249: the update's automatic restart cancelled by the player: the update stays ready (Restart Smash 4 now, or the next start)");
++		return was;
++	}
++	bool TakeAutoFire()
++	{
++		return s_fire.exchange(false);
++	}
++	bool RelaunchForUpdate(uint64_t titleId, bool roomUpdate, std::string& why)
++	{
++		const Workspace ws = Ws();
++		bool marker = false;
++		if (roomUpdate)
++		{
++			Smash4ModSync::BootMarker m;
++#if BOOST_OS_WINDOWS
++			m.oldPid = (uint32_t)GetCurrentProcessId();
++#else
++			m.oldPid = (uint32_t)getpid();
++#endif
++			m.writtenMs = Smash4ModSync::NowMsSystem();
++			{
++				std::unique_lock _l(s_mu);
++				m.host = s_roomHost;
++				m.hostPid = s_roomHostPid;
++			}
++			const char* b = std::getenv("CEMU_SMASH4_MODSYNC_BOOT");
++			m.online = !(b && (std::string(b) == "title" || std::string(b) == "off"));
++			const char* r = std::getenv("CEMU_SMASH4_MODSYNC_REJOIN");
++			m.rejoin = !(r && (std::string(r) == "off" || std::string(r) == "0")) && m.hostPid != 0;
++			std::string w;
++			marker = m.online && WriteBootMarker(ws, m, w);
++			if (m.online && !marker)
++				LogLine("0249: the boot marker couldn't be written (" + w + "): the new Cemu shows the title as usual");
++		}
++		if (!Relaunch(titleId, why))
++		{
++			if (marker)
++				DropBootMarker(ws);
++			return false;
++		}
++		if (marker)
++			LogLine("0249: the boot marker left for the new Cemu: Smash 4 goes straight to the Online menu after its boot");
++		return true;
++	}
++
+ 	bool WantUndo(std::string& why)
+ 	{
+ 		const Workspace ws = Ws();
+diff --git a/src/Cafe/Smash4/Smash4ModSyncCemu.h b/src/Cafe/Smash4/Smash4ModSyncCemu.h
+index c109fc7..ca8723b 100644
+--- a/src/Cafe/Smash4/Smash4ModSyncCemu.h
++++ b/src/Cafe/Smash4/Smash4ModSyncCemu.h
+@@ -39,6 +39,32 @@ namespace Smash4ModSyncCemu
+ 	bool UndoWanted();
+ 	void CancelUndo();
+ 
++	// ---- patch 0249: the automatic restart after a room update, the boot marker ----
++	// CEMU_SMASH4_MODSYNC_RESTART=ask: no automatic restart (the window's Restart Smash 4 now only, as 0242)
++	bool AutoRestartOn();
++	void SetInMatch(bool inMatch);                    // the probe's sync thread: a battle runs on this PC (the battle session, the room match)
++	bool InMatch();
++	// the probe's sync thread: the room host's update is downloaded, checked and staged (key: its id; the host as the room names it)
++	void NoteRoomStaged(const std::string& key, const std::string& host, uint32_t hostPid);
++	struct AutoView
++	{
++		Smash4ModSync::AutoRestart::State prev = Smash4ModSync::AutoRestart::State::Idle, state = Smash4ModSync::AutoRestart::State::Idle;
++		uint64_t remainingMs = 0;
++		std::string host;
++	};
++	// the probe's sync thread, each pass: the decision ticked (staged: a room update noted and still waiting at the next start)
++	AutoView AutoTick(uint64_t nowMs);
++	AutoView GetAuto();
++	bool CancelAutoRestart();                          // the window's Cancel: the update stays staged (Restart Smash 4 now still works)
++	bool TakeAutoFire();                               // the window's Poll: true once when the restart is due
++	// Cemu started again on the game for a staged update; a room update (roomUpdate) also leaves the boot marker for the new Cemu (the
++	// title skipped to the Online menu, the host's room offered again: CEMU_SMASH4_MODSYNC_BOOT / _REJOIN)
++	bool RelaunchForUpdate(uint64_t titleId, bool roomUpdate, std::string& why);
++	bool RoomStaged(std::string* host = nullptr);      // the staged update is the room's (this run)
++	// the start: WaitForOldCemu takes the marker (one-shot; only the Cemu the old one started takes it). The probe asks for it once
++	bool BootTarget(Smash4ModSync::BootMarker& out);
++	std::string BootReport();                          // what the start found ("" no marker)
++
+ 	// ---- the room's offer, between the probe and the window ----
+ 	struct RoomUi
+ 	{
+diff --git a/src/gui/wxgui/Smash4ModSyncWindow.cpp b/src/gui/wxgui/Smash4ModSyncWindow.cpp
+index 068bc5a..5af123a 100644
+--- a/src/gui/wxgui/Smash4ModSyncWindow.cpp
++++ b/src/gui/wxgui/Smash4ModSyncWindow.cpp
+@@ -55,10 +55,46 @@ void Smash4ModSyncWindow::Poll(wxWindow* parent)
+ 		if (!Smash4ModSyncCemu::StartReport().empty())
+ 			Open(parent);   // (what this start applied, once)
+ 	}
++	// patch 0249: the automatic restart is due (the probe's sync thread: a room update staged, no match on this PC, 5 s on screen)
++	if (Smash4ModSyncCemu::TakeAutoFire())
++	{
++		if (!RestartNow(parent, s_open ? (wxWindow*)s_open : parent))
++			Open(parent);
++		return;
++	}
++	{
++		// the countdown shown (the window opens by itself when it starts, so Cancel is at hand)
++		static int s_seenAuto = -1;
++		const int st = (int)Smash4ModSyncCemu::GetAuto().state;
++		if (st != s_seenAuto)
++		{
++			s_seenAuto = st;
++			if (st == (int)Smash4ModSync::AutoRestart::State::Countdown)
++				Open(parent);
++		}
++	}
+ 	if (s_open)
+ 		s_open->Reload(false);
+ }
+ 
++// patch 0249: Cemu started again on the game for the staged update (a room update: with the boot marker), this Cemu closed
++bool Smash4ModSyncWindow::RestartNow(wxWindow* parent, wxWindow* dialogParent)
++{
++	static bool s_started = false;                     // (the countdown and the button both: one new Cemu)
++	if (s_started)
++		return true;
++	std::string why;
++	if (!Smash4ModSyncCemu::RelaunchForUpdate(Smash4ModSyncCemu::RunningTitle(), Smash4ModSyncCemu::RoomStaged(), why))
++	{
++		wxMessageBox(W(why), _("Restart Smash 4"), wxOK | wxICON_WARNING, dialogParent);
++		return false;
++	}
++	s_started = true;
++	if (parent)
++		parent->Close(true);
++	return true;
++}
++
+ void Smash4ModSyncWindow::Open(wxWindow* parent)
+ {
+ 	if (!s_open)
+@@ -91,6 +127,9 @@ Smash4ModSyncWindow::Smash4ModSyncWindow(wxWindow* parent)
+ 	m_restart = new wxButton(this, wxID_ANY, _("Restart Smash 4 now"));
+ 	m_restart->Bind(wxEVT_BUTTON, &Smash4ModSyncWindow::OnRestart, this);
+ 	answer->Add(m_restart, 0, wxRIGHT, 6);
++	m_cancelAuto = new wxButton(this, wxID_ANY, _("Cancel the restart"));   // patch 0249
++	m_cancelAuto->Bind(wxEVT_BUTTON, &Smash4ModSyncWindow::OnCancelAuto, this);
++	answer->Add(m_cancelAuto, 0, wxRIGHT, 6);
+ 	answer->AddStretchSpacer();
+ 	m_check = new wxButton(this, wxID_ANY, _("Check with the host again"));
+ 	m_check->Bind(wxEVT_BUTTON, &Smash4ModSyncWindow::OnCheck, this);
+@@ -145,7 +184,12 @@ void Smash4ModSyncWindow::Reload(bool force)
+ 			jobFrac = m_jobBusy ? m_jobFrac : -1;
+ 		}
+ 	}
+-	const std::string extra = pending + (undoWanted ? "u" : "") + job + Smash4ModSyncCemu::StartReport();
++	// patch 0249: the automatic restart (its countdown's seconds: the window redrawn each second)
++	using AS = Smash4ModSync::AutoRestart::State;
++	const Smash4ModSyncCemu::AutoView au = Smash4ModSyncCemu::GetAuto();
++	const bool autoComing = au.state == AS::WaitMatch || au.state == AS::Settle || au.state == AS::Countdown;
++	const std::string extra = pending + (undoWanted ? "u" : "") + job + Smash4ModSyncCemu::StartReport() + std::to_string((int)au.state) + ":" +
++		std::to_string((au.remainingMs + 999) / 1000);
+ 	if (!force && ui.v.seq == m_shownSeq && (int)ui.v.stage == m_shownStage && extra == m_shownExtra && jobFrac < 0)
+ 		return;
+ 	m_shownSeq = ui.v.seq;
+@@ -204,6 +248,20 @@ void Smash4ModSyncWindow::Reload(bool force)
+ 			"they differ.");
+ 		break;
+ 	}
++	if (autoComing)
++	{
++		// patch 0249
++		title = au.state == AS::Countdown ? "Update ready: restarting Smash 4 in " + std::to_string((au.remainingMs + 999) / 1000) + " s" :
++			"Update ready: Smash 4 restarts to install it";
++		body = std::string(au.state == AS::WaitMatch ? "A match is under way: Smash 4 restarts once it has ended and the game is back in the "
++			"menus.\n" : au.state == AS::Settle ? "Back in the menus: the restart's countdown starts in a moment.\n" : "") + "Cemu closes, starts "
++			"again on the game and installs the update before the game loads; then the game goes straight to the Online menu" +
++			(au.host.empty() ? std::string() : " and offers " + au.host + "'s room again") + ".\nCancel the restart: the update stays ready (Restart "
++			"Smash 4 now, or the next time you start Smash 4).";
++		canRestart = true;
++	}
++	else if (au.state == AS::Cancelled && (havePending || (ui.on && ui.v.stage == Stage::Staged)))
++		body += "\n\nThe automatic restart was cancelled: Restart Smash 4 now when you're ready.";
+ 	if (const std::string r = Smash4ModSyncCemu::StartReport(); !r.empty() && !(ui.on && ui.v.stage != Stage::None))
+ 		body += "\n\nAt this start: " + r;
+ 	if (jobFrac >= 0)
+@@ -216,6 +274,7 @@ void Smash4ModSyncWindow::Reload(bool force)
+ 	m_accept->Show(canAnswer);
+ 	m_decline->Show(canAnswer);
+ 	m_restart->Show(canRestart || (ui.on && ui.v.stage == Stage::Staged));
++	m_cancelAuto->Show(autoComing);
+ 	m_check->Show(ui.on && ui.v.stage != Stage::Downloading && ui.v.stage != Stage::Verifying);
+ 	for (wxButton* b : m_tools)
+ 		b->Enable(!m_jobBusy);
+@@ -245,14 +304,12 @@ void Smash4ModSyncWindow::OnRestart(wxCommandEvent&)
+ 	if (wxMessageBox(_("Smash 4 closes and Cemu starts again on the game, applying the update before it loads. Restart now?"),
+ 		_("Restart Smash 4"), wxYES_NO | wxICON_QUESTION, this) != wxYES)
+ 		return;
+-	std::string why;
+-	if (!Smash4ModSyncCemu::Relaunch(Smash4ModSyncCemu::RunningTitle(), why))
+-	{
+-		wxMessageBox(W(why), _("Restart Smash 4"), wxOK | wxICON_WARNING, this);
+-		return;
+-	}
+-	if (wxWindow* main = GetParent())
+-		main->Close(true);
++	RestartNow(GetParent(), this);
++}
++void Smash4ModSyncWindow::OnCancelAuto(wxCommandEvent&)
++{
++	Smash4ModSyncCemu::CancelAutoRestart();
++	Reload(true);
+ }
+ 
+ void Smash4ModSyncWindow::RunJob(const std::string& what, std::function<bool(std::string&)> job)
+diff --git a/src/gui/wxgui/Smash4ModSyncWindow.h b/src/gui/wxgui/Smash4ModSyncWindow.h
+index dfe6f2f..53cb6c7 100644
+--- a/src/gui/wxgui/Smash4ModSyncWindow.h
++++ b/src/gui/wxgui/Smash4ModSyncWindow.h
+@@ -4,7 +4,7 @@
+ // opens by itself when the room host offers its modpack (the room check found this PC's exe, game files or packs differ): who it is from,
+ // what it changes (files written / removed, whether the exe changes) and its download size, with Download and install / Not now; then the
+ // download's progress (between matches only), and once it is checked, Restart Smash 4 now (Cemu starts again on the game and applies it
+-// before the game loads). Outside netplay (Tools > Smash 4 modpack): export this PC's state for a host, make an update for a friend's state,
++// before the game loads; patch 0249: by itself once no match runs, after 5 s on screen with a Cancel here). Outside netplay (Tools > Smash 4 modpack): export this PC's state for a host, make an update for a friend's state,
+ // import an update (checked and staged, applied at the restart), undo the last update. MainWindow's timer calls Poll.
+ #include <wx/dialog.h>
+ #include <atomic>
+@@ -35,6 +35,8 @@ private:
+ 	void OnAccept(wxCommandEvent& event);
+ 	void OnDecline(wxCommandEvent& event);
+ 	void OnRestart(wxCommandEvent& event);
++	void OnCancelAuto(wxCommandEvent& event);           // patch 0249: the automatic restart cancelled
++	static bool RestartNow(wxWindow* parent, wxWindow* dialogParent);   // 0249: Cemu started again on the game (with the boot marker for a room update)
+ 	void OnCheck(wxCommandEvent& event);
+ 	void OnExportState(wxCommandEvent& event);
+ 	void OnExportUpdate(wxCommandEvent& event);
+@@ -49,6 +51,7 @@ private:
+ 	wxButton* m_accept = nullptr;
+ 	wxButton* m_decline = nullptr;
+ 	wxButton* m_restart = nullptr;
++	wxButton* m_cancelAuto = nullptr;                    // 0249
+ 	wxButton* m_check = nullptr;
+ 	wxButton* m_tools[4] = {};
+ 	uint32_t m_shownSeq = 0xFFFFFFFF;

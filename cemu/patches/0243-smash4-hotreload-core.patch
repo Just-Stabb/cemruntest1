@@ -1,0 +1,1552 @@
+diff --git a/src/Cafe/CMakeLists.txt b/src/Cafe/CMakeLists.txt
+index b534d90..c8820e1 100644
+--- a/src/Cafe/CMakeLists.txt
++++ b/src/Cafe/CMakeLists.txt
+@@ -54,6 +54,8 @@ add_library(CemuCafe
+   Smash4/Smash4Logs.cpp
+   Smash4/Smash4Logs.h
+   Smash4/Smash4Logs.inl
++  Smash4/Smash4HotReload.cpp
++  Smash4/Smash4HotReload.h
+   Smash4/Smash4ModSync.cpp
+   Smash4/Smash4ModSync.h
+   Smash4/Smash4ModSync.inl
+diff --git a/src/Cafe/Smash4/Smash4HotReload.cpp b/src/Cafe/Smash4/Smash4HotReload.cpp
+new file mode 100644
+index 0000000..75b77a6
+--- /dev/null
++++ b/src/Cafe/Smash4/Smash4HotReload.cpp
+@@ -0,0 +1,1289 @@
++// Patch 0243: hot reload of mod files for local testing (Smash4HotReload.h; docs/hot-reload-research.md). std and zlib only.
++#include "Cafe/Smash4/Smash4HotReload.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <zlib.h>
++
++namespace Smash4HotReload
++{
++	namespace
++	{
++		// Sm4shExplorer's extension table (Utils.GetExtensionTable; tools/rf_check.py's EXT)
++		const char* const EXT[] = { "", ".bin", ".nuf", ".nut", ".efc", ".ptcl", ".mta", ".nud", ".omo", ".vbn", ".xmb", ".xmta", ".jtb",
++			".nhb", ".sb", ".pac", ".flp", ".ik", ".moi", ".sbwl", ".mtable", ".mscsb", ".nus3bank", ".sqb", ".vat", ".mir", ".cms", ".lvd",
++			".mfp", ".exi", ".obt", ".gya", ".h", ".log", ".mtmp", ".nhbxml", ".sa", ".tdb", ".xmbxml", ".hkt", ".HKX", ".mbm", ".gsh",
++			".xtal", ".nsh", ".rsm", ".vew", ".fbb", ".mmb", ".mpb", ".csb", ".nus3conf", ".nus3conf3d", ".mtb", ".spt", ".fnv", ".svt",
++			".local", ".brf", ".tex", ".texatlas", ".fgb", ".flx", ".lst", ".tinf", ".lm", ".msb", ".msbt", ".txt", ".tga" };
++		constexpr size_t EXT_N = sizeof(EXT) / sizeof(EXT[0]);
++
++		uint32_t RdLe(const uint8_t* p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
++		void WrLe(Bytes& b, size_t at, uint32_t v)
++		{
++			for (int k = 0; k < 4; k++)
++				b[at + k] = (uint8_t)(v >> (8 * k));
++		}
++		uint32_t RdBe(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
++		bool EndsWith(const std::string& s, const char* t)
++		{
++			const size_t n = strlen(t);
++			return s.size() >= n && s.compare(s.size() - n, n, t) == 0;
++		}
++		bool StartsWith(const std::string& s, const char* t) { return s.rfind(t, 0) == 0; }
++		std::string Leaf(const std::string& p)
++		{
++			std::string q = p;
++			if (!q.empty() && q.back() == '/')
++				q.pop_back();
++			const size_t k = q.find_last_of('/');
++			return k == std::string::npos ? q : q.substr(k + 1);
++		}
++		// the path below "data/" or "data(xx_yy)/"
++		std::string UnderRoot(const std::string& p)
++		{
++			const size_t k = p.find('/');
++			return k == std::string::npos ? p : p.substr(k + 1);
++		}
++		uint64_t Fnv(const uint8_t* d, size_t n, uint64_t h = 0xCBF29CE484222325ull)
++		{
++			for (size_t i = 0; i < n; i++)
++				h = (h ^ d[i]) * 0x100000001B3ull;
++			return h;
++		}
++		std::string Hex32(uint32_t v)
++		{
++			char b[16];
++			snprintf(b, sizeof(b), "0x%08x", v);
++			return b;
++		}
++	}
++
++	// ---------------------------------------------------------------- the table
++	void Table::Index()
++	{
++		idx.clear();
++		for (size_t i = 0; i < e.size(); i++)
++			idx[e[i].path] = i;
++	}
++	const Entry* Table::Find(const std::string& p) const
++	{
++		auto it = idx.find(p);
++		return it == idx.end() ? nullptr : &e[it->second];
++	}
++
++	bool Inflate(const uint8_t* d, size_t n, size_t want, Bytes& out)
++	{
++		out.assign(want, 0);
++		z_stream zs{};
++		if (inflateInit(&zs) != Z_OK)
++			return false;
++		zs.next_in = const_cast<Bytef*>(d);
++		zs.avail_in = (uInt)n;
++		zs.next_out = out.data();
++		zs.avail_out = (uInt)want;
++		const int r = inflate(&zs, Z_FINISH);
++		const size_t got = want - zs.avail_out;
++		inflateEnd(&zs);
++		return r == Z_STREAM_END && got == want;
++	}
++
++	bool ParseTable(const Bytes& raw, Table& out, std::string& why)
++	{
++		out = Table();
++		if (raw.size() < 0x80 || raw[0] != 'R' || raw[1] != 'F')
++		{
++			why = "not a resource table (no RF header)";
++			return false;
++		}
++		const uint32_t ress = RdLe(&raw[0x10]), ts = RdLe(&raw[0x14]), clen = RdLe(&raw[0x18]), dlen = RdLe(&raw[0x1C]),
++			namesOff = RdLe(&raw[0x20]);
++		if ((uint64_t)clen + 0x80 > raw.size() || dlen > (256u << 20) || ress < 0x18 || namesOff < 0x80)
++		{
++			why = "the header's sizes don't fit the file (half-written?)";
++			return false;
++		}
++		Bytes f;
++		if (!Inflate(&raw[0x80], clen, dlen, f))
++		{
++			why = "its body doesn't inflate (half-written?)";
++			return false;
++		}
++		const size_t count = (ress - 0x18) / 24;
++		if (0x18 + count * 24 > f.size() || namesOff - 0x80 > f.size())
++		{
++			why = "its entries don't fit its body";
++			return false;
++		}
++		const size_t names = namesOff - 0x80;
++		std::vector<std::string> parts(256);
++		out.ts = ts;
++		out.e.reserve(count);
++		for (size_t i = 0; i < count; i++)
++		{
++			const uint8_t* p = &f[0x18 + 24 * i];
++			Entry en;
++			en.off = RdLe(p);
++			en.nameInfo = RdLe(p + 4);
++			en.cmp = RdLe(p + 8);
++			en.dec = RdLe(p + 12);
++			en.ts = RdLe(p + 16);
++			en.flags = RdLe(p + 20);
++			const uint32_t no = en.nameInfo & 0xFFFFFF, ext = en.nameInfo >> 24;
++			size_t at = names + 4 + no;
++			if (at >= f.size())
++			{
++				why = "a name past the names' end";
++				return false;
++			}
++			std::string name;
++			while (at < f.size() && f[at])
++				name += (char)f[at++];
++			name += ext < EXT_N ? EXT[ext] : ".?";
++			const uint32_t depth = en.flags & 0xFF;
++			if (depth == 0 || depth > parts.size())
++			{
++				why = "an entry with no depth";
++				return false;
++			}
++			parts[depth - 1] = name;
++			for (uint32_t k = 0; k < depth; k++)
++				en.path += parts[k];
++			out.e.push_back(std::move(en));
++		}
++		out.Index();
++		return true;
++	}
++
++	Bytes BuildTable(const std::vector<Entry>& entries, uint32_t ts)
++	{
++		Bytes names = { 0, 0, 0, 0 }, body(0x18, 0);
++		for (const Entry& en : entries)
++		{
++			std::string name = en.Folder() ? Leaf(en.path) + "/" : Leaf(en.path);
++			uint32_t ext = 0;
++			if (!en.Folder())
++				for (uint32_t k = 1; k < EXT_N; k++)
++					if (EndsWith(name, EXT[k]) && name.size() > strlen(EXT[k]))
++					{
++						ext = k;
++						name.resize(name.size() - strlen(EXT[k]));
++						break;
++					}
++			const uint32_t no = (uint32_t)names.size() - 4;
++			names.insert(names.end(), name.begin(), name.end());
++			names.push_back(0);
++			uint32_t depth = 0;
++			for (size_t k = 0; k + 1 < en.path.size(); k++)
++				depth += en.path[k] == '/';
++			depth += 1;
++			const size_t at = body.size();
++			body.resize(at + 24);
++			WrLe(body, at, en.off);
++			WrLe(body, at + 4, no | ext << 24);
++			WrLe(body, at + 8, en.cmp);
++			WrLe(body, at + 12, en.dec);
++			WrLe(body, at + 16, en.ts);
++			WrLe(body, at + 20, (en.flags & ~0xFFu) | depth);
++		}
++		const uint32_t namesOff = (uint32_t)body.size() + 0x80;
++		Bytes fin = body;
++		fin.insert(fin.end(), names.begin(), names.end());
++		uLongf cl = compressBound((uLong)fin.size());
++		Bytes comp(cl);
++		compress2(comp.data(), &cl, fin.data(), (uLong)fin.size(), 6);
++		comp.resize(cl);
++		Bytes out(0x80, 0);
++		out[0] = 'R', out[1] = 'F', out[2] = 6;
++		WrLe(out, 0x10, (uint32_t)(body.size()));
++		WrLe(out, 0x14, ts);
++		WrLe(out, 0x18, (uint32_t)comp.size());
++		WrLe(out, 0x1C, (uint32_t)fin.size());
++		WrLe(out, 0x20, namesOff);
++		WrLe(out, 0x24, (uint32_t)names.size());
++		out.insert(out.end(), comp.begin(), comp.end());
++		return out;
++	}
++
++	std::string PackageOf(const Table& t, const std::string& path)
++	{
++		std::string q = path;
++		if (!q.empty() && q.back() == '/')
++			q.pop_back();
++		for (size_t k = q.find_last_of('/'); k != std::string::npos && k > 0; k = q.find_last_of('/', k - 1))
++		{
++			const std::string folder = q.substr(0, k + 1);
++			if (const Entry* e = t.Find(folder); e && (e->flags & RF_PACKAGE))
++				return folder;
++			if (k == 0)
++				break;
++		}
++		return std::string();
++	}
++
++	// ---------------------------------------------------------------- kinds
++	Kind KindOf(const std::string& p)
++	{
++		const std::string b = UnderRoot(p), leaf = Leaf(p);
++		if (StartsWith(leaf, "resource"))
++			return Kind::Table;
++		if (b.find("/script/animcmd/") != std::string::npos && EndsWith(leaf, ".bin"))
++			return Kind::Acmd;
++		if (StartsWith(b, "param/fighter/fighter_param") && EndsWith(leaf, ".bin"))
++			return Kind::FighterParam;
++		if (EndsWith(leaf, ".mpb") && b.find("fighter/") != std::string::npos)
++			return Kind::Vl;
++		if (EndsWith(leaf, ".mscsb"))
++			return Kind::Msc;
++		if (b.find("/effect/") != std::string::npos || StartsWith(b, "effect/") || EndsWith(leaf, ".ptcl") || EndsWith(leaf, ".efc") ||
++			EndsWith(leaf, ".eff"))
++			return Kind::Effect;
++		if (EndsWith(leaf, ".nud") || EndsWith(leaf, ".nut") || EndsWith(leaf, ".vbn") || b.find("/model/") != std::string::npos)
++			return Kind::Model;
++		if (EndsWith(leaf, ".omo") || EndsWith(leaf, ".mtable") || b.find("/motion/") != std::string::npos)
++			return Kind::Motion;
++		if (StartsWith(b, "sound/") || EndsWith(leaf, ".nus3bank") || EndsWith(leaf, ".nus3audio"))
++			return Kind::Sound;
++		if (StartsWith(b, "stage/"))
++			return Kind::Stage;
++		if (StartsWith(b, "ui/") || StartsWith(b, "param/ui/"))
++			return Kind::Ui;
++		return Kind::Other;
++	}
++	const char* KindName(Kind k)
++	{
++		switch (k)
++		{
++		case Kind::Acmd: return "ACMD";
++		case Kind::FighterParam: return "fighter params";
++		case Kind::Vl: return "vl params";
++		case Kind::Msc: return "MSC";
++		case Kind::Effect: return "effect";
++		case Kind::Model: return "model";
++		case Kind::Motion: return "motion";
++		case Kind::Sound: return "sound";
++		case Kind::Stage: return "stage";
++		case Kind::Ui: return "UI";
++		case Kind::Table: return "resource table";
++		default: return "file";
++		}
++	}
++	const char* WhenName(When w)
++	{
++		switch (w)
++		{
++		case When::Reset: return "reset";
++		case When::NextMatch: return "next match";
++		case When::NextLoad: return "next load";
++		case When::Restart: return "restart";
++		default: return "refused";
++		}
++	}
++
++	// ---------------------------------------------------------------- tables compared (tools/rf_diff.py)
++	std::vector<TableChange> DiffTables(const Table& a, const Table& b)
++	{
++		std::vector<TableChange> out;
++		for (const Entry& e : b.e)
++		{
++			const Entry* o = a.Find(e.path);
++			TableChange c;
++			c.path = e.path;
++			c.after = e;
++			if (!o)
++			{
++				c.type = TableChange::Added;
++				c.note = std::string(PackageOf(b, e.path).empty() ? (e.Loose() ? "loose" : e.Folder() ? "folder" : "base") : "in-package") +
++					": the running game has no node for it";
++				out.push_back(c);
++				continue;
++			}
++			c.before = *o;
++			if (o->off == e.off && o->cmp == e.cmp && o->dec == e.dec)
++			{
++				if (o->flags != e.flags)
++				{
++					c.type = TableChange::Flags;
++					c.note = Hex32(o->flags) + " -> " + Hex32(e.flags);
++					out.push_back(c);
++				}
++				continue;
++			}
++			c.type = TableChange::Changed;
++			const std::string pkg = PackageOf(b, e.path);
++			if (!pkg.empty())
++				c.note = "moved / resized inside " + pkg + ": read at the old place by the running game";
++			else if (e.Loose() && e.cmp < o->cmp)
++				c.note = "loose file shorter than the running table says: the load would retry forever (hang)";
++			else if (e.Loose() && e.cmp > o->cmp)
++				c.note = "loose file longer: the running game reads only the old " + std::to_string(o->cmp) + " bytes";
++			else
++				c.note = e.Folder() ? (e.flags & RF_PACKAGE ? "package" : "folder") : e.Loose() ? "loose" : "base";
++			out.push_back(c);
++		}
++		for (const Entry& e : a.e)
++			if (!b.Find(e.path))
++			{
++				TableChange c;
++				c.type = TableChange::Removed;
++				c.path = e.path;
++				c.before = e;
++				c.note = e.Folder() ? "folder" : e.Loose() ? "loose" : "base";
++				out.push_back(c);
++			}
++		std::sort(out.begin(), out.end(), [](const TableChange& x, const TableChange& y) { return x.path < y.path; });
++		return out;
++	}
++
++	bool OrderKept(const Table& live, const Table& now, std::string& why)
++	{
++		size_t at = 0;
++		for (const Entry& e : live.e)
++		{
++			auto k = now.idx.find(e.path);
++			if (k == now.idx.end())
++			{
++				why = e.path + " is not in the new table";
++				return false;
++			}
++			if (k->second < at)
++			{
++				why = e.path + " moved before an entry it followed";
++				return false;
++			}
++			at = k->second;
++		}
++		return true;
++	}
++
++	bool CraftTable(const Bytes& raw, const Table& live, uint32_t ts, Bytes& out, uint32_t& added, std::string& why)
++	{
++		Table now;
++		if (!ParseTable(raw, now, why))
++			return false;
++		if (!OrderKept(live, now, why))
++			return false;
++		const uint32_t clen = RdLe(&raw[0x18]), dlen = RdLe(&raw[0x1C]);
++		Bytes f;
++		if (!Inflate(&raw[0x80], clen, dlen, f))
++		{
++			why = "its body doesn't inflate";
++			return false;
++		}
++		added = 0;
++		for (size_t i = 0; i < now.e.size(); i++)
++		{
++			const size_t at = 0x18 + 24 * i;
++			const Entry* l = live.Find(now.e[i].path);
++			if (!l)
++			{
++				added += now.e[i].Folder() ? 0 : 1;
++				continue;
++			}
++			WrLe(f, at, l->off);
++			WrLe(f, at + 8, l->cmp);
++			WrLe(f, at + 12, l->dec);
++			WrLe(f, at + 16, l->ts);
++			WrLe(f, at + 20, (l->flags & ~0xFFu) | (now.e[i].flags & 0xFF));
++		}
++		uLongf cl = compressBound((uLong)f.size());
++		Bytes comp(cl);
++		if (compress2(comp.data(), &cl, f.data(), (uLong)f.size(), 6) != Z_OK)
++		{
++			why = "deflate failed";
++			return false;
++		}
++		comp.resize(cl);
++		out.assign(raw.begin(), raw.begin() + 0x80);
++		WrLe(out, 0x14, ts);
++		WrLe(out, 0x18, (uint32_t)comp.size());
++		out.insert(out.end(), comp.begin(), comp.end());
++		return true;
++	}
++
++	std::string Scrub(std::string t)
++	{
++		for (const char* var : { "USERPROFILE", "HOME", "USERNAME", "USER", "LOGNAME" })
++		{
++			const char* v = std::getenv(var);
++			if (!v || strlen(v) < 3)
++				continue;
++			const std::string s = v;
++			std::string alt = s;
++			std::replace(alt.begin(), alt.end(), '\\', '/');
++			for (const std::string& needle : { s, alt })
++				for (size_t k = t.find(needle); k != std::string::npos; k = t.find(needle, k))
++					t.replace(k, needle.size(), "<user>"), k += 6;
++		}
++		return t;
++	}
++
++	// ---------------------------------------------------------------- the plan
++	size_t Plan::Count(When w) const
++	{
++		return (size_t)std::count_if(items.begin(), items.end(), [w](const Item& i) { return i.when == w; });
++	}
++	std::string Plan::Line() const
++	{
++		if (fatal)
++			return "nothing loaded: " + fatalWhy;
++		std::string t = std::to_string(items.size()) + " file(s) changed";
++		const size_t r = Count(When::Reset), m = Count(When::NextMatch) + Count(When::NextLoad), s = Count(When::Restart);
++		if (r)
++			t += ", " + std::to_string(r) + " at the next training reset";
++		if (m)
++			t += ", " + std::to_string(m) + " at the next match";
++		if (s)
++			t += ", " + std::to_string(s) + " need a restart";
++		if (!refused.empty())
++			t += ", " + std::to_string(refused.size()) + " refused";
++		return t;
++	}
++
++	Plan MakePlan(const Table& live, const Table* now, const Listing& disk, const std::set<std::string>& changed, const ReadFn& read,
++		bool newFilesAllowed)
++	{
++		Plan plan;
++		plan.tableChanged = now != nullptr;
++		plan.table = now ? *now : live;
++		const Table& t = plan.table;
++		auto fatal = [&](const std::string& why) {
++			if (!plan.fatal)
++				plan.fatalWhy = why;
++			plan.fatal = true;
++		};
++		// a file the running game knows that is gone (from the table or from the folder): it would hang loading it
++		if (now)
++			for (const Entry& e : live.e)
++				if (!e.Folder() && e.Loose() && !t.Find(e.path))
++					fatal(e.path + " was removed from the table (the game would hang the next time it loads it): restore it, or restart Cemu");
++		std::set<std::string> cand = changed;
++		if (now)
++			for (const Entry& e : t.e)
++			{
++				if (e.Folder())
++				{
++					const Entry* o = live.Find(e.path);
++					if (o && (e.flags & RF_PACKAGE) && (o->off != e.off || o->cmp != e.cmp || o->dec != e.dec))
++						plan.refused.push_back(e.path + ": a package rebuilt (its files move inside it): needs a restart");
++					continue;
++				}
++				const Entry* o = live.Find(e.path);
++				if (!o || o->off != e.off || o->cmp != e.cmp || o->dec != e.dec)
++					cand.insert(e.path);
++			}
++		for (const std::string& p : cand)
++		{
++			if (KindOf(p) == Kind::Table)
++				continue;
++			const Entry* e = t.Find(p);
++			const Entry* l = live.Find(p);
++			auto d = disk.find(p);
++			if (d == disk.end())
++			{
++				if (l && l->Loose())
++					fatal(p + " is gone from the mod folder but the game still has it in its table (it would hang loading it): restore it, "
++						"or restart Cemu");
++				continue;
++			}
++			if (!e)
++			{
++				plan.refused.push_back(p + ": not in the resource table (export with Sm4shExplorer: it adds new files to the table)");
++				continue;
++			}
++			const std::string pkg = PackageOf(t, p);
++			if (!pkg.empty())
++			{
++				plan.refused.push_back(p + ": inside the package " + pkg + ": needs a restart");
++				continue;
++			}
++			if (!e->Loose())
++			{
++				plan.refused.push_back(p + ": not a loose patch file in the table (flags " + Hex32(e->flags) + "): needs a restart");
++				continue;
++			}
++			if (d->second.size != e->cmp)
++			{
++				const bool hang = l && d->second.size < l->cmp;
++				plan.refused.push_back(p + ": " + std::to_string(d->second.size) + " bytes on disk, the table says " + std::to_string(e->cmp) +
++					" (export again with Sm4shExplorer: it rebuilds the table)" + (hang ? "; WARNING: the game would hang if it loads it now" : ""));
++				continue;
++			}
++			Item it;
++			it.path = p;
++			it.kind = KindOf(p);
++			it.now = *e;
++			it.isNew = !l;
++			if (l)
++				it.live = *l;
++			it.sizeChanged = l && (l->cmp != e->cmp || l->dec != e->dec);
++			it.disk = d->second;
++			if (it.isNew && !newFilesAllowed)
++			{
++				it.when = When::Restart;
++				it.why = "a new file: needs a restart (CEMU_SMASH4_HOTRELOAD_NEW=game adds it through the game's own table refresh)";
++				plan.items.push_back(std::move(it));
++				continue;
++			}
++			Bytes raw;
++			std::string why;
++			if (!read(d->second, raw, why) || raw.size() != e->cmp)
++			{
++				plan.refused.push_back(p + ": can't be read (" + (why.empty() ? std::string("its size changed while read") : why) + ")");
++				continue;
++			}
++			if (e->cmp != e->dec)
++			{
++				if (!Inflate(raw.data(), raw.size(), e->dec, it.data))
++				{
++					plan.refused.push_back(p + ": the table says it's compressed (" + std::to_string(e->cmp) + " -> " + std::to_string(e->dec) +
++						" bytes) but it doesn't inflate to that");
++					continue;
++				}
++			}
++			else
++				it.data = std::move(raw);
++			const std::string leaf = Leaf(p);
++			if (leaf == "wifi.lm" || leaf == "menu.msbt" || leaf == "ui_button_sequence.bin")
++			{
++				it.when = When::Restart;
++				it.why = "0221 edits this file as it loads (the Add Friend button): needs a restart";
++			}
++			else if (it.isNew)
++			{
++				it.when = When::NextLoad;
++				it.why = "a new file: added to the game's table; the game reads it the first time it asks for it";
++			}
++			else if (it.kind == Kind::Acmd)
++			{
++				it.when = When::Reset;
++				it.why = "swapped at the training reset (the fighters' and weapons' script sets), and loaded fresh at the next match";
++			}
++			else if (it.kind == Kind::FighterParam)
++			{
++				it.when = When::Reset;
++				it.why = "read and parsed again at the training reset (FighterParamManager)";
++			}
++			else if (it.kind == Kind::Msc || it.kind == Kind::Vl || it.kind == Kind::Motion || it.kind == Kind::Model ||
++				it.kind == Kind::Effect || it.kind == Kind::Sound || it.kind == Kind::Stage)
++			{
++				it.when = When::NextMatch;
++				it.why = std::string(KindName(it.kind)) + ": loaded fresh at the next match (a file the game keeps loaded the whole session "
++					"needs a restart: the log says which)";
++			}
++			else
++			{
++				it.when = When::NextLoad;
++				it.why = "loaded fresh the next time the game loads it";
++			}
++			plan.items.push_back(std::move(it));
++		}
++		std::sort(plan.items.begin(), plan.items.end(), [](const Item& a, const Item& b) { return a.path < b.path; });
++		if (plan.fatal)
++			for (Item& it : plan.items)
++			{
++				it.when = When::Refused;
++				it.why = "nothing loaded: " + plan.fatalWhy;
++			}
++		return plan;
++	}
++
++	void ApplyToLive(Table& live, const Plan& plan, const std::set<std::string>& applied)
++	{
++		bool added = false;
++		for (const Item& it : plan.items)
++		{
++			if (!applied.count(it.path))
++				continue;
++			auto k = live.idx.find(it.path);
++			if (k != live.idx.end())
++				live.e[k->second] = it.now;
++			else
++			{
++				// its folders first (in the new table's order), then the file
++				std::string q;
++				for (size_t s = it.path.find('/'); s != std::string::npos; s = it.path.find('/', s + 1))
++				{
++					q = it.path.substr(0, s + 1);
++					if (!live.Find(q))
++					{
++						if (const Entry* f = plan.table.Find(q))
++							live.e.push_back(*f);
++						live.idx[q] = live.e.size() - 1;
++					}
++				}
++				live.e.push_back(it.now);
++				live.idx[it.path] = live.e.size() - 1;
++				added = true;
++			}
++		}
++		if (added)
++			live.Index();
++	}
++
++	// ---------------------------------------------------------------- the watcher
++	bool ListRoots(const std::vector<Root>& roots, Listing& out, std::string& why)
++	{
++		out.clear();
++		std::error_code ec;
++		for (const Root& r : roots)
++		{
++			if (!fs::is_directory(r.dir, ec))
++				continue;
++			const size_t base = r.dir.generic_u8string().size() + 1;
++			for (auto it = fs::recursive_directory_iterator(r.dir, fs::directory_options::skip_permission_denied, ec);
++				!ec && it != fs::recursive_directory_iterator(); it.increment(ec))
++			{
++				if (!it->is_regular_file(ec))
++					continue;
++				const auto u8 = it->path().generic_u8string();
++				if (u8.size() <= base)
++					continue;
++				std::string rel((const char*)u8.data() + base, u8.size() - base);
++				DiskFile f;
++				f.size = it->file_size(ec);
++				f.mtime = (int64_t)it->last_write_time(ec).time_since_epoch().count();
++				f.host = it->path();
++				f.priority = r.priority;
++				f.redirect = r.redirect;
++				auto old = out.find(rel);
++				if (old == out.end() || old->second.priority < r.priority)
++					out[rel] = f;
++			}
++			if (ec)
++			{
++				why = "a mod folder couldn't be listed (" + ec.message() + ")";
++				return false;
++			}
++		}
++		return true;
++	}
++
++	Watcher::Watcher(Options o) : m_o(std::move(o))
++	{
++		if (!m_o.nowMs)
++			m_o.nowMs = [] {
++				return (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++			};
++		if (!m_o.list)
++		{
++			const std::vector<Root> roots = m_o.roots;
++			m_o.list = [roots](Listing& l, std::string& why) { return ListRoots(roots, l, why); };
++		}
++	}
++	bool Watcher::IsTable(const std::string& path) const
++	{
++		return path.find('/') == std::string::npos && StartsWith(path, "resource");
++	}
++	bool Watcher::Hash(const DiskFile& f, uint64_t& h)
++	{
++		if (m_o.hash)
++			return m_o.hash(f, h);
++		std::ifstream in(f.host, std::ios::binary);
++		if (!in)
++			return false;
++		std::vector<char> buf(1 << 16);
++		uint64_t acc = 0xCBF29CE484222325ull, n = 0;
++		while (in)
++		{
++			in.read(buf.data(), (std::streamsize)buf.size());
++			const std::streamsize got = in.gcount();
++			if (got <= 0)
++				break;
++			acc = Fnv((const uint8_t*)buf.data(), (size_t)got, acc);
++			n += (uint64_t)got;
++		}
++		h = acc ^ n;
++		return true;
++	}
++	bool Watcher::Start(std::string& why)
++	{
++		if (!m_o.list(m_base, why))
++			return false;
++		m_last = m_base;
++		// the baseline's content hashes (small files at once; the rest is compared by size and time only)
++		for (auto& [p, f] : m_base)
++		{
++			uint64_t h;
++			if (f.size <= (8u << 20) && !IsTable(p) && Hash(f, h))
++				m_hash[p] = h;
++		}
++		return true;
++	}
++	bool Watcher::Poll(std::set<std::string>& changed, Listing& listing, std::string& note)
++	{
++		m_polls++;
++		changed.clear();
++		note.clear();
++		Listing now;
++		std::string why;
++		if (!m_o.list(now, why))
++		{
++			note = why;
++			return false;
++		}
++		const int64_t t = m_o.nowMs();
++		bool moved = now.size() != m_last.size();
++		for (auto it = now.begin(), jt = m_last.begin(); !moved && it != now.end(); ++it, ++jt)
++			moved = it->first != jt->first || it->second.size != jt->second.size || it->second.mtime != jt->second.mtime;
++		if (moved)
++		{
++			for (auto& [p, f] : now)
++				if (IsTable(p))
++				{
++					auto o = m_last.find(p);
++					if (o == m_last.end() || o->second.size != f.size || o->second.mtime != f.mtime)
++						m_tableSeen = true;
++				}
++			m_lastChangeMs = t;
++			if (m_firstChangeMs < 0)
++				m_firstChangeMs = t;
++		}
++		m_last = now;
++		if (m_firstChangeMs < 0 || t - m_lastChangeMs < (int64_t)m_o.settleMs)
++			return false;
++		// settled: what differs from the baseline
++		bool tableChanged = false;
++		for (auto& [p, f] : now)
++		{
++			auto b = m_base.find(p);
++			if (b != m_base.end() && b->second.size == f.size && b->second.mtime == f.mtime)
++				continue;
++			if (IsTable(p))
++			{
++				tableChanged = true;
++				continue;
++			}
++			if (b != m_base.end() && b->second.size == f.size)
++			{
++				auto h = m_hash.find(p);
++				uint64_t nh;
++				if (h != m_hash.end() && Hash(f, nh) && nh == h->second)
++					continue;                          // rewritten with the same bytes (an export writes every file)
++			}
++			changed.insert(p);
++		}
++		for (auto& [p, f] : m_base)
++			if (!now.count(p) && !IsTable(p))
++				changed.insert(p);
++		if (!changed.empty() && !tableChanged && !m_tableSeen && t - m_lastChangeMs < (int64_t)(m_o.settleMs + m_o.tableGraceMs))
++		{
++			note = "waiting for the table";             // Sm4shExplorer writes it last; a same-size edit by hand never changes it
++			changed.clear();
++			return false;
++		}
++		m_firstChangeMs = m_lastChangeMs = -1;
++		m_tableSeen = false;
++		listing = now;
++		if (changed.empty() && !tableChanged)
++		{
++			Accept(now);                                // only times touched: nothing to do
++			return false;
++		}
++		if (tableChanged)
++			note = "the table changed";
++		return true;
++	}
++	void Watcher::Accept(const Listing& listing)
++	{
++		for (auto& [p, f] : listing)
++		{
++			auto b = m_base.find(p);
++			if (b != m_base.end() && b->second.size == f.size && b->second.mtime == f.mtime)
++				continue;
++			uint64_t h;
++			if (f.size <= (8u << 20) && !IsTable(p) && Hash(f, h))
++				m_hash[p] = h;
++			else
++				m_hash.erase(p);
++		}
++		for (auto it = m_hash.begin(); it != m_hash.end();)
++			it = listing.count(it->first) ? std::next(it) : m_hash.erase(it);
++		m_base = listing;
++		m_last = listing;
++	}
++
++	// ---------------------------------------------------------------- the guest side
++	std::string NodeInfo::Text() const
++	{
++		char b[160];
++		snprintf(b, sizeof(b), "node 0x%08x%s flags 0x%04x refs %u locks %u%s data 0x%08x cmp %u dec %u", node, eff != node ? " (a clone)" : "",
++			flags, refs, locks & 0x7FFF, (locks & 0x8000) ? " (pinned)" : "", data, cmp, dec);
++		return b;
++	}
++	NodeInfo ReadNode(Guest& g, uint32_t node)
++	{
++		NodeInfo n;
++		n.node = n.eff = node;
++		if (!node || !g.Mapped(node, 0x2C))
++			return n;
++		const uint32_t orig = g.R32(node);
++		if (orig && g.Mapped(orig, 0x2C))
++			n.eff = orig;
++		n.flags = g.R16(node + 0x10);
++		n.refs = g.R16(node + 0x1C);
++		n.locks = g.R16(node + 0x1E);
++		n.data = g.R32(node + 0x14);
++		n.off = g.R32(n.eff + 0x20);
++		n.cmp = g.R32(n.eff + 0x24);
++		n.dec = g.R32(n.eff + 0x28);
++		return n;
++	}
++	namespace
++	{
++		bool Str(Guest& g, uint32_t a, uint32_t max, std::string& out)
++		{
++			for (uint32_t k = 0; k < max; k++)
++			{
++				if (!g.Mapped(a + k, 1))
++					return false;
++				const char c = (char)g.R8(a + k);
++				if (!c)
++					return true;
++				out += c;
++			}
++			return true;
++		}
++		uint32_t Chunk(Guest& g, uint32_t nt, uint32_t idx, uint32_t off)
++		{
++			const uint32_t chunks = g.R32(nt + 0x408);
++			if (!g.Mapped(chunks + 4 * idx, 4))
++				return 0;
++			const uint32_t c = g.R32(chunks + 4 * idx);
++			return g.Mapped(c + 4 + off, 1) ? c + 4 + off : 0;
++		}
++	}
++	// 0x032EAE5C's way (the same as 0221's AfaName)
++	bool NodeName(Guest& g, uint32_t ctx, uint32_t node, std::string& out)
++	{
++		const uint32_t nt = ctx + A::CTX_NAMES;
++		if (!g.Mapped(nt, 0x40C) || !g.Mapped(node, 0x2C))
++			return false;
++		const uint32_t w = g.R32(node + 0x18);
++		const uint32_t p = Chunk(g, nt, (w >> 13) & 0x3FF, w & 0x1FFF);
++		if (!p)
++			return false;
++		if (w & 0x800000)
++		{
++			if (!g.Mapped(p, 2))
++				return false;
++			const uint32_t b0 = g.R8(p), b1 = g.R8(p + 1);
++			const uint32_t ref = (w & 0x7FFFFF) - (((b0 >> 6) << 8) | b1);
++			const uint32_t q = Chunk(g, nt, (ref >> 13) & 0x7FFFF, ref & 0x1FFF);
++			if (!q || !Str(g, q, (b0 & 0x3F) + 4, out) || !Str(g, p + 2, 256, out))
++				return false;
++		}
++		else if (!Str(g, p, 256, out))
++			return false;
++		if (const uint32_t ext = w >> 24)
++		{
++			const uint32_t e = g.R32(nt + 4 * ext);
++			const uint32_t q = Chunk(g, nt, (e >> 13) & 0x7FFFF, e & 0x1FFF);
++			if (!q || !Str(g, q, 256, out))
++				return false;
++		}
++		return true;
++	}
++	// 0x032D4EB0's way, from the node up to the root (its own parent); the root's own name too when it has one (the table's first entry,
++	// "data/", is either the root or its child: the paths come out as the table writes them either way)
++	bool NodePath(Guest& g, uint32_t ctx, uint32_t node, std::string& out)
++	{
++		out.clear();
++		std::vector<uint32_t> chain;
++		for (uint32_t n = node; n && chain.size() < 64; )
++		{
++			if (!g.Mapped(n, 0x2C))
++				return false;
++			chain.push_back(n);
++			const uint32_t parent = g.R32(n + 4);
++			if (parent == n)
++				break;
++			n = parent;
++		}
++		for (auto it = chain.rbegin(); it != chain.rend(); ++it)
++		{
++			std::string name;
++			if (!NodeName(g, ctx, *it, name))
++			{
++				if (it == chain.rbegin())
++					continue;                          // a root with no name
++				return false;
++			}
++			out += name;
++		}
++		return true;
++	}
++	uint32_t FindNode(Guest& g, uint32_t ctx, const std::string& path)
++	{
++		if (!g.Mapped(ctx + A::CTX_ROOT, 4))
++			return 0;
++		uint32_t n = g.R32(ctx + A::CTX_ROOT);
++		size_t at = 0;
++		{
++			std::string rootName;
++			if (n && NodeName(g, ctx, n, rootName) && !rootName.empty() && path.compare(0, rootName.size(), rootName) == 0)
++				at = rootName.size();
++		}
++		while (n && at < path.size())
++		{
++			const size_t s = path.find('/', at);
++			const std::string comp = s == std::string::npos ? path.substr(at) : path.substr(at, s - at + 1);
++			at = s == std::string::npos ? path.size() : s + 1;
++			if (!g.Mapped(n, 0x2C))
++				return 0;
++			uint32_t c = g.R32(n + 8), found = 0;
++			for (uint32_t guard = 0; c && guard < 100000; guard++)
++			{
++				std::string name;
++				if (!g.Mapped(c, 0x2C) || !NodeName(g, ctx, c, name))
++					return 0;
++				if (name == comp)
++				{
++					found = c;
++					break;
++				}
++				c = g.R32(c + 0xC);
++			}
++			n = found;
++		}
++		return n;
++	}
++	uint32_t CountFlag(Guest& g, uint32_t ctx, uint16_t flag, uint32_t max)
++	{
++		if (!g.Mapped(ctx + A::CTX_ROOT, 4))
++			return 0;
++		std::vector<uint32_t> stack = { g.R32(ctx + A::CTX_ROOT) };
++		uint32_t count = 0, seen = 0;
++		while (!stack.empty() && seen < max)
++		{
++			const uint32_t n = stack.back();
++			stack.pop_back();
++			if (!n || !g.Mapped(n, 0x2C))
++				continue;
++			seen++;
++			if (g.R16(n + 0x10) & flag)
++				count++;
++			if (const uint32_t c = g.R32(n + 8))
++				stack.push_back(c);
++			if (const uint32_t s = g.R32(n + 0xC))
++				stack.push_back(s);
++		}
++		return count;
++	}
++
++	const char* NodeResultName(NodeResult r)
++	{
++		switch (r)
++		{
++		case NodeResult::NoNode: return "no node";
++		case NodeResult::Sized: return "sizes set (not loaded: the next load reads the new file)";
++		case NodeResult::Replaced: return "loaded copy replaced";
++		case NodeResult::Deferred: return "locked (in use): left for a later safe point";
++		case NodeResult::Same: return "already the new bytes";
++		default: return "failed";
++		}
++	}
++
++	NodeResult RefreshNode(Guest& g, uint32_t ctx, uint32_t node, const Item& it, std::string& why)
++	{
++		const NodeInfo n = ReadNode(g, node);
++		if (!node || !g.Mapped(node, 0x2C))
++			return NodeResult::NoNode;
++		const uint32_t size = (uint32_t)it.data.size();
++		auto sizes = [&] {
++			g.W32(n.eff + 0x20, it.now.off);
++			g.W32(n.eff + 0x24, it.now.cmp);
++			g.W32(n.eff + 0x28, it.now.dec);
++		};
++		if (n.flags & 0x40)
++		{
++			why = "a reload of it is pending";
++			return NodeResult::Deferred;
++		}
++		if (n.locks & 0x7FFF)
++		{
++			why = n.Text();
++			return NodeResult::Deferred;
++		}
++		if (!n.loaded())
++		{
++			sizes();
++			return NodeResult::Sized;
++		}
++		if (n.dec == size && g.Mapped(n.data, size))
++		{
++			bool same = true;
++			for (uint32_t k = 0; same && k < size; k += 4)
++			{
++				uint32_t w = 0;
++				for (uint32_t j = 0; j < 4 && k + j < size; j++)
++					w |= (uint32_t)it.data[k + j] << (24 - 8 * j);
++				uint32_t gw = 0;
++				for (uint32_t j = 0; j < 4 && k + j < size; j++)
++					gw |= (uint32_t)g.R8(n.data + k + j) << (24 - 8 * j);
++				same = w == gw;
++			}
++			if (same)
++			{
++				sizes();
++				return NodeResult::Same;
++			}
++		}
++		// a new block as the game makes its own (0221's way), the node pinned meanwhile so the allocator's last passes leave its block
++		const uint16_t lock = g.R16(node + 0x1E);
++		g.W16(node + 0x1E, (uint16_t)(0x8000 | (std::max)(lock & 0x7FFF, 1)));
++		const uint32_t align = g.Call(A::NODE_ALIGN, { ctx, node });
++		const uint32_t buf = g.Call(A::NODE_ALLOC, { ctx, size + 0x80, align, node, 1, 1 });
++		g.W16(node + 0x1E, lock);
++		if (!buf || !g.Mapped(buf, size + 0x80))
++		{
++			why = "no room in the resource heap for " + std::to_string(size) + " bytes";
++			return NodeResult::Failed;
++		}
++		if (g.R32(node + 0x14) != n.data || !(g.R16(node + 0x10) & 8))
++		{
++			g.Call(A::BLOCK_FREE, { ctx, buf, node });
++			why = "its block changed while the new one was made";
++			return NodeResult::Failed;
++		}
++		g.Write(buf, it.data.data(), size);
++		g.Call(A::NODE_FREE_DATA, { ctx, node });
++		const uint32_t heap = g.Call(A::NODE_HEAP, { ctx, node });
++		g.Call(A::NODE_OWNER, { heap, buf, node });
++		g.W32(node + 0x14, buf);
++		sizes();
++		return NodeResult::Replaced;
++	}
++
++	namespace
++	{
++		struct HolderDesc
++		{
++			uint32_t ptr, slots, stride;
++			std::vector<std::pair<uint32_t, uint32_t>> pairs;   // (the Resource's node word, the set head) in a slot
++			std::vector<std::pair<uint32_t, uint32_t>> words;   // (the Resource's node word, the data word) in the holder itself
++		};
++		const HolderDesc& Fighters()
++		{
++			// 0x02E420F8 (a fighter kind's slot: game +0x10/+0x14, expression +0x18/+0x1C, sound +0x20/+0x24, effect +0x28/+0x2C);
++			// 0x02E41E1C (the common files: game +0x410 -> +0x430, expression +0x418 -> +0x434, sound +0x420 -> +0x438, effect +0x428 -> +0x43C)
++			static const HolderDesc d{ A::FIGHTER_HOLDER, 16, 0x40, { { 0x10, 0x14 }, { 0x18, 0x1C }, { 0x20, 0x24 }, { 0x28, 0x2C } },
++				{ { 0x410, 0x430 }, { 0x418, 0x434 }, { 0x420, 0x438 }, { 0x428, 0x43C } } };
++			return d;
++		}
++		const HolderDesc& Weapons()
++		{
++			// 0x0320D588 (a weapon kind's slot: game +0x10/+0x14, sound +0x18/+0x1C, effect +0x20/+0x24)
++			static const HolderDesc d{ A::WEAPON_HOLDER, 0x80, 0x28, { { 0x10, 0x14 }, { 0x18, 0x1C }, { 0x20, 0x24 } }, {} };
++			return d;
++		}
++		// every set node of every live slot of a holder (the callback gets the set node's address)
++		template<typename F>
++		void EachSetNode(Guest& g, const HolderDesc& d, F&& f)
++		{
++			const uint32_t h = g.Mapped(d.ptr, 4) ? g.R32(d.ptr) : 0;
++			if (!h || !g.Mapped(h, d.slots * d.stride))
++				return;
++			for (uint32_t s = 0; s < d.slots; s++)
++			{
++				const uint32_t slot = h + s * d.stride;
++				if (g.R32(slot) == 0xFFFFFFFF || g.R32(slot + 4) == 0)
++					continue;
++				for (auto [res, set] : d.pairs)
++				{
++					(void)res;
++					uint32_t n = g.R32(slot + set);
++					for (int guard = 0; n && guard < 64 && g.Mapped(n, 8); guard++, n = g.R32(n + 4))
++						f(n);
++				}
++			}
++		}
++	}
++
++	SwapResult SwapAcmd(Guest& g, uint32_t ctx, const std::map<std::string, const Item*>& acmd, std::vector<uint32_t>& ours)
++	{
++		SwapResult r;
++		if (acmd.empty())
++			return r;
++		// the old buffers to replace: by the node's path (each slot's Resource and the holder's common ones)
++		std::map<uint32_t, std::pair<std::string, const Item*>> olds;   // old data -> (path, item)
++		for (const HolderDesc* d : { &Fighters(), &Weapons() })
++		{
++			const uint32_t h = g.Mapped(d->ptr, 4) ? g.R32(d->ptr) : 0;
++			if (!h || !g.Mapped(h, d->slots * d->stride))
++				continue;
++			auto consider = [&](uint32_t node, uint32_t data, const char* where) {
++				if (!node || !data)
++					return;
++				std::string path;
++				if (!NodePath(g, ctx, node, path))
++					return;
++				auto it = acmd.find(path);
++				if (it == acmd.end())
++					return;
++				const NodeInfo ni = ReadNode(g, node);
++				if (ni.data != data)
++					r.lines.push_back(path + ": " + where + " points at " + Hex32(data) + ", its node's block is " + Hex32(ni.data) + " (an earlier swap's)");
++				olds[data] = { path, it->second };
++			};
++			for (uint32_t s = 0; s < d->slots; s++)
++			{
++				const uint32_t slot = h + s * d->stride;
++				if (g.R32(slot) == 0xFFFFFFFF || g.R32(slot + 4) == 0)
++					continue;
++				for (auto [res, set] : d->pairs)
++				{
++					const uint32_t head = g.R32(slot + set);
++					if (head && g.Mapped(head, 8))
++						consider(g.R32(slot + res), g.R32(head), "a slot's set");
++				}
++			}
++			for (auto [res, word] : d->words)
++				consider(g.R32(h + res), g.R32(h + word), "the holder's common file");
++		}
++		for (auto& [old, pi] : olds)
++		{
++			const std::string& path = pi.first;
++			const Item& it = *pi.second;
++			const uint32_t size = (uint32_t)it.data.size();
++			if (size < 0x10 || RdBe(it.data.data() + 4) != 2)
++			{
++				r.failed++;
++				r.lines.push_back(path + ": not an ACMD file this game converts (its +4 isn't 2): left as it is");
++				continue;
++			}
++			const uint32_t buf = g.Call(A::NEW, { size });
++			const uint32_t scratch = g.Call(A::NEW, { 16 });
++			if (!buf || !scratch || !g.Mapped(buf, size) || !g.Mapped(scratch, 16))
++			{
++				if (buf)
++					g.Call(A::DEL, { buf });
++				if (scratch)
++					g.Call(A::DEL, { scratch });
++				r.failed++;
++				r.lines.push_back(path + ": no memory for its " + std::to_string(size) + " bytes: left as it is (loaded at the next match)");
++				continue;
++			}
++			g.Write(buf, it.data.data(), size);
++			// a scratch set: its head (scratch + 8) points at its one node {file 0, next 0}: 0x02BEE1CC reuses the node (no allocation, no free)
++			g.W32(scratch, 0);
++			g.W32(scratch + 4, 0);
++			g.W32(scratch + 8, scratch);
++			const uint32_t rc = g.Call(A::ACMD_SET, { scratch + 8, buf });
++			const bool ok = rc == 0 && g.R32(scratch) == buf && g.R32(scratch + 8) == scratch && g.R32(buf + 4) == 1;
++			g.Call(A::DEL, { scratch });
++			if (!ok)
++			{
++				g.Call(A::DEL, { buf });
++				r.failed++;
++				r.lines.push_back(path + ": the game's converter didn't take it (returned " + std::to_string(rc) + "): left as it is");
++				continue;
++			}
++			uint32_t nodes = 0;
++			for (const HolderDesc* d : { &Fighters(), &Weapons() })
++			{
++				EachSetNode(g, *d, [&](uint32_t n) {
++					if (g.R32(n) == old)
++					{
++						g.W32(n, buf);
++						nodes++;
++					}
++				});
++				const uint32_t h = g.Mapped(d->ptr, 4) ? g.R32(d->ptr) : 0;
++				if (h)
++					for (auto [res, word] : d->words)
++						if (g.R32(h + word) == old)
++							g.W32(h + word, buf);
++			}
++			ours.push_back(buf);
++			r.swapped++;
++			r.setNodes += nodes;
++			r.paths.push_back(path);
++			r.lines.push_back(path + ": " + Hex32(old) + " -> " + Hex32(buf) + " (" + std::to_string(size) + " bytes, converted by the game; " +
++				std::to_string(nodes) + " set node(s))");
++		}
++		return r;
++	}
++
++	bool FreeOurs(Guest& g, std::vector<uint32_t>& ours, std::string& why)
++	{
++		if (ours.empty())
++			return true;
++		const uint32_t f = g.R32(A::FIGHTER_HOLDER), w = g.R32(A::WEAPON_HOLDER);
++		if (f || w)
++		{
++			why = "a holder still exists (fighters " + Hex32(f) + ", weapons " + Hex32(w) + "): kept";
++			return false;
++		}
++		for (uint32_t b : ours)
++			g.Call(A::DEL, { b });
++		ours.clear();
++		return true;
++	}
++
++	bool ReadFixedString(Guest& g, uint32_t at, std::string& out)
++	{
++		out.clear();
++		if (!g.Mapped(at, 8))
++			return false;
++		const uint32_t n = g.R32(at);
++		if (n > 0x103 || !g.Mapped(at + 4, n))
++			return false;
++		for (uint32_t k = 0; k < n; k++)
++			out += (char)g.R8(at + 4 + k);
++		return true;
++	}
++
++	DevRefreshResult DevRefresh(Guest& g, uint32_t ctx, uint32_t newTs, uint32_t lockFn, uint32_t unlockFn, const std::function<double()>& nowMs)
++	{
++		DevRefreshResult r;
++		static const char ROOT[] = "/vol/content/patch/";
++		if (!g.Mapped(ctx, 0x134000))
++		{
++			r.why = "the resource context isn't readable";
++			return r;
++		}
++		if (g.R8(ctx + A::CTX_BUSY))
++		{
++			r.why = "the context's refresh-off byte (+0x133FA5) is set";
++			return r;
++		}
++		if (!g.R8(ctx + A::CTX_IDLE))
++		{
++			r.why = "the resource system isn't idle (a request is pending)";
++			return r;
++		}
++		if (g.R32(ctx + A::CTX_DEVPATH_LEN))
++		{
++			r.why = "the dev host path is set (not a retail state)";
++			return r;
++		}
++		std::string root;
++		if (!ReadFixedString(g, ctx + A::CTX_ROOT_STR, root) || (!root.empty() && root != ROOT))
++		{
++			r.why = "the DIRECT root string isn't empty (\"" + root + "\")";
++			return r;
++		}
++		r.directBefore = CountFlag(g, ctx, 0x20);
++		g.W32(ctx + A::CTX_ROOT_STR, (uint32_t)strlen(ROOT));
++		g.Write(ctx + A::CTX_ROOT_STR + 4, (const uint8_t*)ROOT, sizeof(ROOT));
++		g.W32(ctx + A::CTX_TS, newTs ^ 1);
++		const uint32_t mutex = g.R32(ctx + A::CTX_MUTEX);
++		if (mutex && lockFn)
++			g.Call(lockFn, { mutex });
++		g.W32(ctx + A::CTX_DEVPATH_LEN, 1);
++		const double t0 = nowMs ? nowMs() : 0;
++		g.Call(A::DEV_REFRESH, { ctx });
++		r.ms = nowMs ? nowMs() - t0 : 0;
++		g.W32(ctx + A::CTX_DEVPATH_LEN, 0);
++		if (mutex && unlockFn)
++			g.Call(unlockFn, { mutex });
++		r.ran = g.R32(ctx + A::CTX_TS) == newTs;
++		if (!r.ran)
++			r.why = "it returned without taking the new table (its stored timestamp unchanged)";
++		r.directAfter = CountFlag(g, ctx, 0x20);
++		return r;
++	}
++}
+diff --git a/src/Cafe/Smash4/Smash4HotReload.h b/src/Cafe/Smash4/Smash4HotReload.h
+new file mode 100644
+index 0000000..d3ad343
+--- /dev/null
++++ b/src/Cafe/Smash4/Smash4HotReload.h
+@@ -0,0 +1,238 @@
++#pragma once
++// Patch 0243: hot reload of mod files for local testing (docs/hot-reload-research.md). Cemu-free (std and zlib): the resource table
++// (the RF file Sm4shExplorer writes), what changed on disk against what the running game was told (the "live" table), the plan of what can
++// be loaded at a training reset, at the next match, or only after a restart, the debounced watcher of the mod folders, and the guest-side
++// steps (a resource node's data and sizes, the ACMD swap in the fighter and weapon holders, the game's own table refresh) over a Guest
++// interface, so the tests can run them on fake memory. The probe's side (Smash4HotReload.inl, patch 0244) implements Guest on Cemu's
++// memory and PPCCoreCallback and places the two hooks.
++#include <cstdint>
++#include <filesystem>
++#include <functional>
++#include <map>
++#include <mutex>
++#include <set>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++namespace Smash4HotReload
++{
++	namespace fs = std::filesystem;
++	using Bytes = std::vector<uint8_t>;
++
++	// ---- the resource table (tools/rf_check.py's layout; Sm4shExplorer's RFManager writes it) ----
++	constexpr uint32_t RF_FOLDER = 0x200, RF_PACKAGE = 0x400, RF_OVERRIDE = 0x4000;
++	struct Entry
++	{
++		std::string path;            // "data/fighter/mario/script/animcmd/body/game.bin"; a folder ends in '/'
++		uint32_t off = 0, cmp = 0, dec = 0, ts = 0, flags = 0, nameInfo = 0;
++		bool Folder() const { return !path.empty() && path.back() == '/'; }
++		bool Loose() const { return (flags & RF_OVERRIDE) != 0 && !Folder(); }
++	};
++	struct Table
++	{
++		uint32_t ts = 0;             // header +0x14 (0 in Sm4shExplorer's tables)
++		std::vector<Entry> e;
++		std::unordered_map<std::string, size_t> idx;
++		const Entry* Find(const std::string& p) const;
++		void Index();
++	};
++	bool ParseTable(const Bytes& raw, Table& out, std::string& why);
++	// a table as Sm4shExplorer lays it out (the tests' synthetic tables): each entry's depth from its path, names unshared
++	Bytes BuildTable(const std::vector<Entry>& entries, uint32_t ts);
++	std::string PackageOf(const Table& t, const std::string& path);   // the package folder holding path ("" none)
++	bool Inflate(const uint8_t* d, size_t n, size_t want, Bytes& out);
++
++	// ---- what a file is, and when the running game can pick it up ----
++	enum class Kind { Acmd, FighterParam, Vl, Msc, Effect, Model, Motion, Sound, Stage, Ui, Table, Other };
++	Kind KindOf(const std::string& path);
++	const char* KindName(Kind k);
++	enum class When { Reset, NextMatch, NextLoad, Restart, Refused };
++	const char* WhenName(When w);
++
++	// rf_diff.py's classification of two tables
++	struct TableChange
++	{
++		enum Type { Added, Removed, Changed, Flags } type = Changed;
++		std::string path, note;
++		Entry before, after;
++	};
++	std::vector<TableChange> DiffTables(const Table& before, const Table& after);
++	// the live table's entries keep their order in the new one (the game's merge, 0x032DB358, walks both in order: one out of order or
++	// missing would be marked removed)
++	bool OrderKept(const Table& live, const Table& now, std::string& why);
++	// the table the game's refresh is given: the new table's bytes with every entry the running game has put back as the game has it (its
++	// sizes, offset, flags): the refresh then only adds the new files' nodes; the changed files are this module's (RefreshNode, SwapAcmd)
++	bool CraftTable(const Bytes& newRaw, const Table& live, uint32_t ts, Bytes& out, uint32_t& added, std::string& why);
++	// a text for a log: the user's name and home folder replaced
++	std::string Scrub(std::string t);
++
++	// a file of the mod folders as found on disk, by its table path ("data/...")
++	struct DiskFile
++	{
++		uint64_t size = 0;
++		int64_t mtime = 0;
++		fs::path host;
++		int priority = 0;            // the source's (a graphic pack's fsPriority; the title's own folder lowest)
++		bool redirect = false;       // from a graphic pack (Cemu's redirect tree), else the title's own folder
++	};
++	using Listing = std::map<std::string, DiskFile>;
++
++	// ---- the plan ----
++	struct Item
++	{
++		std::string path;
++		Kind kind = Kind::Other;
++		When when = When::NextLoad;
++		std::string why;             // the player's words: what happens to it and when
++		bool isNew = false;          // not in the live table: a node the game doesn't have
++		bool sizeChanged = false;
++		Entry live, now;             // the running game's entry; the new one (sizes as the new table says)
++		DiskFile disk;
++		Bytes data;                  // the file's bytes as the game uses them (inflated when the table says cmp != dec)
++	};
++	struct Plan
++	{
++		std::vector<Item> items;
++		std::vector<std::string> refused;   // per-file refusals (that file is left as the game has it)
++		bool fatal = false;                 // nothing applied (a removed file, the table and the files disagree)
++		std::string fatalWhy;
++		bool tableChanged = false;
++		Table table;                        // the new table (when it changed), else the live one
++		std::string tableName;              // "resource(us_en)"
++		size_t Count(When w) const;
++		std::string Line() const;           // the on-screen line before it's applied
++	};
++	using ReadFn = std::function<bool(const DiskFile& f, Bytes& out, std::string& why)>;
++	// live: what the running game's nodes say; now: the table on disk (null: unchanged); disk: every file found; changed: the paths whose
++	// bytes changed since the last apply (and new ones)
++	Plan MakePlan(const Table& live, const Table* now, const Listing& disk, const std::set<std::string>& changed, const ReadFn& read,
++		bool newFilesAllowed);
++	// what the live table says after the plan's items in `applied` reached the game (their new entries; new ones added)
++	void ApplyToLive(Table& live, const Plan& plan, const std::set<std::string>& applied);
++
++	// ---- the watcher (its own thread polls it; the tests drive it with a fake clock and listing) ----
++	struct Root
++	{
++		fs::path dir;                // a host folder that is the game's content/patch (a pack's content/patch, the title's content/patch)
++		int priority = 0;
++		bool redirect = false;
++		std::string label;           // "pack:<name>" / "title" (logs: never a user's folder)
++	};
++	// the files under the roots, the highest priority's per path (the first Root wins a tie, as Cemu's redirect keeps the first added)
++	bool ListRoots(const std::vector<Root>& roots, Listing& out, std::string& why);
++	class Watcher
++	{
++	public:
++		struct Options
++		{
++			std::vector<Root> roots;
++			uint32_t settleMs = 1500;               // no change for this long, after the last one, before a batch is ready
++			uint32_t tableGraceMs = 4000;           // data files changed but the table not (yet): wait this much more for it
++			std::function<int64_t()> nowMs;         // (tests) the clock
++			std::function<bool(Listing&, std::string&)> list;          // (tests) the listing
++			std::function<bool(const DiskFile&, uint64_t&)> hash;      // (tests) a file's content hash (0 / false: unknown)
++		};
++		explicit Watcher(Options o);
++		// the first listing: the files as the game booted with them
++		bool Start(std::string& why);
++		// one poll. true: a settled batch: `changed` the paths whose content changed (hash compared when known), `listing` the files now
++		bool Poll(std::set<std::string>& changed, Listing& listing, std::string& note);
++		// the batch was taken: its files are the new baseline
++		void Accept(const Listing& listing);
++		const Listing& Baseline() const { return m_base; }
++		bool IsTable(const std::string& path) const;
++		uint32_t Polls() const { return m_polls; }
++	private:
++		Options m_o;
++		Listing m_base, m_last;
++		std::map<std::string, uint64_t> m_hash;   // content hashes known (the baseline's, filled lazily)
++		int64_t m_lastChangeMs = -1, m_firstChangeMs = -1;
++		bool m_tableSeen = false;
++		uint32_t m_polls = 0;
++		bool Hash(const DiskFile& f, uint64_t& h);
++	};
++
++	// ---- the guest side (over an interface: Cemu's memory in the probe, fake memory in the tests) ----
++	struct Guest
++	{
++		virtual ~Guest() = default;
++		virtual bool Mapped(uint32_t a, uint32_t n) = 0;
++		virtual uint8_t R8(uint32_t a) = 0;
++		virtual uint16_t R16(uint32_t a) = 0;
++		virtual uint32_t R32(uint32_t a) = 0;
++		virtual void W16(uint32_t a, uint16_t v) = 0;
++		virtual void W32(uint32_t a, uint32_t v) = 0;
++		virtual void Write(uint32_t a, const uint8_t* d, size_t n) = 0;
++		virtual uint32_t Call(uint32_t fn, std::vector<uint32_t> args) = 0;   // a guest function (r3...)
++		virtual void Log(const std::string& t) = 0;
++	};
++	// the exe's addresses (cross_f v288 and the modpack's exes: the resource module 0x032D0000 - 0x032EE000 the same; the holders' code
++	// the same; the probe checks every word it relies on before placing anything: GuestWords)
++	namespace A
++	{
++		constexpr uint32_t CTX_PTR = 0x10423B14;                // the ResourceContext
++		constexpr uint32_t CTX_NAMES = 0x133A88;                // its name table
++		constexpr uint32_t CTX_ROOT = 0xC838C;                  // [ctx + this]: the root node
++		constexpr uint32_t CTX_MUTEX = 0x30;                    // [ctx + this]: its mutex
++		constexpr uint32_t CTX_DEVPATH_LEN = 0x68;              // the dev host path's length (0x032DAEE8: refresh allowed when non-zero)
++		constexpr uint32_t CTX_ROOT_STR = 0x170;                // the DIRECT root string {len, char[0x104]} (0x032D51D0, 0x032DBD38)
++		constexpr uint32_t CTX_TS = 0x133A78;                   // the table's timestamp the refresh compares
++		constexpr uint32_t CTX_BUSY = 0x133FA5;                 // non-zero: 0x032DBD38 returns at once
++		constexpr uint32_t CTX_IDLE = 0x133FB8;                 // set when no request is pending (0x032DCA34)
++		constexpr uint32_t CTX_REGION = 0x133EA0;               // the region string {len, char[]} ("(us_en)")
++		constexpr uint32_t NODE_ALIGN = 0x032D4C18, NODE_ALLOC = 0x032D48C8, NODE_FREE_DATA = 0x032D403C, NODE_HEAP = 0x032D3FE8;
++		constexpr uint32_t NODE_OWNER = 0x032D3578, BLOCK_FREE = 0x032D4488;
++		// OSLockMutex / OSUnlockMutex: imports, so the probe reads their stubs from these calls (bl) at run time
++		constexpr uint32_t CALL_LOCK = 0x032D4154, CALL_UNLOCK = 0x032D4170;
++		constexpr uint32_t DEV_REFRESH = 0x032DBD38;
++		constexpr uint32_t FIGHTER_HOLDER = 0x102FF68C, WEAPON_HOLDER = 0x1034124C, PARAM_MGR = 0x102FF448;
++		constexpr uint32_t ACMD_SET = 0x02BEE1CC;               // (set head, file): converts a file with +4 == 2 in place
++		constexpr uint32_t NEW = 0x03374578, DEL = 0x0337460C;  // the game's operator new (align 0x40) / delete
++		constexpr uint32_t PARAM_REBIND = 0x02EA5BC0;           // (FighterParamManager): fighter_param*.bin read and parsed again
++	}
++	struct NodeInfo
++	{
++		uint32_t node = 0, eff = 0;  // the node; its original (a clone's +0)
++		uint16_t flags = 0, refs = 0, locks = 0;
++		uint32_t data = 0, off = 0, cmp = 0, dec = 0;
++		bool loaded() const { return (flags & 8) && data; }
++		std::string Text() const;
++	};
++	NodeInfo ReadNode(Guest& g, uint32_t node);
++	bool NodeName(Guest& g, uint32_t ctx, uint32_t node, std::string& out);
++	bool NodePath(Guest& g, uint32_t ctx, uint32_t node, std::string& out);
++	uint32_t FindNode(Guest& g, uint32_t ctx, const std::string& path);   // 0: none (a walk from the root, names compared)
++	uint32_t CountFlag(Guest& g, uint32_t ctx, uint16_t flag, uint32_t max = 400000);
++
++	// a changed file's node brought to the new file: not loaded -> its sizes; loaded and not locked -> a new block with the new bytes (as
++	// 0221 makes one) and its sizes; locked -> nothing (a pointer into its block may be kept: Deferred)
++	enum class NodeResult { NoNode, Sized, Replaced, Deferred, Failed, Same };
++	const char* NodeResultName(NodeResult r);
++	NodeResult RefreshNode(Guest& g, uint32_t ctx, uint32_t node, const Item& it, std::string& why);
++
++	// the ACMD swap: every fighter-holder and weapon-holder slot whose file (by its node's path) has new bytes gets a new buffer (the game's
++	// operator new), converted by the game (0x02BEE1CC on a scratch set: no allocation, no free), and every set node of every slot pointing
++	// at the old buffer (the common files are in each slot's sets) is pointed at the new one; the holder's own words too. Old buffers are
++	// never freed here (running scripts point into them until their next motion change). `ours`: our buffers, freed by FreeOurs.
++	struct SwapResult
++	{
++		uint32_t swapped = 0, setNodes = 0, failed = 0;
++		std::vector<std::string> paths, lines;
++	};
++	SwapResult SwapAcmd(Guest& g, uint32_t ctx, const std::map<std::string, const Item*>& acmd, std::vector<uint32_t>& ours);
++	// our buffers freed when no holder exists (none can point at them): true when freed
++	bool FreeOurs(Guest& g, std::vector<uint32_t>& ours, std::string& why);
++
++	// the game's own table refresh (0x032DBD38, dev only in retail; docs/hot-reload-research.md 3): the DIRECT root set to
++	// /vol/content/patch/, the dev path's length made non-zero for the call, the stored timestamp made to differ, the context's mutex held
++	struct DevRefreshResult
++	{
++		bool ran = false;
++		std::string why;
++		double ms = 0;
++		uint32_t directBefore = 0, directAfter = 0;
++	};
++	DevRefreshResult DevRefresh(Guest& g, uint32_t ctx, uint32_t newTs, uint32_t lockFn, uint32_t unlockFn, const std::function<double()>& nowMs);
++	bool ReadFixedString(Guest& g, uint32_t at, std::string& out);   // a {len, char[]} string object
++}

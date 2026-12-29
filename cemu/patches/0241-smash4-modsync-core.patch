@@ -1,0 +1,4729 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index d8378c3..274ba7a 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -229,3 +229,16 @@ endif()
+ if (BSD)
+ 	target_link_libraries(CemuBin PRIVATE execinfo SPIRV-Tools SPIRV-Tools-opt)
+ endif()
++
++# patch 0241: smash4_modsync, the modpack sync's tool outside Cemu (a host's update made from an old copy of its modpack, a file looked
++# into, a state / an update made or imported by hand; docs/modpack-sync.md). Only the sync's own code and zlib.
++add_executable(smash4_modsync
++	Cafe/Smash4/Smash4ModSync.cpp
++	Cafe/Smash4/Smash4ModSyncCli.cpp
++)
++target_include_directories(smash4_modsync PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
++target_link_libraries(smash4_modsync PRIVATE ZLIB::ZLIB)
++set_target_properties(smash4_modsync PROPERTIES
++	RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../bin/$<1:>"
++	MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
++)
+diff --git a/src/Cafe/Smash4/Smash4ModSync.cpp b/src/Cafe/Smash4/Smash4ModSync.cpp
+new file mode 100644
+index 0000000..366c96f
+--- /dev/null
++++ b/src/Cafe/Smash4/Smash4ModSync.cpp
+@@ -0,0 +1,4136 @@
++// Smash 4 netplay (patch 0241): updating and sharing the modpack and the exe (Smash4ModSync.h; docs/modpack-sync.md). std and zlib only.
++#include "Cafe/Smash4/Smash4ModSync.h"
++
++#include <zlib.h>
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
++#include <cstring>
++#include <ctime>
++#include <deque>
++#include <fstream>
++#include <sstream>
++#include <thread>
++#include <unordered_map>
++
++namespace Smash4ModSync
++{
++	// ============================================================================================================================
++	// hashes
++	// ============================================================================================================================
++	namespace
++	{
++		constexpr uint32_t K256[64] = {
++			0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be,
++			0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa,
++			0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85,
++			0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
++			0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f,
++			0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2 };
++		inline uint32_t Ror(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
++		inline uint32_t Be32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
++		inline uint16_t Be16(const uint8_t* p) { return (uint16_t)((p[0] << 8) | p[1]); }
++		inline void PutLe32(Bytes& b, uint32_t v) { for (int i = 0; i < 4; i++) b.push_back((uint8_t)(v >> (8 * i))); }
++		inline void PutLe64(Bytes& b, uint64_t v) { for (int i = 0; i < 8; i++) b.push_back((uint8_t)(v >> (8 * i))); }
++		inline uint32_t GetLe32(const uint8_t* p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
++		inline uint64_t GetLe64(const uint8_t* p) { return (uint64_t)GetLe32(p) | ((uint64_t)GetLe32(p + 4) << 32); }
++		void PutVar(Bytes& b, uint64_t v)
++		{
++			while (v >= 0x80)
++			{
++				b.push_back((uint8_t)(v | 0x80));
++				v >>= 7;
++			}
++			b.push_back((uint8_t)v);
++		}
++		bool GetVar(const uint8_t* d, size_t n, size_t& at, uint64_t& v)
++		{
++			v = 0;
++			for (int s = 0; s < 64; s += 7)
++			{
++				if (at >= n)
++					return false;
++				const uint8_t c = d[at++];
++				v |= (uint64_t)(c & 0x7F) << s;
++				if (!(c & 0x80))
++					return true;
++			}
++			return false;
++		}
++		uint64_t NowMsSteady()
++		{
++			return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++		}
++	}
++
++	Sha256Ctx::Sha256Ctx()
++	{
++		static const uint32_t init[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
++		memcpy(h, init, sizeof(h));
++	}
++	void Sha256Ctx::Block(const uint8_t* p)
++	{
++		uint32_t w[64];
++		for (int i = 0; i < 16; i++)
++			w[i] = Be32(p + 4 * i);
++		for (int i = 16; i < 64; i++)
++		{
++			const uint32_t s0 = Ror(w[i - 15], 7) ^ Ror(w[i - 15], 18) ^ (w[i - 15] >> 3);
++			const uint32_t s1 = Ror(w[i - 2], 17) ^ Ror(w[i - 2], 19) ^ (w[i - 2] >> 10);
++			w[i] = w[i - 16] + s0 + w[i - 7] + s1;
++		}
++		uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], k = h[7];
++		for (int i = 0; i < 64; i++)
++		{
++			const uint32_t t1 = k + (Ror(e, 6) ^ Ror(e, 11) ^ Ror(e, 25)) + ((e & f) ^ (~e & g)) + K256[i] + w[i];
++			const uint32_t t2 = (Ror(a, 2) ^ Ror(a, 13) ^ Ror(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
++			k = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
++		}
++		h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += k;
++	}
++	void Sha256Ctx::Update(const uint8_t* d, size_t n)
++	{
++		len += n;
++		if (used)
++		{
++			const size_t take = (std::min)(n, 64 - used);
++			memcpy(buf + used, d, take);
++			used += take;
++			d += take;
++			n -= take;
++			if (used < 64)
++				return;
++			Block(buf);
++			used = 0;
++		}
++		for (; n >= 64; d += 64, n -= 64)
++			Block(d);
++		if (n)
++		{
++			memcpy(buf, d, n);
++			used = n;
++		}
++	}
++	Sha Sha256Ctx::Final()
++	{
++		const uint64_t bits = len * 8;
++		const uint8_t one = 0x80, zero = 0;
++		Update(&one, 1);
++		while (used != 56)
++			Update(&zero, 1);
++		uint8_t l[8];
++		for (int i = 0; i < 8; i++)
++			l[i] = (uint8_t)(bits >> (56 - 8 * i));
++		Update(l, 8);
++		Sha out;
++		for (int i = 0; i < 8; i++)
++			for (int j = 0; j < 4; j++)
++				out[4 * i + j] = (uint8_t)(h[i] >> (24 - 8 * j));
++		return out;
++	}
++	Sha Sha256(const uint8_t* d, size_t n)
++	{
++		Sha256Ctx c;
++		c.Update(d, n);
++		return c.Final();
++	}
++	std::string Hex(const Sha& s)
++	{
++		static const char* x = "0123456789abcdef";
++		std::string t;
++		for (uint8_t c : s)
++		{
++			t += x[c >> 4];
++			t += x[c & 15];
++		}
++		return t;
++	}
++	bool ParseHex(const std::string& t, Sha& out)
++	{
++		if (t.size() != 64)
++			return false;
++		for (size_t i = 0; i < 32; i++)
++		{
++			int v = 0;
++			for (int k = 0; k < 2; k++)
++			{
++				const char c = t[2 * i + k];
++				const int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
++				if (d < 0)
++					return false;
++				v = v * 16 + d;
++			}
++			out[i] = (uint8_t)v;
++		}
++		return true;
++	}
++	bool ShaFile(const fs::path& p, Sha& out, uint64_t& size, std::string& why)
++	{
++		std::ifstream f(p, std::ios::binary);
++		if (!f)
++		{
++			why = "can't open " + U8(p.filename());
++			return false;
++		}
++		Sha256Ctx c;
++		std::vector<char> buf(1 << 20);
++		size = 0;
++		while (f)
++		{
++			f.read(buf.data(), buf.size());
++			const std::streamsize got = f.gcount();
++			if (got <= 0)
++				break;
++			c.Update((const uint8_t*)buf.data(), (size_t)got);
++			size += (uint64_t)got;
++		}
++		if (f.bad())
++		{
++			why = "can't read " + U8(p.filename());
++			return false;
++		}
++		out = c.Final();
++		return true;
++	}
++	uint64_t Hash64(const uint8_t* d, size_t n)
++	{
++		uint64_t h = 0x9E3779B97F4A7C15ull ^ (n * 0xC2B2AE3D27D4EB4Full);
++		size_t i = 0;
++		for (; i + 8 <= n; i += 8)
++		{
++			uint64_t w;
++			memcpy(&w, d + i, 8);
++			h ^= w * 0x87C37B91114253D5ull;
++			h = ((h << 31) | (h >> 33)) * 0x4CF5AD432745937Full;
++		}
++		uint64_t w = 0;
++		for (size_t k = 0; i < n; i++, k++)
++			w |= (uint64_t)d[i] << (8 * k);
++		h ^= w * 0x87C37B91114253D5ull;
++		h ^= h >> 33;
++		h *= 0xFF51AFD7ED558CCDull;
++		h ^= h >> 33;
++		h *= 0xC4CEB9FE1A85EC53ull;
++		h ^= h >> 33;
++		return h;
++	}
++
++	// ============================================================================================================================
++	// paths and text
++	// ============================================================================================================================
++	std::string Lower(std::string t)
++	{
++		for (char& c : t)
++			if (c >= 'A' && c <= 'Z')
++				c = (char)(c - 'A' + 'a');
++		return t;
++	}
++	std::string U8(const fs::path& p)
++	{
++		const auto u = p.u8string();
++		return std::string((const char*)u.data(), u.size());
++	}
++	std::string U8G(const fs::path& p)
++	{
++		const auto u = p.generic_u8string();
++		return std::string((const char*)u.data(), u.size());
++	}
++	fs::path P8(const std::string& s)
++	{
++		return fs::path(std::u8string((const char8_t*)s.data(), s.size()));
++	}
++	std::string CheckRelPath(const std::string& rel)
++	{
++		if (rel.empty())
++			return "an empty path";
++		if (rel.size() > MAX_PATH_BYTES)
++			return "a path longer than " + std::to_string(MAX_PATH_BYTES) + " bytes";
++		if (rel[0] == '/')
++			return "an absolute path";
++		for (unsigned char c : rel)
++		{
++			if (c < 0x20 || c == 0x7F)
++				return "a control character in a path";
++			if (c == '\\')
++				return "a backslash in a path";
++			if (c == ':')
++				return "a ':' in a path (a drive, or an alternate stream)";
++			if (c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*')
++				return "a character Windows doesn't allow in a path";
++		}
++		size_t at = 0;
++		while (at <= rel.size())
++		{
++			const size_t end = rel.find('/', at);
++			const std::string part = rel.substr(at, end == std::string::npos ? std::string::npos : end - at);
++			if (part.empty())
++				return "an empty part in a path";
++			if (part == "." || part == "..")
++				return "a '" + part + "' in a path";
++			if (part.size() > 255)
++				return "a path part longer than 255 bytes";
++			if (part.back() == ' ' || part.back() == '.')
++				return "a path part ending in a space or a dot";
++			{
++				std::string stem = Lower(part.substr(0, part.find('.')));
++				while (!stem.empty() && stem.back() == ' ')
++					stem.pop_back();
++				static const char* dev[] = { "con", "prn", "aux", "nul", "conin$", "conout$" };
++				for (const char* x : dev)
++					if (stem == x)
++						return "a Windows device name (" + part + ") in a path";
++				if (stem.size() == 4 && (stem.compare(0, 3, "com") == 0 || stem.compare(0, 3, "lpt") == 0) && stem[3] >= '0' && stem[3] <= '9')
++					return "a Windows device name (" + part + ") in a path";
++			}
++			if (end == std::string::npos)
++				break;
++			at = end + 1;
++		}
++		return std::string();
++	}
++	fs::path Confined(const fs::path& root, const std::string& rel, std::string& why)
++	{
++		why = CheckRelPath(rel);
++		if (!why.empty())
++			return fs::path();
++		std::error_code ec;
++		const fs::path rootC = fs::canonical(root, ec);
++		if (ec || !fs::is_directory(rootC, ec))
++		{
++			why = "the folder it goes in doesn't exist";
++			return fs::path();
++		}
++		{
++			const fs::file_status rs = fs::symlink_status(root, ec);
++			if (fs::is_symlink(rs))
++			{
++				why = "the folder it goes in is a link";
++				return fs::path();
++			}
++		}
++		fs::path cur = rootC;
++		size_t at = 0;
++		while (true)
++		{
++			const size_t end = rel.find('/', at);
++			const std::string part = rel.substr(at, end == std::string::npos ? std::string::npos : end - at);
++			cur /= P8(part);
++			const fs::file_status st = fs::symlink_status(cur, ec);
++			if (!ec && st.type() != fs::file_type::not_found)
++			{
++				const bool last = end == std::string::npos;
++				if (fs::is_symlink(st) || (!last && !fs::is_directory(st)) || (last && !fs::is_regular_file(st) && !fs::is_directory(st)))
++				{
++					why = "a part of the path is a link or not a plain file or folder (" + part + ")";
++					return fs::path();
++				}
++				// a junction (Windows) reads as a folder here: its resolved place must stay inside the root
++				const fs::path c = fs::canonical(cur, ec);
++				if (ec)
++				{
++					why = "a part of the path can't be resolved (" + part + ")";
++					return fs::path();
++				}
++				const std::string cs = c.generic_string(), rs = rootC.generic_string();
++				if (cs.size() < rs.size() || cs.compare(0, rs.size(), rs) != 0 || (cs.size() > rs.size() && cs[rs.size()] != '/' && rs.back() != '/'))
++				{
++					why = "a part of the path leads outside its folder (" + part + ")";
++					return fs::path();
++				}
++			}
++			if (end == std::string::npos)
++				break;
++			at = end + 1;
++		}
++		return cur;
++	}
++	std::string Esc(const std::string& t)
++	{
++		static const char* x = "0123456789ABCDEF";
++		std::string o;
++		for (unsigned char c : t)
++		{
++			if (c <= 0x20 || c == '%' || c == 0x7F)
++			{
++				o += '%';
++				o += x[c >> 4];
++				o += x[c & 15];
++			}
++			else
++				o += (char)c;
++		}
++		return o.empty() ? std::string("%00") : o;
++	}
++	std::string Unesc(const std::string& t)
++	{
++		if (t == "%00")
++			return std::string();
++		auto hv = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; };
++		std::string o;
++		for (size_t i = 0; i < t.size(); i++)
++		{
++			if (t[i] == '%' && i + 2 < t.size())
++			{
++				const int a = hv(t[i + 1]), b = hv(t[i + 2]);
++				if (a >= 0 && b >= 0)
++				{
++					o += (char)(a * 16 + b);
++					i += 2;
++					continue;
++				}
++			}
++			o += t[i];
++		}
++		return o;
++	}
++	bool IsJunkName(const std::string& fileName)
++	{
++		const std::string l = Lower(fileName);
++		return l == "thumbs.db" || l == "desktop.ini" || l == ".ds_store" || l.compare(0, 2, "._") == 0;
++	}
++	bool IsExeName(const std::string& fileName)
++	{
++		const std::string l = Lower(fileName);
++		return l.size() > 4 && (l.compare(l.size() - 4, 4, ".rpx") == 0 || l.compare(l.size() - 4, 4, ".rpl") == 0);
++	}
++	namespace
++	{
++		std::vector<std::string> Words(const std::string& line)
++		{
++			std::vector<std::string> w;
++			std::istringstream s(line);
++			std::string x;
++			while (s >> x)
++				w.push_back(x);
++			return w;
++		}
++		std::vector<std::string> Lines(const std::string& t)
++		{
++			std::vector<std::string> out;
++			size_t at = 0;
++			while (at < t.size())
++			{
++				size_t e = t.find('\n', at);
++				if (e == std::string::npos)
++					e = t.size();
++				std::string l = t.substr(at, e - at);
++				if (!l.empty() && l.back() == '\r')
++					l.pop_back();
++				out.push_back(l);
++				at = e + 1;
++			}
++			return out;
++		}
++	}
++		std::string Bytes2(uint64_t b)
++		{
++			char t[64];
++			if (b >= (1ull << 30))
++				snprintf(t, sizeof(t), "%.2f GB", b / 1073741824.0);
++			else if (b >= (1ull << 20))
++				snprintf(t, sizeof(t), "%.1f MB", b / 1048576.0);
++			else if (b >= 1024)
++				snprintf(t, sizeof(t), "%.0f KB", b / 1024.0);
++			else
++				snprintf(t, sizeof(t), "%llu bytes", (unsigned long long)b);
++			return t;
++		}
++		bool ReadAll(const fs::path& p, Bytes& out, uint64_t cap, std::string& why)
++		{
++			std::error_code ec;
++			const uint64_t n = fs::file_size(p, ec);
++			if (ec)
++			{
++				why = "can't read " + U8(p.filename());
++				return false;
++			}
++			if (n > cap)
++			{
++				why = U8(p.filename()) + " is too big (" + Bytes2(n) + ")";
++				return false;
++			}
++			std::ifstream f(p, std::ios::binary);
++			out.resize((size_t)n);
++			if (n && !f.read((char*)out.data(), (std::streamsize)n))
++			{
++				why = "can't read " + U8(p.filename());
++				return false;
++			}
++			return true;
++		}
++		bool WriteAllAtomic(const fs::path& p, const uint8_t* d, size_t n, std::string& why)
++		{
++			std::error_code ec;
++			fs::create_directories(p.parent_path(), ec);
++			const fs::path tmp = fs::path(p).concat(".tmp");
++			{
++				std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
++				if (!f || (n && !f.write((const char*)d, (std::streamsize)n)))
++				{
++					why = "can't write " + U8(p.filename());
++					return false;
++				}
++				f.flush();
++				if (!f)
++				{
++					why = "can't write " + U8(p.filename()) + " (the disk full?)";
++					return false;
++				}
++			}
++			fs::rename(tmp, p, ec);
++			if (ec)
++			{
++				fs::remove(p, ec);
++				fs::rename(tmp, p, ec);
++				if (ec)
++				{
++					why = "can't put " + U8(p.filename()) + " in place: " + ec.message();
++					return false;
++				}
++			}
++			return true;
++		}
++		bool WriteText(const fs::path& p, const std::string& t, std::string& why)
++		{
++			return WriteAllAtomic(p, (const uint8_t*)t.data(), t.size(), why);
++		}
++		std::string ReadText(const fs::path& p)
++		{
++			std::ifstream f(p, std::ios::binary);
++			std::stringstream s;
++			s << f.rdbuf();
++			return s.str();
++		}
++	namespace
++	{
++		int64_t MTime(const fs::path& p)
++		{
++			std::error_code ec;
++			const auto t = fs::last_write_time(p, ec);
++			return ec ? 0 : (int64_t)t.time_since_epoch().count();
++		}
++	}
++
++	// ============================================================================================================================
++	// the manifest
++	// ============================================================================================================================
++	const PackEntry* Manifest::Pack(const std::string& name) const
++	{
++		for (const PackEntry& p : packs)
++			if (p.name == name)
++				return &p;
++		return nullptr;
++	}
++	uint64_t Manifest::FileCount() const
++	{
++		uint64_t n = 0;
++		for (const PackEntry& p : packs)
++			n += p.files.size();
++		return n;
++	}
++	uint64_t Manifest::ByteCount() const
++	{
++		uint64_t n = 0;
++		for (const PackEntry& p : packs)
++			for (const FileEntry& f : p.files)
++				n += f.size;
++		return n;
++	}
++	std::string Manifest::Text() const
++	{
++		std::string t = "s4modsync-manifest " + std::to_string(FORMAT_VERSION) + "\n";
++		if (haveExe)
++			t += "exe " + Esc(exeName) + " " + std::to_string(exeSize) + " " + Hex(exeSha) + " " + Esc(exeWhere) + "\n";
++		for (const PackEntry& p : packs)
++		{
++			t += "pack " + Esc(p.name) + " " + Esc(p.folder) + " " + Esc(p.configKey) + " " + Esc(p.presets) + " " + (p.active ? "1" : "0") +
++				(p.ram ? "1" : "0") + (p.patches ? "1" : "0") + (p.content ? "1" : "0") + "\n";
++			for (const FileEntry& f : p.files)
++				t += "file " + std::to_string(f.size) + " " + Hex(f.sha) + " " + Esc(f.path) + "\n";
++		}
++		t += "end\n";
++		return t;
++	}
++	bool Manifest::Parse(const std::string& text, Manifest& out, std::string& why)
++	{
++		out = Manifest();
++		bool head = false, end = false;
++		size_t files = 0;
++		for (const std::string& l : Lines(text))
++		{
++			const auto w = Words(l);
++			if (w.empty())
++				continue;
++			if (!head)
++			{
++				if (w.size() < 2 || w[0] != "s4modsync-manifest")
++				{
++					why = "not a manifest";
++					return false;
++				}
++				if (std::stoul(w[1]) > FORMAT_VERSION)
++				{
++					why = "a manifest of a newer build (version " + w[1] + ")";
++					return false;
++				}
++				head = true;
++				continue;
++			}
++			if (w[0] == "exe" && w.size() >= 4)
++			{
++				out.haveExe = true;
++				out.exeName = Unesc(w[1]);
++				out.exeSize = std::stoull(w[2]);
++				if (!ParseHex(w[3], out.exeSha))
++				{
++					why = "a bad exe hash";
++					return false;
++				}
++				out.exeWhere = w.size() >= 5 ? Unesc(w[4]) : std::string();
++			}
++			else if (w[0] == "pack" && w.size() >= 6)
++			{
++				PackEntry p;
++				p.name = Unesc(w[1]);
++				p.folder = Unesc(w[2]);
++				p.configKey = Unesc(w[3]);
++				p.presets = Unesc(w[4]);
++				const std::string& fl = w[5];
++				if (fl.size() < 4)
++				{
++					why = "a bad pack line";
++					return false;
++				}
++				p.active = fl[0] == '1';
++				p.ram = fl[1] == '1';
++				p.patches = fl[2] == '1';
++				p.content = fl[3] == '1';
++				out.packs.push_back(std::move(p));
++			}
++			else if (w[0] == "file" && w.size() >= 4)
++			{
++				if (out.packs.empty() || ++files > MAX_FILES)
++				{
++					why = out.packs.empty() ? "a file before its pack" : "too many files";
++					return false;
++				}
++				FileEntry f;
++				f.size = std::stoull(w[1]);
++				if (!ParseHex(w[2], f.sha))
++				{
++					why = "a bad file hash";
++					return false;
++				}
++				f.path = Unesc(w[3]);
++				out.packs.back().files.push_back(std::move(f));
++			}
++			else if (w[0] == "end")
++			{
++				end = true;
++				break;
++			}
++		}
++		if (!head || !end)
++		{
++			why = !head ? "not a manifest" : "a manifest cut short";
++			return false;
++		}
++		return true;
++	}
++	Sha Manifest::Digest() const
++	{
++		// what must match: no folder, no settings key, no "where" (each PC's own)
++		Sha256Ctx c;
++		std::string t = "s4modsync-digest 1\n";
++		if (haveExe)
++			t += "exe " + std::to_string(exeSize) + " " + Hex(exeSha) + "\n";
++		std::vector<const PackEntry*> ps;
++		for (const PackEntry& p : packs)
++			ps.push_back(&p);
++		std::sort(ps.begin(), ps.end(), [](const PackEntry* a, const PackEntry* b) { return a->name < b->name; });
++		for (const PackEntry* p : ps)
++		{
++			if (!p->active)
++				continue;
++			t += "pack " + Esc(p->name) + " " + Esc(p->presets) + " " + (p->ram ? "1" : "0") + (p->patches ? "1" : "0") + (p->content ? "1" : "0") + "\n";
++			c.Update((const uint8_t*)t.data(), t.size());
++			t.clear();
++			std::vector<const FileEntry*> fs_;
++			for (const FileEntry& f : p->files)
++				fs_.push_back(&f);
++			std::sort(fs_.begin(), fs_.end(), [](const FileEntry* a, const FileEntry* b) { return Lower(a->path) < Lower(b->path); });
++			for (const FileEntry* f : fs_)
++			{
++				t = "f " + std::to_string(f->size) + " " + Hex(f->sha) + " " + Esc(Lower(f->path)) + "\n";
++				c.Update((const uint8_t*)t.data(), t.size());
++			}
++			t.clear();
++		}
++		c.Update((const uint8_t*)t.data(), t.size());
++		return c.Final();
++	}
++
++	std::string Env::Text() const
++	{
++		std::string t = "s4modsync-env " + std::to_string(FORMAT_VERSION) + "\n";
++		t += "root " + Esc(U8(packsRoot)) + "\n";
++		t += "exe " + Esc(U8(exePath)) + " " + Esc(exeName) + " " + Esc(exeWhere) + "\n";
++		char tid[32];
++		snprintf(tid, sizeof(tid), "%016llx", (unsigned long long)titleId);
++		t += std::string("title ") + tid + "\n";
++		auto line = [&](const char* k, const PackSource& p) {
++			t += std::string(k) + " " + Esc(p.name) + " " + Esc(p.folder) + " " + Esc(p.configKey) + " " + Esc(p.presets) + " " +
++				(p.active ? "1" : "0") + (p.ram ? "1" : "0") + (p.patches ? "1" : "0") + (p.content ? "1" : "0") + "\n";
++		};
++		for (const PackSource& p : packs)
++			line("pack", p);
++		for (const PackSource& p : installed)
++			line("installed", p);
++		t += "end\n";
++		return t;
++	}
++	bool Env::Parse(const std::string& text, Env& out, std::string& why)
++	{
++		out = Env();
++		bool head = false, end = false;
++		for (const std::string& l : Lines(text))
++		{
++			const auto w = Words(l);
++			if (w.empty())
++				continue;
++			if (!head)
++			{
++				if (w[0] != "s4modsync-env")
++				{
++					why = "not a set-up file";
++					return false;
++				}
++				head = true;
++				continue;
++			}
++			if (w[0] == "root" && w.size() >= 2)
++				out.packsRoot = P8(Unesc(w[1]));
++			else if (w[0] == "exe" && w.size() >= 4)
++			{
++				const std::string p = Unesc(w[1]);
++				out.exePath = p.empty() ? fs::path() : P8(p);
++				out.exeName = Unesc(w[2]);
++				out.exeWhere = Unesc(w[3]);
++			}
++			else if (w[0] == "title" && w.size() >= 2)
++				out.titleId = std::stoull(w[1], nullptr, 16);
++			else if ((w[0] == "pack" || w[0] == "installed") && w.size() >= 6)
++			{
++				PackSource p;
++				p.name = Unesc(w[1]);
++				p.folder = Unesc(w[2]);
++				p.configKey = Unesc(w[3]);
++				p.presets = Unesc(w[4]);
++				if (w[5].size() < 4)
++					continue;
++				p.active = w[5][0] == '1';
++				p.ram = w[5][1] == '1';
++				p.patches = w[5][2] == '1';
++				p.content = w[5][3] == '1';
++				p.dir = out.packsRoot / P8(p.folder);
++				(w[0] == "pack" ? out.packs : out.installed).push_back(std::move(p));
++			}
++			else if (w[0] == "end")
++				end = true;
++		}
++		if (!head || !end)
++		{
++			why = "a set-up file cut short";
++			return false;
++		}
++		return true;
++	}
++
++	HashCache::HashCache(fs::path file) : m_file(std::move(file)) {}
++	void HashCache::Load()
++	{
++		if (m_loaded)
++			return;
++		m_loaded = true;
++		for (const std::string& l : Lines(ReadText(m_file)))
++		{
++			const auto w = Words(l);
++			Sha s;
++			if (w.size() == 4 && ParseHex(w[2], s))
++				m_map[Unesc(w[3])] = { std::stoull(w[0]), std::stoll(w[1]), s };
++		}
++	}
++	bool HashCache::Get(const fs::path& p, uint64_t size, int64_t mtime, Sha& out)
++	{
++		std::unique_lock _l(m_mu);
++		Load();
++		auto it = m_map.find(U8(p));
++		if (it == m_map.end() || std::get<0>(it->second) != size || std::get<1>(it->second) != mtime || !mtime)
++			return false;
++		out = std::get<2>(it->second);
++		return true;
++	}
++	void HashCache::Put(const fs::path& p, uint64_t size, int64_t mtime, const Sha& sha)
++	{
++		std::unique_lock _l(m_mu);
++		Load();
++		m_map[U8(p)] = { size, mtime, sha };
++		m_dirty = true;
++	}
++	void HashCache::Save()
++	{
++		std::unique_lock _l(m_mu);
++		if (!m_dirty || m_file.empty())
++			return;
++		std::string t;
++		for (auto& [k, v] : m_map)
++			t += std::to_string(std::get<0>(v)) + " " + std::to_string(std::get<1>(v)) + " " + Hex(std::get<2>(v)) + " " + Esc(k) + "\n";
++		std::string why;
++		if (WriteText(m_file, t, why))
++			m_dirty = false;
++	}
++
++	namespace
++	{
++		// a pack's files (every file in its folder but junk names), sorted by their lower-case path
++		bool WalkPack(const fs::path& dir, std::vector<std::pair<std::string, fs::path>>& out, std::string& why)
++		{
++			std::error_code ec;
++			if (!fs::is_directory(dir, ec))
++			{
++				why = "its folder isn't there";
++				return false;
++			}
++			for (fs::recursive_directory_iterator it(dir, fs::directory_options::none, ec), end; !ec && it != end; it.increment(ec))
++			{
++				const fs::file_status st = it->symlink_status(ec);
++				if (fs::is_symlink(st))
++				{
++					it.disable_recursion_pending();
++					continue;                                 // a link is never followed (nor sent)
++				}
++				if (!fs::is_regular_file(st))
++					continue;
++				const fs::path rel = fs::relative(it->path(), dir, ec);
++				if (ec)
++					break;
++				std::string r = U8G(rel);
++				if (IsJunkName(U8(it->path().filename())))
++					continue;
++				out.emplace_back(r, it->path());
++				if (out.size() > MAX_FILES)
++				{
++					why = "more than " + std::to_string(MAX_FILES) + " files";
++					return false;
++				}
++			}
++			if (ec)
++			{
++				why = "its folder can't be read: " + ec.message();
++				return false;
++			}
++			std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return Lower(a.first) < Lower(b.first); });
++			return true;
++		}
++	}
++
++	bool BuildManifest(const Env& env, Manifest& out, std::string& why, HashCache* cache, const Progress& progress)
++	{
++		out = Manifest();
++		std::vector<std::vector<std::pair<std::string, fs::path>>> lists;
++		uint64_t total = 0, done = 0;
++		for (const PackSource& p : env.packs)
++		{
++			lists.emplace_back();
++			if (!WalkPack(p.dir, lists.back(), why))
++			{
++				why = "the graphic pack " + p.name + ": " + why;
++				return false;
++			}
++			std::error_code ec;
++			for (auto& f : lists.back())
++				total += fs::file_size(f.second, ec);
++		}
++		std::error_code ec;
++		if (!env.exePath.empty())
++			total += fs::file_size(env.exePath, ec);
++		auto hashOne = [&](const fs::path& p, Sha& sha, uint64_t& size) -> bool {
++			std::error_code e2;
++			size = fs::file_size(p, e2);
++			const int64_t mt = MTime(p);
++			if (cache && cache->Get(p, size, mt, sha))
++			{
++				done += size;
++				return true;
++			}
++			if (!ShaFile(p, sha, size, why))
++				return false;
++			if (cache)
++				cache->Put(p, size, mt, sha);
++			done += size;
++			if (progress)
++				progress("hashing", total ? (double)done / total : 1.0);
++			return true;
++		};
++		for (size_t i = 0; i < env.packs.size(); i++)
++		{
++			const PackSource& s = env.packs[i];
++			PackEntry p;
++			p.name = s.name;
++			p.folder = s.folder;
++			p.configKey = s.configKey;
++			p.presets = s.presets;
++			p.active = s.active;
++			p.ram = s.ram;
++			p.patches = s.patches;
++			p.content = s.content;
++			for (auto& [rel, abs] : lists[i])
++			{
++				FileEntry f;
++				f.path = rel;
++				if (!hashOne(abs, f.sha, f.size))
++				{
++					why = "the graphic pack " + s.name + ": " + why;
++					return false;
++				}
++				p.files.push_back(std::move(f));
++			}
++			out.packs.push_back(std::move(p));
++		}
++		std::sort(out.packs.begin(), out.packs.end(), [](const PackEntry& a, const PackEntry& b) { return a.name < b.name; });
++		for (size_t i = 1; i < out.packs.size(); i++)
++			if (out.packs[i].name == out.packs[i - 1].name)
++			{
++				why = "two active graphic packs have the same name (" + out.packs[i].name + ")";
++				return false;
++			}
++		if (!env.exePath.empty())
++		{
++			out.haveExe = true;
++			out.exeName = env.exeName.empty() ? U8(env.exePath.filename()) : env.exeName;
++			out.exeWhere = env.exeWhere;
++			if (!hashOne(env.exePath, out.exeSha, out.exeSize))
++			{
++				why = "the exe: " + why;
++				return false;
++			}
++		}
++		if (cache)
++			cache->Save();
++		return true;
++	}
++
++	Diff Compare(const Manifest& base, const Manifest& target)
++	{
++		Diff d;
++		d.exe = base.haveExe != target.haveExe || (target.haveExe && (base.exeSha != target.exeSha || base.exeSize != target.exeSize));
++		for (const PackEntry& tp : target.packs)
++		{
++			if (!tp.active)
++				continue;
++			const PackEntry* bp = base.Pack(tp.name);
++			if (!bp || !bp->active)
++			{
++				d.packsAdded.push_back(tp.name);
++				if (!bp)
++				{
++					for (const FileEntry& f : tp.files)
++						d.added.push_back(tp.name + ": " + f.path);
++					continue;
++				}
++			}
++			else if (bp->presets != tp.presets || bp->ram != tp.ram || bp->patches != tp.patches || bp->content != tp.content)
++				d.packsChanged.push_back(tp.name);
++			std::map<std::string, const FileEntry*> bf;
++			for (const FileEntry& f : bp->files)
++				bf[Lower(f.path)] = &f;
++			for (const FileEntry& f : tp.files)
++			{
++				auto it = bf.find(Lower(f.path));
++				if (it == bf.end())
++					d.added.push_back(tp.name + ": " + f.path);
++				else
++				{
++					if (it->second->sha != f.sha || it->second->size != f.size)
++						d.changed.push_back(tp.name + ": " + f.path);
++					bf.erase(it);
++				}
++			}
++			for (auto& [k, f] : bf)
++				d.removed.push_back(tp.name + ": " + f->path);
++		}
++		for (const PackEntry& bp : base.packs)
++			if (bp.active)
++			{
++				const PackEntry* tp = target.Pack(bp.name);
++				if (!tp || !tp->active)
++					d.packsRemoved.push_back(bp.name);
++			}
++		return d;
++	}
++	std::string Diff::Text(size_t max) const
++	{
++		std::string t;
++		auto list = [&](const char* what, const std::vector<std::string>& v) {
++			if (v.empty())
++				return;
++			t += (t.empty() ? "" : "; ") + std::string(what) + " " + std::to_string(v.size()) + ": ";
++			for (size_t i = 0; i < v.size() && i < max; i++)
++				t += (i ? ", " : "") + v[i];
++			if (v.size() > max)
++				t += ", and " + std::to_string(v.size() - max) + " more";
++		};
++		if (exe)
++			t = "the exe differs";
++		list("packs to switch on", packsAdded);
++		list("packs to switch off", packsRemoved);
++		list("packs with other presets or kinds", packsChanged);
++		list("files changed", changed);
++		list("files added", added);
++		list("files removed", removed);
++		return t.empty() ? std::string("nothing differs") : t;
++	}
++	// ============================================================================================================================
++	// block signatures and deltas
++	// ============================================================================================================================
++	namespace
++	{
++		struct Weak
++		{
++			uint32_t a = 0, b = 0, len = 0;
++			void Init(const uint8_t* d, uint32_t n)
++			{
++				a = b = 0;
++				len = n;
++				for (uint32_t k = 0; k < n; k++)
++				{
++					a += d[k];
++					b += (n - k) * (uint32_t)d[k];
++				}
++			}
++			void Roll(uint8_t out, uint8_t in)
++			{
++				a += (uint32_t)in - (uint32_t)out;
++				b += a - len * (uint32_t)out;
++			}
++			uint32_t Value() const { return (a & 0xFFFF) | (b << 16); }
++		};
++	}
++	uint32_t BlockSizeFor(uint64_t size)
++	{
++		uint32_t bs = 2048;
++		while (bs < (1u << 20) && size / bs > 65536)
++			bs *= 2;
++		return bs;
++	}
++	Signature MakeSignature(const uint8_t* d, size_t n, uint32_t blockSize)
++	{
++		Signature s;
++		s.blockSize = blockSize ? blockSize : 2048;
++		s.fileSize = n;
++		for (size_t at = 0; at < n; at += s.blockSize)
++		{
++			const uint32_t len = (uint32_t)(std::min)((size_t)s.blockSize, n - at);
++			Weak w;
++			w.Init(d + at, len);
++			s.weak.push_back(w.Value());
++			s.strong.push_back(Hash64(d + at, len));
++		}
++		return s;
++	}
++	Bytes Signature::Encode() const
++	{
++		Bytes b;
++		PutLe32(b, blockSize);
++		PutLe64(b, fileSize);
++		PutLe32(b, (uint32_t)weak.size());
++		for (size_t i = 0; i < weak.size(); i++)
++		{
++			PutLe32(b, weak[i]);
++			PutLe64(b, strong[i]);
++		}
++		return b;
++	}
++	bool Signature::Decode(const uint8_t* d, size_t n, Signature& out)
++	{
++		out = Signature();
++		if (n < 16)
++			return false;
++		out.blockSize = GetLe32(d);
++		out.fileSize = GetLe64(d + 4);
++		const uint32_t count = GetLe32(d + 12);
++		if (out.blockSize < 64 || out.blockSize > (1u << 24) || (uint64_t)count * 12 + 16 != n ||
++			(uint64_t)count != (out.fileSize + out.blockSize - 1) / out.blockSize)
++			return false;
++		out.weak.resize(count);
++		out.strong.resize(count);
++		for (uint32_t i = 0; i < count; i++)
++		{
++			out.weak[i] = GetLe32(d + 16 + 12 * (size_t)i);
++			out.strong[i] = GetLe64(d + 20 + 12 * (size_t)i);
++		}
++		return true;
++	}
++	Bytes MakeDelta(const Signature& base, const uint8_t* t, size_t n, DeltaStats* st)
++	{
++		Bytes out;
++		DeltaStats s;
++		const uint32_t B = base.blockSize;
++		const size_t blocks = base.weak.size();
++		std::unordered_multimap<uint32_t, uint32_t> map;
++		std::vector<uint8_t> filter(1u << 19, 0);              // 2^22 bits
++		auto fbit = [](uint32_t w) { const uint32_t h = (w * 2654435761u) >> 10; return h; };
++		size_t tailIdx = (size_t)-1;
++		uint32_t tailLen = 0;
++		for (size_t i = 0; i < blocks; i++)
++		{
++			const uint64_t start = (uint64_t)i * B;
++			const uint32_t len = (uint32_t)(std::min)((uint64_t)B, base.fileSize - start);
++			if (len == B)
++			{
++				map.emplace(base.weak[i], (uint32_t)i);
++				const uint32_t h = fbit(base.weak[i]);
++				filter[h >> 3] |= (uint8_t)(1u << (h & 7));
++			}
++			else
++			{
++				tailIdx = i;
++				tailLen = len;
++			}
++		}
++		size_t litStart = 0;
++		bool haveCopy = false;
++		uint64_t copyOff = 0, copyLen = 0;
++		auto flushCopy = [&] {
++			if (!haveCopy)
++				return;
++			out.push_back('C');
++			PutVar(out, copyOff);
++			PutVar(out, copyLen);
++			s.copied += copyLen;
++			s.ops++;
++			haveCopy = false;
++		};
++		auto lit = [&](size_t from, size_t to) {
++			if (to <= from)
++				return;
++			flushCopy();
++			out.push_back('L');
++			PutVar(out, to - from);
++			out.insert(out.end(), t + from, t + to);
++			s.literal += to - from;
++			s.ops++;
++		};
++		auto copy = [&](uint64_t off, uint64_t len) {
++			if (haveCopy && copyOff + copyLen == off)
++			{
++				copyLen += len;
++				return;
++			}
++			flushCopy();
++			haveCopy = true;
++			copyOff = off;
++			copyLen = len;
++		};
++		size_t i = 0;
++		if (B && n >= B && !map.empty())
++		{
++			Weak w;
++			w.Init(t, B);
++			while (true)
++			{
++				bool matched = false;
++				const uint32_t wv = w.Value();
++				const uint32_t h = fbit(wv);
++				if (filter[h >> 3] & (1u << (h & 7)))
++				{
++					auto range = map.equal_range(wv);
++					if (range.first != range.second)
++					{
++						const uint64_t strong = Hash64(t + i, B);
++						// prefer the block that continues the copy before (the common case: the same file with a change)
++						uint32_t pick = 0xFFFFFFFF;
++						for (auto it = range.first; it != range.second; ++it)
++							if (base.strong[it->second] == strong)
++							{
++								if (pick == 0xFFFFFFFF || (haveCopy && copyOff + copyLen == (uint64_t)it->second * B))
++									pick = it->second;
++							}
++						if (pick != 0xFFFFFFFF)
++						{
++							lit(litStart, i);
++							copy((uint64_t)pick * B, B);
++							i += B;
++							litStart = i;
++							matched = true;
++						}
++					}
++				}
++				if (matched)
++				{
++					if (i + B > n)
++						break;
++					w.Init(t + i, B);
++					continue;
++				}
++				if (i + B >= n)
++					break;
++				w.Roll(t[i], t[i + B]);
++				i++;
++			}
++		}
++		// the end: the base's last (short) block, else literal
++		if (tailIdx != (size_t)-1 && n >= tailLen && n - tailLen >= litStart)
++		{
++			const size_t at = n - tailLen;
++			Weak w;
++			w.Init(t + at, tailLen);
++			if (w.Value() == base.weak[tailIdx] && Hash64(t + at, tailLen) == base.strong[tailIdx])
++			{
++				lit(litStart, at);
++				copy((uint64_t)tailIdx * B, tailLen);
++				litStart = n;
++			}
++		}
++		lit(litStart, n);
++		flushCopy();
++		out.push_back('E');
++		if (st)
++			*st = s;
++		return out;
++	}
++	bool ApplyDelta(const uint8_t* base, size_t baseLen, const uint8_t* d, size_t n, Bytes& out, std::string& why)
++	{
++		out.clear();
++		size_t at = 0;
++		while (at < n)
++		{
++			const uint8_t op = d[at++];
++			if (op == 'E')
++				return at == n || (why = "data after the delta's end", false);
++			uint64_t a = 0, b = 0;
++			if (op == 'C')
++			{
++				if (!GetVar(d, n, at, a) || !GetVar(d, n, at, b) || a > baseLen || b > baseLen - a)
++				{
++					why = "a delta copy outside its base";
++					return false;
++				}
++				if (out.size() + b > MAX_FILE_BYTES)
++				{
++					why = "a delta's file too big";
++					return false;
++				}
++				out.insert(out.end(), base + a, base + a + b);
++			}
++			else if (op == 'L')
++			{
++				if (!GetVar(d, n, at, a) || a > n - at || out.size() + a > MAX_FILE_BYTES)
++				{
++					why = "a delta's literal cut short";
++					return false;
++				}
++				out.insert(out.end(), d + at, d + at + a);
++				at += (size_t)a;
++			}
++			else
++			{
++				why = "not a delta (an unknown op)";
++				return false;
++			}
++		}
++		why = "a delta with no end";
++		return false;
++	}
++
++	// ============================================================================================================================
++	// the RPX
++	// ============================================================================================================================
++	namespace
++	{
++		constexpr uint32_t kRplZlib = 0x08000000, kShtNobits = 8;
++		bool Inflate(const uint8_t* src, size_t n, uint64_t want, Bytes& out)
++		{
++			if (want > MAX_FILE_BYTES)
++				return false;
++			out.resize((size_t)want);
++			z_stream zs{};
++			if (inflateInit(&zs) != Z_OK)
++				return false;
++			size_t inAt = 0, outAt = 0;
++			int r = Z_OK;
++			while (r == Z_OK)
++			{
++				const size_t inStep = (std::min)(n - inAt, (size_t)1 << 30), outStep = (std::min)(out.size() - outAt, (size_t)1 << 30);
++				zs.next_in = (Bytef*)(src + inAt);
++				zs.avail_in = (uInt)inStep;
++				zs.next_out = out.data() + outAt;
++				zs.avail_out = (uInt)outStep;
++				r = inflate(&zs, Z_NO_FLUSH);
++				inAt += inStep - zs.avail_in;
++				outAt += outStep - zs.avail_out;
++				if (r == Z_OK && inStep == 0 && outStep == 0)
++					break;
++				if (r == Z_BUF_ERROR && outAt == out.size())
++					break;
++			}
++			inflateEnd(&zs);
++			return r == Z_STREAM_END && inAt == n && outAt == out.size();
++		}
++		// deflate(dec, level) == orig, compared as it is made (a wrong level stops at its first byte that differs)
++		bool DeflateMatches(const uint8_t* dec, size_t decLen, const uint8_t* orig, size_t origLen, int level, int memLevel)
++		{
++			z_stream zs{};
++			if (deflateInit2(&zs, level, Z_DEFLATED, 15, memLevel, Z_DEFAULT_STRATEGY) != Z_OK)
++				return false;
++			uint8_t buf[65536];
++			size_t inAt = 0, outAt = 0;
++			bool ok = true;
++			while (ok)
++			{
++				const size_t step = (std::min)(decLen - inAt, (size_t)1 << 20);
++				zs.next_in = (Bytef*)(dec + inAt);
++				zs.avail_in = (uInt)step;
++				const int flush = inAt + step >= decLen ? Z_FINISH : Z_NO_FLUSH;
++				int r;
++				do
++				{
++					zs.next_out = buf;
++					zs.avail_out = sizeof(buf);
++					r = deflate(&zs, flush);
++					const size_t got = sizeof(buf) - zs.avail_out;
++					if (outAt + got > origLen || memcmp(buf, orig + outAt, got) != 0)
++					{
++						ok = false;
++						break;
++					}
++					outAt += got;
++				} while (zs.avail_out == 0);
++				inAt += step - zs.avail_in;
++				if (!ok || flush == Z_FINISH)
++				{
++					ok = ok && r == Z_STREAM_END && outAt == origLen;
++					break;
++				}
++			}
++			deflateEnd(&zs);
++			return ok;
++		}
++		bool Deflate(const uint8_t* d, size_t n, int level, int memLevel, Bytes& out)
++		{
++			z_stream zs{};
++			if (deflateInit2(&zs, level, Z_DEFLATED, 15, memLevel, Z_DEFAULT_STRATEGY) != Z_OK)
++				return false;
++			const size_t start = out.size();
++			out.resize(start + deflateBound(&zs, (uLong)n) + 64);
++			zs.next_in = (Bytef*)d;
++			zs.avail_in = (uInt)n;
++			zs.next_out = out.data() + start;
++			zs.avail_out = (uInt)(out.size() - start);
++			const int r = deflate(&zs, Z_FINISH);
++			out.resize(start + zs.total_out);
++			deflateEnd(&zs);
++			return r == Z_STREAM_END;
++		}
++	}
++	bool RpxExpand(const uint8_t* d, size_t n, Bytes& expanded, std::vector<RpxSeg>* layout, std::string* why)
++	{
++		expanded.clear();
++		if (layout)
++			layout->clear();
++		auto plain = [&](const char* w) {
++			expanded.assign(d, d + n);
++			if (layout)
++				layout->push_back({ false, n, -1, 8 });
++			if (why)
++				*why = w;
++			return false;
++		};
++		if (n < 0x34 || d[0] != 0x7F || d[1] != 'E' || d[2] != 'L' || d[3] != 'F' || d[4] != 1 || d[5] != 2)
++			return plain("not a big-endian 32-bit ELF");
++		const uint32_t shoff = Be32(d + 0x20);
++		const uint16_t shentsize = Be16(d + 0x2E), shnum = Be16(d + 0x30);
++		if (shentsize != 0x28 || (uint64_t)shoff + (uint64_t)shnum * 0x28 > n)
++			return plain("its section headers don't fit");
++		struct Sec { uint32_t off, size; };
++		std::vector<Sec> z;
++		for (uint32_t i = 0; i < shnum; i++)
++		{
++			const uint8_t* h = d + shoff + 0x28 * (size_t)i;
++			const uint32_t type = Be32(h + 4), flags = Be32(h + 8), off = Be32(h + 0x10), size = Be32(h + 0x14);
++			if ((flags & kRplZlib) && type != kShtNobits && size > 4 && (uint64_t)off + size <= n)
++				z.push_back({ off, size });
++		}
++		std::sort(z.begin(), z.end(), [](const Sec& a, const Sec& b) { return a.off < b.off; });
++		uint64_t pos = 0;
++		Bytes dec;
++		uint64_t rawRun = 0;
++		auto raw = [&](uint64_t from, uint64_t to) {
++			if (to <= from)
++				return;
++			expanded.insert(expanded.end(), d + from, d + to);
++			rawRun += to - from;
++		};
++		auto flushRaw = [&] {
++			if (layout && rawRun)
++				layout->push_back({ false, rawRun, -1, 8 });
++			rawRun = 0;
++		};
++		size_t inflated = 0;
++		for (const Sec& s : z)
++		{
++			if (s.off < pos)
++				continue;                                  // overlapping: left raw
++			const uint64_t decLen = Be32(d + s.off);
++			if (!Inflate(d + s.off + 4, s.size - 4, decLen, dec))
++				continue;                                  // not zlib after all: raw
++			int level = -1, mem = 8;
++			if (layout)
++			{
++				static const int levels[] = { 9, 6, 1, 2, 3, 4, 5, 7, 8, 0 };
++				for (int m2 : { 8, 9 })
++				{
++					for (int l : levels)
++						if (DeflateMatches(dec.data(), dec.size(), d + s.off + 4, s.size - 4, l, m2))
++						{
++							level = l;
++							mem = m2;
++							break;
++						}
++					if (level >= 0)
++						break;
++				}
++				if (level < 0)
++					continue;                              // no level rebuilds it: raw (the delta sends its changes as they are)
++			}
++			raw(pos, s.off + 4);
++			flushRaw();
++			expanded.insert(expanded.end(), dec.begin(), dec.end());
++			if (layout)
++				layout->push_back({ true, decLen, level, mem });
++			pos = (uint64_t)s.off + s.size;
++			inflated++;
++		}
++		raw(pos, n);
++		flushRaw();
++		if (why)
++			*why = std::to_string(inflated) + " zlib sections inflated";
++		return true;
++	}
++	bool RpxRebuild(const Bytes& e, const std::vector<RpxSeg>& layout, Bytes& out, std::string& why)
++	{
++		out.clear();
++		uint64_t at = 0;
++		for (const RpxSeg& s : layout)
++		{
++			if (s.len > e.size() - at || at > e.size())
++			{
++				why = "the exe's layout doesn't fit its image";
++				return false;
++			}
++			if (!s.z)
++				out.insert(out.end(), e.begin() + at, e.begin() + at + s.len);
++			else if (s.level < 0 || s.level > 9 || !Deflate(e.data() + at, (size_t)s.len, s.level, s.memLevel, out))
++			{
++				why = "a section of the exe can't be compressed again";
++				return false;
++			}
++			at += s.len;
++		}
++		if (at != e.size())
++		{
++			why = "the exe's layout doesn't cover its image";
++			return false;
++		}
++		return true;
++	}
++	std::string RpxLayoutText(const std::vector<RpxSeg>& layout)
++	{
++		std::string t;
++		for (const RpxSeg& s : layout)
++			t += (t.empty() ? "" : ",") + (s.z ? "z" + std::to_string(s.level) + "." + std::to_string(s.memLevel) + ":" : std::string("r:")) +
++				std::to_string(s.len);
++		return t.empty() ? std::string("-") : t;
++	}
++	bool RpxLayoutParse(const std::string& t, std::vector<RpxSeg>& out)
++	{
++		out.clear();
++		if (t == "-")
++			return true;
++		std::stringstream s(t);
++		std::string part;
++		while (std::getline(s, part, ','))
++		{
++			RpxSeg g;
++			const size_t c = part.find(':');
++			if (c == std::string::npos)
++				return false;
++			const std::string k = part.substr(0, c);
++			try
++			{
++				g.len = std::stoull(part.substr(c + 1));
++				if (k == "r")
++					g.z = false;
++				else if (k.size() >= 2 && k[0] == 'z')
++				{
++					g.z = true;
++					const size_t dot = k.find('.');
++					g.level = std::stoi(k.substr(1, dot - 1));
++					g.memLevel = dot == std::string::npos ? 8 : std::stoi(k.substr(dot + 1));
++					if (g.level < 0 || g.level > 9 || g.memLevel < 1 || g.memLevel > 9)
++						return false;
++				}
++				else
++					return false;
++			}
++			catch (...)
++			{
++				return false;
++			}
++			out.push_back(g);
++		}
++		return true;
++	}
++
++	// ============================================================================================================================
++	// the state
++	// ============================================================================================================================
++	Bytes State::Encode() const
++	{
++		std::string t = "s4modsync-state " + std::to_string(FORMAT_VERSION) + "\nwho " + Esc(who) + "\n";
++		for (auto& [n, f] : installed)
++			t += "installed " + Esc(n) + " " + Esc(f) + "\n";
++		std::vector<Bytes> sigs;
++		if (haveExeSig)
++		{
++			sigs.push_back(exeSig.Encode());
++			t += "sig exe " + std::to_string(sigs.back().size()) + "\n";
++		}
++		for (auto& [k, s] : fileSigs)
++		{
++			sigs.push_back(s.Encode());
++			t += "sig file " + Esc(k) + " " + std::to_string(sigs.back().size()) + "\n";
++		}
++		t += "manifest\n" + m.Text();
++		Bytes b = { 'S', '4', 'S', 'T' };
++		PutLe32(b, FORMAT_VERSION);
++		PutLe64(b, t.size());
++		b.insert(b.end(), t.begin(), t.end());
++		for (const Bytes& s : sigs)
++			b.insert(b.end(), s.begin(), s.end());
++		return b;
++	}
++	bool State::Decode(const Bytes& d, State& out, std::string& why)
++	{
++		out = State();
++		if (d.size() < 16 || memcmp(d.data(), "S4ST", 4) != 0)
++		{
++			why = "not a Smash 4 modpack state file";
++			return false;
++		}
++		if (GetLe32(&d[4]) > FORMAT_VERSION)
++		{
++			why = "a state file of a newer build";
++			return false;
++		}
++		const uint64_t tl = GetLe64(&d[8]);
++		if (tl > d.size() - 16 || tl > MAX_HEADER_BYTES)
++		{
++			why = "a state file cut short";
++			return false;
++		}
++		const std::string t((const char*)&d[16], (size_t)tl);
++		const size_t mAt = t.find("manifest\n");
++		if (mAt == std::string::npos || !Manifest::Parse(t.substr(mAt + 9), out.m, why))
++		{
++			why = "the state's manifest: " + (why.empty() ? std::string("missing") : why);
++			return false;
++		}
++		size_t at = 16 + (size_t)tl;
++		for (const std::string& l : Lines(t.substr(0, mAt)))
++		{
++			const auto w = Words(l);
++			if (w.size() >= 2 && w[0] == "who")
++				out.who = Unesc(w[1]);
++			else if (w.size() >= 3 && w[0] == "installed")
++				out.installed.emplace_back(Unesc(w[1]), Unesc(w[2]));
++			else if (w.size() >= 3 && w[0] == "sig")
++			{
++				const uint64_t len = std::stoull(w.back());
++				if (len > d.size() - at)
++				{
++					why = "a state file's signatures cut short";
++					return false;
++				}
++				Signature s;
++				if (!Signature::Decode(&d[at], (size_t)len, s))
++				{
++					why = "a bad signature in the state file";
++					return false;
++				}
++				at += (size_t)len;
++				if (w[1] == "exe")
++				{
++					out.haveExeSig = true;
++					out.exeSig = std::move(s);
++				}
++				else if (w[1] == "file" && w.size() >= 4)
++					out.fileSigs[Unesc(w[2])] = std::move(s);
++			}
++		}
++		return true;
++	}
++	namespace
++	{
++		bool ExpandedOf(const fs::path& p, Bytes& e, std::string& why)
++		{
++			Bytes raw;
++			if (!ReadAll(p, raw, MAX_FILE_BYTES, why))
++				return false;
++			RpxExpand(raw.data(), raw.size(), e, nullptr);
++			return true;
++		}
++		// a big file's signature, read block by block
++		bool SignatureOfFile(const fs::path& p, Signature& out, std::string& why)
++		{
++			std::error_code ec;
++			const uint64_t size = fs::file_size(p, ec);
++			if (ec)
++			{
++				why = "can't read " + U8(p.filename());
++				return false;
++			}
++			out = Signature();
++			out.blockSize = (std::max)(4096u, BlockSizeFor(size));
++			out.fileSize = size;
++			std::ifstream f(p, std::ios::binary);
++			std::vector<uint8_t> buf(out.blockSize);
++			for (uint64_t at = 0; at < size; at += out.blockSize)
++			{
++				const uint32_t len = (uint32_t)(std::min)((uint64_t)out.blockSize, size - at);
++				if (!f.read((char*)buf.data(), len))
++				{
++					why = "can't read " + U8(p.filename());
++					return false;
++				}
++				Weak w;
++				w.Init(buf.data(), len);
++				out.weak.push_back(w.Value());
++				out.strong.push_back(Hash64(buf.data(), len));
++			}
++			return true;
++		}
++		std::string SigKey(const std::string& pack, const std::string& path) { return pack + "\n" + Lower(path); }
++	}
++	bool MakeState(const Env& env, const Manifest& m, const std::string& who, bool bigFiles, State& out, std::string& why, const Progress& progress)
++	{
++		out = State();
++		out.m = m;
++		out.who = who;
++		for (const PackSource& p : env.installed)
++			out.installed.emplace_back(p.name, p.folder);
++		for (const PackSource& p : env.packs)
++			if (std::find_if(out.installed.begin(), out.installed.end(), [&](auto& x) { return x.first == p.name; }) == out.installed.end())
++				out.installed.emplace_back(p.name, p.folder);
++		if (!env.exePath.empty())
++		{
++			Bytes e;
++			if (!ExpandedOf(env.exePath, e, why))
++			{
++				why = "the exe: " + why;
++				return false;
++			}
++			out.exeSig = MakeSignature(e.data(), e.size(), BlockSizeFor(e.size()));
++			out.haveExeSig = true;
++		}
++		if (bigFiles)
++		{
++			uint64_t total = 0, done = 0;
++			for (const PackEntry& p : m.packs)
++				for (const FileEntry& f : p.files)
++					if (f.size >= BIG_FILE)
++						total += f.size;
++			for (const PackEntry& p : m.packs)
++			{
++				const auto src = std::find_if(env.packs.begin(), env.packs.end(), [&](const PackSource& s) { return s.name == p.name; });
++				if (src == env.packs.end())
++					continue;
++				for (const FileEntry& f : p.files)
++				{
++					if (f.size < BIG_FILE)
++						continue;
++					Signature s;
++					const fs::path fp = src->dir / P8(f.path);
++					bool ok;
++					if (IsExeName(f.path))
++					{
++						Bytes e;
++						ok = ExpandedOf(fp, e, why);
++						if (ok)
++							s = MakeSignature(e.data(), e.size(), BlockSizeFor(e.size()));
++					}
++					else
++						ok = SignatureOfFile(fp, s, why);
++					if (!ok)
++						return false;
++					out.fileSigs[SigKey(p.name, f.path)] = std::move(s);
++					done += f.size;
++					if (progress)
++						progress("signatures", total ? (double)done / total : 1.0);
++				}
++			}
++		}
++		return true;
++	}
++	// ============================================================================================================================
++	// the update file (.s4mu): "S4MU", the version, the header's length, the header (text), the payloads
++	// ============================================================================================================================
++	std::string UpdateSummary::Text() const
++	{
++		std::string t = std::to_string(files) + " file" + (files == 1 ? "" : "s") + " to write (" + Bytes2(bytes) + " once written), " +
++			std::to_string(removed) + " to remove";
++		if (packOps)
++			t += ", " + std::to_string(packOps) + " graphic pack switch" + (packOps == 1 ? "" : "es");
++		t += exe ? ", the exe CHANGES" : ", the exe stays as it is";
++		t += "; " + Bytes2(payload) + " to download";
++		return t;
++	}
++	namespace
++	{
++		struct Op
++		{
++			std::string kind;        // put, delta, rpx, del
++			std::string pack, path;  // the pack's name, the path in it
++			uint64_t size = 0;
++			Sha sha{};
++			std::string baseKind = "-";   // -, file, exe
++			Sha baseSha{};
++			uint64_t off = 0, len = 0;
++			std::string layout = "-";
++		};
++		struct Header
++		{
++			std::string from;
++			UpdateSummary sum;
++			std::vector<Op> ops;
++			bool exeOp = false;
++			Op exe;                  // the exe at its own place (kind rpx; path its name)
++			std::vector<PackSwitch> switches;
++			std::vector<std::pair<std::string, std::string>> newPacks;   // name, the host's folder (for a pack the guest hasn't got)
++			Manifest target;
++			uint64_t payloadAt = 0, blobSize = 0;
++		};
++		std::string OpLine(const char* tag, const Op& o)
++		{
++			return std::string(tag) + " " + o.kind + " " + Esc(o.pack) + " " + Esc(o.path) + " " + std::to_string(o.size) + " " + Hex(o.sha) + " " +
++				o.baseKind + " " + (o.baseKind == "-" ? std::string("-") : Hex(o.baseSha)) + " " + std::to_string(o.off) + " " +
++				std::to_string(o.len) + " " + o.layout + "\n";
++		}
++		bool ParseOp(const std::vector<std::string>& w, Op& o)
++		{
++			if (w.size() < 11)
++				return false;
++			o.kind = w[1];
++			o.pack = Unesc(w[2]);
++			o.path = Unesc(w[3]);
++			o.size = std::stoull(w[4]);
++			if (!ParseHex(w[5], o.sha))
++				return false;
++			o.baseKind = w[6];
++			if (o.baseKind != "-" && !ParseHex(w[7], o.baseSha))
++				return false;
++			o.off = std::stoull(w[8]);
++			o.len = std::stoull(w[9]);
++			o.layout = w[10];
++			return o.kind == "put" || o.kind == "delta" || o.kind == "rpx" || o.kind == "del";
++		}
++		bool ReadHeader(const fs::path& p, Header& h, std::string& why)
++		{
++			h = Header();
++			std::ifstream f(p, std::ios::binary);
++			uint8_t head[16];
++			if (!f.read((char*)head, 16) || memcmp(head, "S4MU", 4) != 0)
++			{
++				why = "not a Smash 4 modpack update file";
++				return false;
++			}
++			if (GetLe32(head + 4) > FORMAT_VERSION)
++			{
++				why = "an update of a newer build (make it with the same build as yours)";
++				return false;
++			}
++			std::error_code ec;
++			h.blobSize = fs::file_size(p, ec);
++			const uint64_t tl = GetLe64(head + 8);
++			if (tl > MAX_HEADER_BYTES || tl > h.blobSize - 16 || h.blobSize > MAX_BLOB_BYTES)
++			{
++				why = "an update file cut short or too big";
++				return false;
++			}
++			std::string t((size_t)tl, '\0');
++			if (!f.read(t.data(), (std::streamsize)tl))
++			{
++				why = "an update file cut short";
++				return false;
++			}
++			h.payloadAt = 16 + tl;
++			const size_t mAt = t.find("\nmanifest\n");
++			if (mAt == std::string::npos || !Manifest::Parse(t.substr(mAt + 10), h.target, why))
++			{
++				why = "the update's target: " + (why.empty() ? std::string("missing") : why);
++				return false;
++			}
++			bool head1 = false;
++			try
++			{
++				for (const std::string& l : Lines(t.substr(0, mAt)))
++				{
++					const auto w = Words(l);
++					if (w.empty())
++						continue;
++					if (!head1)
++					{
++						if (w[0] != "s4modsync-update")
++						{
++							why = "not an update header";
++							return false;
++						}
++						head1 = true;
++					}
++					else if (w[0] == "from" && w.size() >= 2)
++						h.from = h.sum.from = Unesc(w[1]);
++					else if (w[0] == "op")
++					{
++						Op o;
++						if (!ParseOp(w, o))
++						{
++							why = "a bad op in the update";
++							return false;
++						}
++						h.ops.push_back(o);
++					}
++					else if (w[0] == "exeop")
++					{
++						if (!ParseOp(w, h.exe) || h.exe.kind != "rpx" || h.exe.baseKind != "exe")
++						{
++							why = "a bad exe op in the update";
++							return false;
++						}
++						h.exeOp = true;
++					}
++					else if (w[0] == "switch" && w.size() >= 6)
++					{
++						PackSwitch s;
++						s.enable = w[1] == "1";
++						s.name = Unesc(w[2]);
++						s.presets = Unesc(w[3]);
++						s.folder = Unesc(w[4]);
++						s.configKey = Unesc(w[5]);
++						h.switches.push_back(s);
++					}
++					else if (w[0] == "newpack" && w.size() >= 3)
++						h.newPacks.emplace_back(Unesc(w[1]), Unesc(w[2]));
++					else if (w[0] == "summary" && w.size() >= 7)
++					{
++						h.sum.files = std::stoull(w[1]);
++						h.sum.removed = std::stoull(w[2]);
++						h.sum.bytes = std::stoull(w[3]);
++						h.sum.exe = w[4] == "1";
++						h.sum.packOps = std::stoull(w[5]);
++						h.sum.payload = std::stoull(w[6]);
++					}
++					else if (w[0] == "base-exe" && w.size() >= 2 && w[1] != "-")
++						ParseHex(w[1], h.sum.baseExe);
++				}
++			}
++			catch (...)
++			{
++				why = "a bad number in the update's header";
++				return false;
++			}
++			h.sum.target = h.target.Digest();
++			for (const Op& o : h.ops)
++				if (o.kind != "del" && (o.off > h.blobSize - h.payloadAt || o.len > h.blobSize - h.payloadAt - o.off))
++				{
++					why = "an update whose files lie outside it";
++					return false;
++				}
++			if (h.exeOp && (h.exe.off > h.blobSize - h.payloadAt || h.exe.len > h.blobSize - h.payloadAt - h.exe.off))
++			{
++				why = "an update whose exe lies outside it";
++				return false;
++			}
++			return true;
++		}
++		bool ReadPayload(const fs::path& p, uint64_t at, uint64_t len, Bytes& out, std::string& why)
++		{
++			if (len > MAX_FILE_BYTES)
++			{
++				why = "a payload too big";
++				return false;
++			}
++			std::ifstream f(p, std::ios::binary);
++			out.resize((size_t)len);
++			f.seekg((std::streamoff)at);
++			if (len && !f.read((char*)out.data(), (std::streamsize)len))
++			{
++				why = "the update file cut short";
++				return false;
++			}
++			return true;
++		}
++		// copy [at, at + len) of an open file to another, hashing what goes by
++		bool CopyRange(std::ifstream& in, uint64_t at, uint64_t len, std::ofstream& out, Sha256Ctx* sha, std::string& why)
++		{
++			in.seekg((std::streamoff)at);
++			std::vector<char> buf(1 << 20);
++			while (len)
++			{
++				const size_t step = (size_t)(std::min)((uint64_t)buf.size(), len);
++				if (!in.read(buf.data(), (std::streamsize)step))
++				{
++					why = "a read cut short";
++					return false;
++				}
++				if (sha)
++					sha->Update((const uint8_t*)buf.data(), step);
++				out.write(buf.data(), (std::streamsize)step);
++				if (!out)
++				{
++					why = "a write failed (the disk full?)";
++					return false;
++				}
++				len -= step;
++			}
++			return true;
++		}
++	}
++
++	bool ReadUpdateSummary(const fs::path& update, UpdateSummary& out, Manifest* target, std::string& why)
++	{
++		Header h;
++		if (!ReadHeader(update, h, why))
++			return false;
++		out = h.sum;
++		if (target)
++			*target = h.target;
++		return true;
++	}
++
++	bool MakeUpdate(const Env& host, const Manifest& hostM, const MakeOptions& o, const fs::path& outPath, UpdateSummary& summary, bool& nothing,
++		std::string& why, const Progress& progress)
++	{
++		nothing = false;
++		summary = UpdateSummary();
++		summary.from = o.from;
++		if (!o.state && !(o.oldEnv && o.oldManifest))
++		{
++			why = "no base to make the update against (a friend's state file, or an older copy)";
++			return false;
++		}
++		const Manifest& base = o.state ? o.state->m : *o.oldManifest;
++		// the base's signatures: the state's, or made from the old copy's files
++		auto baseSig = [&](const std::string& pack, const std::string& path, bool exeKind, Signature& sig) -> bool {
++			if (o.state)
++			{
++				auto it = o.state->fileSigs.find(SigKey(pack, path));
++				if (it == o.state->fileSigs.end())
++					return false;
++				sig = it->second;
++				return true;
++			}
++			const auto src = std::find_if(o.oldEnv->packs.begin(), o.oldEnv->packs.end(), [&](const PackSource& s) { return s.name == pack; });
++			if (src == o.oldEnv->packs.end())
++				return false;
++			const fs::path fp = src->dir / P8(path);
++			std::string w2;
++			if (exeKind)
++			{
++				Bytes e;
++				if (!ExpandedOf(fp, e, w2))
++					return false;
++				sig = MakeSignature(e.data(), e.size(), BlockSizeFor(e.size()));
++				return true;
++			}
++			return SignatureOfFile(fp, sig, w2);
++		};
++		bool haveExeSig = false;
++		Signature exeSig;
++		auto baseExeSig = [&]() -> bool {
++			if (haveExeSig)
++				return true;
++			if (o.state)
++			{
++				if (!o.state->haveExeSig)
++					return false;
++				exeSig = o.state->exeSig;
++			}
++			else
++			{
++				if (o.oldEnv->exePath.empty())
++					return false;
++				Bytes e;
++				std::string w2;
++				if (!ExpandedOf(o.oldEnv->exePath, e, w2))
++					return false;
++				exeSig = MakeSignature(e.data(), e.size(), BlockSizeFor(e.size()));
++			}
++			haveExeSig = true;
++			return true;
++		};
++		std::error_code ec;
++		fs::create_directories(outPath.parent_path(), ec);
++		const fs::path tmpPayload = fs::path(outPath).concat(".payload.tmp");
++		std::ofstream pay(tmpPayload, std::ios::binary | std::ios::trunc);
++		if (!pay)
++		{
++			why = "can't write the update (its folder?)";
++			return false;
++		}
++		uint64_t payAt = 0;
++		std::string head = "s4modsync-update " + std::to_string(FORMAT_VERSION) + "\nfrom " + Esc(o.from) + "\n";
++		std::string opLines, switchLines;
++		const uint64_t total = (std::max)((uint64_t)1, hostM.ByteCount());
++		uint64_t done = 0;
++		auto addPayload = [&](const uint8_t* d, size_t n, Op& op) -> bool {
++			op.off = payAt;
++			op.len = n;
++			pay.write((const char*)d, (std::streamsize)n);
++			payAt += n;
++			return (bool)pay;
++		};
++		auto exeDelta = [&](const fs::path& file, const Signature& sig, Op& op, std::string& w2) -> bool {
++			Bytes raw, e;
++			std::vector<RpxSeg> layout;
++			if (!ReadAll(file, raw, MAX_FILE_BYTES, w2))
++				return false;
++			RpxExpand(raw.data(), raw.size(), e, &layout);
++			Bytes check;
++			if (!RpxRebuild(e, layout, check, w2) || check != raw)
++			{
++				layout = { RpxSeg{ false, raw.size(), -1, 8 } };
++				e = raw;
++			}
++			DeltaStats st;
++			const Bytes d = MakeDelta(sig, e.data(), e.size(), &st);
++			if (!o.allowWholeExe && (double)st.literal > EXE_LITERAL_MAX * (double)e.size())
++			{
++				char t[256];
++				snprintf(t, sizeof(t), "its exe isn't close enough to this one to send a delta (%.0f%% of the exe would go as it is: the most is "
++					"%.0f%%)", 100.0 * (double)st.literal / (double)(std::max)((size_t)1, e.size()), 100.0 * EXE_LITERAL_MAX);
++				w2 = t;
++				return false;
++			}
++			op.layout = RpxLayoutText(layout);
++			return addPayload(d.data(), d.size(), op);
++		};
++		// the packs
++		for (const PackEntry& hp : hostM.packs)
++		{
++			if (!hp.active)
++				continue;
++			const PackEntry* bp = base.Pack(hp.name);
++			const bool baseOn = bp && bp->active;
++			if (!baseOn)
++			{
++				PackSwitch s;
++				s.enable = true;
++				s.name = hp.name;
++				s.presets = hp.presets;
++				switchLines += "switch 1 " + Esc(hp.name) + " " + Esc(hp.presets) + " " + Esc(hp.folder) + " " + Esc(hp.configKey) + "\n";
++				summary.packOps++;
++				bool installed = bp != nullptr;
++				if (o.state)
++					for (auto& [n, f] : o.state->installed)
++						installed = installed || n == hp.name;
++				if (!installed)
++					head += "newpack " + Esc(hp.name) + " " + Esc(hp.folder) + "\n";
++			}
++			else if (bp->presets != hp.presets)
++			{
++				switchLines += "switch 1 " + Esc(hp.name) + " " + Esc(hp.presets) + " " + Esc(hp.folder) + " " + Esc(hp.configKey) + "\n";
++				summary.packOps++;
++			}
++			std::map<std::string, const FileEntry*> bf;
++			if (bp)
++				for (const FileEntry& f : bp->files)
++					bf[Lower(f.path)] = &f;
++			for (const FileEntry& f : hp.files)
++			{
++				auto it = bf.find(Lower(f.path));
++				const FileEntry* b = it == bf.end() ? nullptr : it->second;
++				if (it != bf.end())
++					bf.erase(it);
++				if (b && b->sha == f.sha && b->size == f.size)
++					continue;
++				Op op;
++				op.pack = hp.name;
++				op.path = f.path;
++				op.size = f.size;
++				op.sha = f.sha;
++				const auto src = std::find_if(host.packs.begin(), host.packs.end(), [&](const PackSource& s) { return s.name == hp.name; });
++				if (src == host.packs.end())
++				{
++					why = "the graphic pack " + hp.name + " isn't in this PC's set-up";
++					return false;
++				}
++				const fs::path file = src->dir / P8(f.path);
++				const bool exeKind = IsExeName(f.path);
++				Signature sig;
++				bool haveSig = false;
++				if (b)
++				{
++					haveSig = baseSig(hp.name, f.path, exeKind, sig);
++					if (haveSig)
++					{
++						op.baseKind = "file";
++						op.baseSha = b->sha;
++					}
++				}
++				if (!haveSig && exeKind && Lower(U8(P8(f.path).filename())) == Lower(base.exeName) && base.haveExe && baseExeSig())
++				{
++					sig = exeSig;
++					haveSig = true;
++					op.baseKind = "exe";
++					op.baseSha = base.exeSha;
++				}
++				if (exeKind)
++				{
++					if (!haveSig)
++					{
++						why = "the graphic pack " + hp.name + "'s " + f.path + " is an exe: it is only sent as a delta, and the other PC has no copy "
++							"of it to make one against (it needs that exe, or the game's own exe, first)";
++						return false;
++					}
++					op.kind = "rpx";
++					std::string w2;
++					if (!exeDelta(file, sig, op, w2))
++					{
++						why = "the graphic pack " + hp.name + "'s " + f.path + ": " + w2;
++						return false;
++					}
++				}
++				else if (haveSig && f.size <= (1ull << 30))
++				{
++					Bytes t;
++					std::string w2;
++					if (!ReadAll(file, t, MAX_FILE_BYTES, w2))
++					{
++						why = w2;
++						return false;
++					}
++					DeltaStats st;
++					const Bytes d = MakeDelta(sig, t.data(), t.size(), &st);
++					if (d.size() < t.size() * 8 / 10)
++					{
++						op.kind = "delta";
++						if (!addPayload(d.data(), d.size(), op))
++						{
++							why = "can't write the update (the disk full?)";
++							return false;
++						}
++					}
++					else
++					{
++						op.kind = "put";
++						op.baseKind = "-";
++						if (!addPayload(t.data(), t.size(), op))
++						{
++							why = "can't write the update (the disk full?)";
++							return false;
++						}
++					}
++				}
++				else
++				{
++					op.kind = "put";
++					op.baseKind = "-";
++					if (f.size > MAX_FILE_BYTES)
++					{
++						why = f.path + " is too big";
++						return false;
++					}
++					std::ifstream in(file, std::ios::binary);
++					op.off = payAt;
++					op.len = f.size;
++					std::string w2;
++					Sha256Ctx c;
++					if (!in || !CopyRange(in, 0, f.size, pay, &c, w2) || c.Final() != f.sha)
++					{
++						why = "the graphic pack " + hp.name + "'s " + f.path + " changed while the update was made (or can't be read): try again";
++						return false;
++					}
++					payAt += f.size;
++				}
++				opLines += OpLine("op", op);
++				summary.files++;
++				summary.bytes += f.size;
++				done += f.size;
++				if (progress)
++					progress("making the update", (double)done / (double)total);
++			}
++			for (auto& [k, b] : bf)
++			{
++				Op op;
++				op.kind = "del";
++				op.pack = hp.name;
++				op.path = b->path;
++				op.size = b->size;
++				op.sha = b->sha;
++				opLines += OpLine("op", op);
++				summary.removed++;
++			}
++		}
++		// packs on in the base that the host has off
++		for (const PackEntry& bp : base.packs)
++			if (bp.active && (!hostM.Pack(bp.name) || !hostM.Pack(bp.name)->active))
++			{
++				switchLines += "switch 0 " + Esc(bp.name) + " %00 " + Esc(bp.folder) + " " + Esc(bp.configKey) + "\n";
++				summary.packOps++;
++			}
++		// the exe at its own place (not when the host's runs from a pack: that pack's file is the exe then)
++		const bool exeInPack = hostM.exeWhere.compare(0, 5, "pack:") == 0;
++		if (hostM.haveExe && !exeInPack && (!base.haveExe || base.exeSha != hostM.exeSha))
++		{
++			if (!base.haveExe)
++			{
++				why = "the other PC's exe isn't a plain file Cemu runs (a .wua or .wud game): its exe can't be updated; it needs the modpack's exe "
++					"installed by hand";
++				return false;
++			}
++			if (!baseExeSig())
++			{
++				why = "the other PC's state has no signature of its exe";
++				return false;
++			}
++			if (Lower(base.exeName) != Lower(hostM.exeName))
++			{
++				why = "the other PC runs " + base.exeName + ", this PC " + hostM.exeName;
++				return false;
++			}
++			Op op;
++			op.kind = "rpx";
++			op.pack = "-";
++			op.path = hostM.exeName;
++			op.size = hostM.exeSize;
++			op.sha = hostM.exeSha;
++			op.baseKind = "exe";
++			op.baseSha = base.exeSha;
++			std::string w2;
++			if (!exeDelta(host.exePath, exeSig, op, w2))
++			{
++				char t[200];
++				snprintf(t, sizeof(t), " (theirs: %s, %llu bytes; this PC's: %s). They need the modpack's exe (or the game's own v288 exe) first",
++					Hex(base.exeSha).substr(0, 8).c_str(), (unsigned long long)base.exeSize, Hex(hostM.exeSha).substr(0, 8).c_str());
++				why = "the exe: " + w2 + t;
++				return false;
++			}
++			head += "base-exe " + Hex(base.exeSha) + "\n";
++			opLines += OpLine("exeop", op);
++			summary.exe = true;
++			summary.baseExe = base.exeSha;
++			summary.bytes += hostM.exeSize;
++		}
++		else if (exeInPack && base.exeSha != hostM.exeSha)
++			summary.exe = true;
++		pay.close();
++		if (!pay)
++		{
++			why = "can't write the update (the disk full?)";
++			fs::remove(tmpPayload, ec);
++			return false;
++		}
++		if (opLines.empty() && switchLines.empty() && !summary.exe)
++		{
++			nothing = true;
++			fs::remove(tmpPayload, ec);
++			return true;
++		}
++		summary.payload = payAt;
++		head += "summary " + std::to_string(summary.files) + " " + std::to_string(summary.removed) + " " + std::to_string(summary.bytes) + " " +
++			(summary.exe ? "1" : "0") + " " + std::to_string(summary.packOps) + " " + std::to_string(summary.payload) + "\n";
++		head += opLines + switchLines + "\nmanifest\n" + hostM.Text();
++		summary.target = hostM.Digest();
++		// the file: the header, then the payloads
++		const fs::path tmp = fs::path(outPath).concat(".tmp");
++		{
++			std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
++			Bytes b = { 'S', '4', 'M', 'U' };
++			PutLe32(b, FORMAT_VERSION);
++			PutLe64(b, head.size());
++			out.write((const char*)b.data(), (std::streamsize)b.size());
++			out.write(head.data(), (std::streamsize)head.size());
++			std::ifstream in(tmpPayload, std::ios::binary);
++			std::string w2;
++			if (!out || (payAt && !CopyRange(in, 0, payAt, out, nullptr, w2)))
++			{
++				why = "can't write the update (the disk full?)";
++				fs::remove(tmp, ec);
++				fs::remove(tmpPayload, ec);
++				return false;
++			}
++		}
++		fs::remove(tmpPayload, ec);
++		fs::remove(outPath, ec);
++		fs::rename(tmp, outPath, ec);
++		if (ec)
++		{
++			why = "can't put the update in place: " + ec.message();
++			return false;
++		}
++		return true;
++	}
++	// ============================================================================================================================
++	// the apply: Stage (checks, builds every file in the stage), Commit (journaled swap, one backup), Recover, Undo
++	// ============================================================================================================================
++	namespace
++	{
++		struct PlanOp
++		{
++			char kind = 0;           // 'p' put, 'd' del, 'x' the exe
++			std::string src;         // the source file's name (in the plan's source folder)
++			std::string rel;         // put / del: the path under graphicPacks
++			uint64_t size = 0;
++		};
++		struct Plan
++		{
++			std::string kind = "update", from, note;
++			uint64_t titleId = 0;
++			fs::path root, exe;
++			Sha digest{};
++			std::vector<PlanOp> ops;
++			std::vector<PackSwitch> switches;
++			std::string Text() const
++			{
++				char tid[32];
++				snprintf(tid, sizeof(tid), "%016llx", (unsigned long long)titleId);
++				std::string t = "s4modsync-plan " + std::to_string(FORMAT_VERSION) + "\nkind " + kind + "\nfrom " + Esc(from) + "\ntitle " + tid +
++					"\nroot " + Esc(U8(root)) + "\nexepath " + (exe.empty() ? std::string("-") : Esc(U8(exe))) + "\ndigest " + Hex(digest) +
++					"\nnote " + Esc(note) + "\n";
++				for (const PlanOp& o : ops)
++				{
++					if (o.kind == 'p')
++						t += "put " + Esc(o.src) + " " + Esc(o.rel) + " " + std::to_string(o.size) + "\n";
++					else if (o.kind == 'd')
++						t += "del " + Esc(o.rel) + "\n";
++					else
++						t += "exe " + Esc(o.src) + " " + std::to_string(o.size) + "\n";
++				}
++				for (const PackSwitch& s : switches)
++					t += std::string("switch ") + (s.enable ? "1 " : "0 ") + Esc(s.presets) + " " + Esc(s.name) + " " + Esc(s.folder) + " " +
++						Esc(s.configKey) + "\n";
++				return t + "end\n";
++			}
++			bool Parse(const std::string& text, std::string& why)
++			{
++				*this = Plan();
++				bool head = false, end = false;
++				try
++				{
++					for (const std::string& l : Lines(text))
++					{
++						const auto w = Words(l);
++						if (w.empty())
++							continue;
++						if (!head)
++						{
++							if (w[0] != "s4modsync-plan")
++								break;
++							head = true;
++							continue;
++						}
++						if (w[0] == "kind" && w.size() >= 2) kind = w[1];
++						else if (w[0] == "from" && w.size() >= 2) from = Unesc(w[1]);
++						else if (w[0] == "note" && w.size() >= 2) note = Unesc(w[1]);
++						else if (w[0] == "title" && w.size() >= 2) titleId = std::stoull(w[1], nullptr, 16);
++						else if (w[0] == "root" && w.size() >= 2) root = P8(Unesc(w[1]));
++						else if (w[0] == "exepath" && w.size() >= 2) exe = w[1] == "-" ? fs::path() : P8(Unesc(w[1]));
++						else if (w[0] == "digest" && w.size() >= 2) ParseHex(w[1], digest);
++						else if (w[0] == "put" && w.size() >= 4) ops.push_back({ 'p', Unesc(w[1]), Unesc(w[2]), std::stoull(w[3]) });
++						else if (w[0] == "del" && w.size() >= 2) ops.push_back({ 'd', std::string(), Unesc(w[1]), 0 });
++						else if (w[0] == "exe" && w.size() >= 3) ops.push_back({ 'x', Unesc(w[1]), std::string(), std::stoull(w[2]) });
++						else if (w[0] == "switch" && w.size() >= 6)
++						{
++							PackSwitch s;
++							s.enable = w[1] == "1";
++							s.presets = Unesc(w[2]);
++							s.name = Unesc(w[3]);
++							s.folder = Unesc(w[4]);
++							s.configKey = Unesc(w[5]);
++							switches.push_back(s);
++						}
++						else if (w[0] == "end")
++						{
++							end = true;
++							break;
++						}
++					}
++				}
++				catch (...)
++				{
++					why = "a bad number in the plan";
++					return false;
++				}
++				if (!head || !end)
++				{
++					why = "a plan file cut short";
++					return false;
++				}
++				for (const PlanOp& o : ops)
++				{
++					if ((o.kind == 'p' || o.kind == 'x') && (o.src.empty() || o.src.find('/') != std::string::npos || o.src.find('\\') !=
++						std::string::npos || o.src.find("..") != std::string::npos))
++					{
++						why = "a bad source in the plan";
++						return false;
++					}
++					if (o.kind != 'x' && !(why = CheckRelPath(o.rel)).empty())
++						return false;
++				}
++				return true;
++			}
++		};
++		bool MoveOne(const fs::path& from, const fs::path& to, std::string& why)
++		{
++			std::error_code ec;
++			fs::rename(from, to, ec);
++			if (!ec)
++				return true;
++			// another drive (the game's folder elsewhere): a copy, then the source removed
++			ec.clear();
++			fs::copy_file(from, to, fs::copy_options::overwrite_existing, ec);
++			if (ec)
++			{
++				why = "can't move " + U8(from.filename()) + " to " + U8(to.filename()) + ": " + ec.message();
++				return false;
++			}
++			fs::remove(from, ec);
++			return true;
++		}
++		// the exe path a plan may write: the file Cemu ran, a plain .rpx that exists and isn't a link
++		bool ExeOk(const fs::path& exe, std::string& why)
++		{
++			std::error_code ec;
++			const fs::file_status st = fs::symlink_status(exe, ec);
++			if (exe.empty() || ec || !fs::is_regular_file(st) || !IsExeName(U8(exe.filename())))
++			{
++				why = "the exe's place isn't a plain .rpx file";
++				return false;
++			}
++			return true;
++		}
++		std::string StageName(size_t i) { return "f" + std::to_string(i); }
++	}
++
++	bool Stage(const Workspace& ws, const Env& env, const fs::path& update, UpdateSummary& summary, std::string& why, const Progress& progress)
++	{
++		Header h;
++		if (!ReadHeader(update, h, why))
++			return false;
++		summary = h.sum;
++		std::error_code ec;
++		fs::remove_all(ws.Stage(), ec);
++		fs::create_directories(ws.Stage(), ec);
++		if (ec)
++		{
++			why = "can't make the staging folder: " + ec.message();
++			return false;
++		}
++		if (h.ops.size() > MAX_FILES)
++		{
++			why = "the update has too many files";
++			return false;
++		}
++		uint64_t need = 0;
++		for (const Op& o : h.ops)
++		{
++			if (o.kind != "del")
++			{
++				if (o.size > MAX_FILE_BYTES)
++				{
++					why = o.path + " is too big";
++					return false;
++				}
++				need += o.size;
++			}
++			const std::string w2 = CheckRelPath(o.path);
++			if (!w2.empty())
++			{
++				why = "the update has a path that isn't safe (" + w2 + "): " + o.path;
++				return false;
++			}
++		}
++		if (h.exeOp)
++			need += h.exe.size;
++		if (need > MAX_TOTAL_BYTES)
++		{
++			why = "the update writes more than the most allowed";
++			return false;
++		}
++		{
++			const fs::space_info sp = fs::space(ws.dir, ec);
++			if (!ec && sp.available < need + DISK_MARGIN)
++			{
++				why = "not enough free disk space: the update needs " + Bytes2(need + DISK_MARGIN) + ", " + Bytes2(sp.available) + " free";
++				return false;
++			}
++		}
++		Plan plan;
++		plan.from = h.from;
++		plan.root = env.packsRoot;
++		plan.exe = env.exePath;
++		plan.titleId = env.titleId;
++		plan.digest = h.sum.target;
++		if (!fs::is_directory(env.packsRoot, ec))
++		{
++			why = "Cemu's graphicPacks folder isn't there";
++			return false;
++		}
++		std::map<std::string, const Op*> opOf;
++		for (const Op& o : h.ops)
++			if (o.kind != "del")
++				opOf[o.pack + "\n" + Lower(o.path)] = &o;
++		size_t n = 0;
++		uint64_t written = 0;
++		Bytes buf;
++		auto stageBytes = [&](const Bytes& d, const Sha& want, const std::string& what) -> bool {
++			if (Sha256(d.data(), d.size()) != want)
++			{
++				why = what + " didn't come out as the host's (its hash differs): nothing was changed";
++				return false;
++			}
++			return WriteAllAtomic(ws.Stage() / StageName(n), d.data(), d.size(), why);
++		};
++		auto build = [&](const Op& o, const fs::path& curFile, const Sha* curSha, const std::string& what) -> bool {
++			if (o.kind == "put")
++			{
++				std::ifstream in(update, std::ios::binary);
++				std::ofstream out(ws.Stage() / StageName(n), std::ios::binary | std::ios::trunc);
++				Sha256Ctx c;
++				if (!CopyRange(in, h.payloadAt + o.off, o.len, out, &c, why))
++					return false;
++				if (c.Final() != o.sha || o.len != o.size)
++				{
++					why = what + " in the update is damaged (its hash differs): nothing was changed";
++					return false;
++				}
++				return true;
++			}
++			// a delta: its base is this PC's copy (or this PC's exe), checked first
++			fs::path baseFile = o.baseKind == "exe" ? env.exePath : curFile;
++			Sha bs{};
++			uint64_t bsz = 0;
++			if (o.baseKind == "file" && curSha)
++				bs = *curSha;
++			else if (baseFile.empty() || !ShaFile(baseFile, bs, bsz, why))
++			{
++				why = what + ": this PC has no copy to apply its delta to (" + (why.empty() ? std::string("none") : why) + ")";
++				return false;
++			}
++			if (bs != o.baseSha)
++			{
++				why = what + ": this PC's copy isn't the one the update was made for (" + Hex(bs).substr(0, 8) + ", the update needs " +
++					Hex(o.baseSha).substr(0, 8) + "): ask the host for an update made for your files";
++				return false;
++			}
++			Bytes base, d;
++			if (!ReadAll(baseFile, base, MAX_FILE_BYTES, why) || !ReadPayload(update, h.payloadAt + o.off, o.len, d, why))
++				return false;
++			if (o.kind == "rpx")
++			{
++				Bytes e;
++				RpxExpand(base.data(), base.size(), e, nullptr);
++				std::vector<RpxSeg> layout;
++				Bytes et;
++				if (!RpxLayoutParse(o.layout, layout) || !ApplyDelta(e.data(), e.size(), d.data(), d.size(), et, why) ||
++					!RpxRebuild(et, layout, buf, why))
++				{
++					why = what + ": its delta can't be applied (" + (why.empty() ? std::string("a bad layout") : why) + ")";
++					return false;
++				}
++			}
++			else if (!ApplyDelta(base.data(), base.size(), d.data(), d.size(), buf, why))
++			{
++				why = what + ": its delta can't be applied (" + why + ")";
++				return false;
++			}
++			return stageBytes(buf, o.sha, what);
++		};
++		const uint64_t total = (std::max)((uint64_t)1, need);
++		for (const PackEntry& tp : h.target.packs)
++		{
++			if (!tp.active)
++				continue;
++			// this PC's folder for the pack: its own (on or off), else the host's folder name (a new pack)
++			std::string folder;
++			for (const PackSource& s : env.packs)
++				if (s.name == tp.name)
++					folder = s.folder;
++			for (const PackSource& s : env.installed)
++				if (folder.empty() && s.name == tp.name)
++					folder = s.folder;
++			bool isNew = false;
++			if (folder.empty())
++			{
++				for (auto& [nm, f] : h.newPacks)
++					if (nm == tp.name)
++						folder = f;
++				if (folder.empty())
++					folder = tp.folder;
++				isNew = true;
++			}
++			const fs::path dir = Confined(env.packsRoot, folder, why);
++			if (dir.empty())
++			{
++				why = "the graphic pack " + tp.name + "'s folder (" + folder + "): " + why;
++				return false;
++			}
++			if (isNew && fs::exists(dir / "rules.txt", ec))
++			{
++				why = "the folder " + folder + " is another graphic pack already: move it away, then try again";
++				return false;
++			}
++			std::vector<std::pair<std::string, fs::path>> cur;
++			if (fs::is_directory(dir, ec) && !WalkPack(dir, cur, why))
++			{
++				why = "the graphic pack " + tp.name + ": " + why;
++				return false;
++			}
++			std::map<std::string, std::pair<std::string, fs::path>> curMap;
++			for (auto& c : cur)
++				curMap[Lower(c.first)] = c;
++			for (const FileEntry& tf : tp.files)
++			{
++				const std::string w2 = CheckRelPath(tf.path);
++				if (!w2.empty())
++				{
++					why = "the update has a path that isn't safe (" + w2 + "): " + tf.path;
++					return false;
++				}
++				auto it = curMap.find(Lower(tf.path));
++				const bool have = it != curMap.end();
++				const std::string rel = folder + "/" + (have ? it->second.first : tf.path);
++				Sha cs{};
++				uint64_t csz = 0;
++				if (have)
++				{
++					if (!ShaFile(it->second.second, cs, csz, why))
++						return false;
++					if (cs == tf.sha && csz == tf.size)
++					{
++						curMap.erase(it);
++						continue;                          // already the host's
++					}
++				}
++				if (Confined(env.packsRoot, rel, why).empty())
++				{
++					why = tp.name + ": " + tf.path + ": " + why;
++					return false;
++				}
++				auto oi = opOf.find(tp.name + "\n" + Lower(tf.path));
++				if (oi == opOf.end())
++				{
++					why = "the update doesn't carry " + tp.name + ": " + tf.path + ", and this PC's copy differs: it was made for other files (ask "
++						"the host for an update made for yours)";
++					return false;
++				}
++				if (!build(*oi->second, have ? it->second.second : fs::path(), have ? &cs : nullptr, tp.name + ": " + tf.path))
++					return false;
++				plan.ops.push_back({ 'p', StageName(n), rel, tf.size });
++				n++;
++				written += tf.size;
++				if (progress)
++					progress("building the files", (double)written / (double)total);
++				if (have)
++					curMap.erase(it);
++			}
++			for (auto& [k, c] : curMap)
++			{
++				const std::string rel = folder + "/" + c.first;
++				if (Confined(env.packsRoot, rel, why).empty())
++				{
++					why = tp.name + ": " + c.first + ": " + why;
++					return false;
++				}
++				plan.ops.push_back({ 'd', std::string(), rel, 0 });
++			}
++		}
++		// the packs: switched on (with the host's presets), off, or their presets changed
++		for (const PackSwitch& s : h.switches)
++		{
++			PackSwitch t = s;
++			const PackSource* mine = nullptr;
++			for (const PackSource& x : env.packs)
++				if (x.name == s.name)
++					mine = &x;
++			for (const PackSource& x : env.installed)
++				if (!mine && x.name == s.name)
++					mine = &x;
++			if (mine)
++			{
++				t.folder = mine->folder;
++				t.configKey = mine->configKey;
++				if (s.enable && mine->active && mine->presets == s.presets)
++					continue;
++				if (!s.enable && !mine->active)
++					continue;
++			}
++			else if (!s.enable)
++				continue;
++			else
++			{
++				t.configKey.clear();                     // a new pack: Cemu's side makes its key from the folder
++				for (auto& [nm, f] : h.newPacks)
++					if (nm == s.name)
++						t.folder = f;
++			}
++			if (!t.folder.empty() && !CheckRelPath(t.folder).empty())
++			{
++				why = "a graphic pack's folder isn't safe: " + t.folder;
++				return false;
++			}
++			plan.switches.push_back(t);
++		}
++		for (const PackSource& x : env.packs)
++			if (x.active && !h.target.Pack(x.name) && std::none_of(plan.switches.begin(), plan.switches.end(), [&](const PackSwitch& s) {
++				return s.name == x.name; }))
++			{
++				PackSwitch t;
++				t.enable = false;
++				t.name = x.name;
++				t.folder = x.folder;
++				t.configKey = x.configKey;
++				plan.switches.push_back(t);
++			}
++		// the exe at its own place
++		const bool exeInPack = h.target.exeWhere.compare(0, 5, "pack:") == 0;
++		if (h.target.haveExe && !exeInPack)
++		{
++			Sha cs{};
++			uint64_t csz = 0;
++			if (env.exePath.empty())
++			{
++				if (h.exeOp)
++				{
++					why = "this PC's game isn't a plain folder (a .wua or .wud): its exe can't be updated (install the modpack's exe by hand)";
++					return false;
++				}
++			}
++			else
++			{
++				if (!ShaFile(env.exePath, cs, csz, why))
++					return false;
++				if (cs != h.target.exeSha)
++				{
++					if (!h.exeOp)
++					{
++						why = "this PC's exe (" + Hex(cs).substr(0, 8) + ") isn't the host's (" + Hex(h.target.exeSha).substr(0, 8) + "), and the "
++							"update has no exe: ask the host for an update made for your files";
++						return false;
++					}
++					if (!ExeOk(env.exePath, why))
++						return false;
++					if (!build(h.exe, env.exePath, &cs, "the exe"))
++						return false;
++					plan.ops.push_back({ 'x', StageName(n), std::string(), h.exe.size });
++					n++;
++				}
++			}
++		}
++		summary.files = 0;
++		summary.removed = 0;
++		summary.bytes = 0;
++		summary.exe = false;
++		for (const PlanOp& o : plan.ops)
++		{
++			if (o.kind == 'd')
++				summary.removed++;
++			else
++			{
++				summary.files += o.kind == 'p';
++				summary.exe = summary.exe || o.kind == 'x';
++				summary.bytes += o.size;
++			}
++		}
++		summary.packOps = plan.switches.size();
++		if (exeInPack && h.sum.exe)
++			summary.exe = true;
++		plan.note = summary.Text();
++		if (plan.ops.empty() && plan.switches.empty())
++		{
++			fs::remove_all(ws.Stage(), ec);
++			why = "nothing to change: this PC's files are the host's already";
++			return false;
++		}
++		return WriteText(ws.Pending(), plan.Text(), why);
++	}
++
++	bool HavePending(const Workspace& ws, std::string* text)
++	{
++		std::error_code ec;
++		if (!fs::exists(ws.Pending(), ec))
++			return false;
++		Plan p;
++		std::string why;
++		if (!p.Parse(ReadText(ws.Pending()), why))
++			return false;
++		if (text)
++			*text = (p.from.empty() ? std::string() : "from " + p.from + ": ") + p.note;
++		return true;
++	}
++	void DropPending(const Workspace& ws)
++	{
++		std::error_code ec;
++		fs::remove(ws.Pending(), ec);
++		fs::remove_all(ws.Stage(), ec);
++	}
++	void AppendHistory(const Workspace& ws, const std::string& line)
++	{
++		std::error_code ec;
++		fs::create_directories(ws.dir, ec);
++		std::ofstream f(ws.History(), std::ios::app);
++		const std::time_t t = std::time(nullptr);
++		std::tm tmv{};
++#ifdef _WIN32
++		localtime_s(&tmv, &t);
++#else
++		localtime_r(&t, &tmv);
++#endif
++		char ts[32] = {};
++		std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tmv);
++		f << ts << " " << line << "\n";
++	}
++
++	namespace
++	{
++		// a plan carried out; sources in `src` (the stage, or the backup for an undo). The journal (the plan, the source folder, then a
++		// "done N" per step) is written before anything moves
++		bool RunPlan(const Workspace& ws, const Plan& plan, const fs::path& src, const PackSwitcher& sw, std::string& report);
++		bool RollBack(const Workspace& ws, const PackSwitcher& sw, std::string& report);
++
++		bool RunPlan(const Workspace& ws, const Plan& plan, const fs::path& src, const PackSwitcher& sw, std::string& report)
++		{
++			std::error_code ec;
++			std::string why;
++			// every step checked again before the first move
++			std::vector<fs::path> target(plan.ops.size());
++			for (size_t i = 0; i < plan.ops.size(); i++)
++			{
++				const PlanOp& o = plan.ops[i];
++				if (o.kind == 'x')
++				{
++					if (!ExeOk(plan.exe, why))
++					{
++						report = "the exe: " + why;
++						return false;
++					}
++					target[i] = plan.exe;
++				}
++				else
++				{
++					target[i] = Confined(plan.root, o.rel, why);
++					if (target[i].empty())
++					{
++						report = o.rel + ": " + why;
++						return false;
++					}
++				}
++				if (o.kind != 'd')
++				{
++					const uint64_t sz = fs::file_size(src / o.src, ec);
++					if (ec || sz != o.size)
++					{
++						report = "a staged file is missing or damaged (" + o.src + "): nothing was changed";
++						return false;
++					}
++				}
++			}
++			const fs::path bnew = ws.dir / "backup.new";
++			fs::remove_all(bnew, ec);
++			fs::create_directories(bnew, ec);
++			{
++				std::ofstream j(ws.Journal(), std::ios::binary | std::ios::trunc);
++				j << "source " << Esc(U8(src)) << "\n" << plan.Text() << "begin\n";
++				j.flush();
++				if (!j)
++				{
++					report = "can't write the journal (the disk full?): nothing was changed";
++					return false;
++				}
++			}
++			std::ofstream j(ws.Journal(), std::ios::binary | std::ios::app);
++			Plan undo;
++			undo.kind = plan.kind == "undo" ? "update" : "undo";
++			undo.from = plan.from;
++			undo.root = plan.root;
++			undo.exe = plan.exe;
++			undo.titleId = plan.titleId;
++			undo.note = "the files before " + (plan.kind == "undo" ? std::string("the undo") : "the update" + (plan.from.empty() ? std::string() :
++				" from " + plan.from));
++			bool failed = false;
++			for (size_t i = 0; i < plan.ops.size() && !failed; i++)
++			{
++				const PlanOp& o = plan.ops[i];
++				const fs::path bk = bnew / ("b" + std::to_string(i));
++				const bool had = fs::exists(target[i], ec);
++				if (had && !MoveOne(target[i], bk, why))
++				{
++					failed = true;
++					break;
++				}
++				if (o.kind != 'd')
++				{
++					fs::create_directories(target[i].parent_path(), ec);
++					if (!MoveOne(src / o.src, target[i], why))
++					{
++						failed = true;
++						break;
++					}
++				}
++				j << "done " << i << "\n";
++				j.flush();
++				const uint64_t bsz = had ? fs::file_size(bk, ec) : 0;
++				if (o.kind == 'x')
++					undo.ops.push_back({ 'x', "b" + std::to_string(i), std::string(), bsz });
++				else if (had)
++					undo.ops.push_back({ 'p', "b" + std::to_string(i), o.rel, bsz });
++				else
++					undo.ops.push_back({ 'd', std::string(), o.rel, 0 });
++			}
++			for (size_t i = 0; i < plan.switches.size() && !failed; i++)
++			{
++				std::string oldPresets;
++				bool was = false;
++				if (!sw)
++					break;
++				if (!sw(plan.switches[i], oldPresets, was, why))
++				{
++					failed = true;
++					break;
++				}
++				j << "switched " << i << " " << (was ? 1 : 0) << " " << Esc(oldPresets) << "\n";
++				j.flush();
++				PackSwitch back = plan.switches[i];
++				back.enable = was;
++				back.presets = oldPresets;
++				undo.switches.insert(undo.switches.begin(), back);
++			}
++			j.close();
++			if (failed)
++			{
++				std::string rb;
++				RollBack(ws, sw, rb);
++				report = why + "; everything put back as it was (" + rb + ")";
++				return false;
++			}
++			// done: the undo plan with the files it needs, the old backup out, this one in its place
++			std::reverse(undo.ops.begin(), undo.ops.end());
++			if (!WriteText(bnew / "undo.txt", undo.Text(), why))
++			{
++				report = "the update is in, but its undo couldn't be written: " + why;
++				fs::remove(ws.Journal(), ec);
++				return true;
++			}
++			fs::remove_all(ws.Backup(), ec);
++			fs::remove_all(src, ec);
++			fs::rename(bnew, ws.Backup(), ec);
++			fs::remove(ws.Pending(), ec);
++			fs::remove(ws.Journal(), ec);
++			size_t puts = 0, dels = 0, exe = 0;
++			for (const PlanOp& o : plan.ops)
++				(o.kind == 'p' ? puts : o.kind == 'd' ? dels : exe)++;
++			report = std::to_string(puts) + " file(s) written, " + std::to_string(dels) + " removed" + (exe ? ", the exe replaced" : "") +
++				(plan.switches.empty() ? std::string() : ", " + std::to_string(plan.switches.size()) + " graphic pack switch(es)") +
++				"; the files before are kept (Undo puts them back)";
++			return true;
++		}
++
++		bool RollBack(const Workspace& ws, const PackSwitcher& sw, std::string& report)
++		{
++			const std::string text = ReadText(ws.Journal());
++			const size_t at = text.find("s4modsync-plan");
++			const size_t first = text.find('\n');
++			if (at == std::string::npos || first == std::string::npos)
++			{
++				report = "the journal is unreadable";
++				return false;
++			}
++			std::string why;
++			const auto w0 = Words(text.substr(0, first));
++			const fs::path src = w0.size() >= 2 ? P8(Unesc(w0[1])) : fs::path();
++			Plan plan;
++			if (!plan.Parse(text.substr(at), why))
++			{
++				report = "the journal's plan: " + why;
++				return false;
++			}
++			std::set<size_t> done;
++			std::vector<std::tuple<size_t, bool, std::string>> switched;
++			const size_t b = text.find("\nbegin\n");
++			if (b != std::string::npos)
++				for (const std::string& l : Lines(text.substr(b + 7)))
++				{
++					const auto w = Words(l);
++					if (w.size() >= 2 && w[0] == "done")
++						done.insert(std::stoull(w[1]));
++					else if (w.size() >= 4 && w[0] == "switched")
++						switched.emplace_back(std::stoull(w[1]), w[2] == "1", Unesc(w[3]));
++				}
++			for (auto it = switched.rbegin(); it != switched.rend(); ++it)
++				if (sw && std::get<0>(*it) < plan.switches.size())
++				{
++					PackSwitch back = plan.switches[std::get<0>(*it)];
++					back.enable = std::get<1>(*it);
++					back.presets = std::get<2>(*it);
++					std::string op;
++					bool was;
++					sw(back, op, was, why);
++				}
++			std::error_code ec;
++			const fs::path bnew = ws.dir / "backup.new";
++			size_t undone = 0;
++			const size_t upto = done.empty() ? 0 : *done.rbegin() + 1;
++			for (size_t k = (std::min)(upto + 1, plan.ops.size()); k-- > 0;)
++			{
++				const PlanOp& o = plan.ops[k];
++				fs::path target = o.kind == 'x' ? plan.exe : Confined(plan.root, o.rel, why);
++				if (target.empty())
++					continue;
++				const fs::path bk = bnew / ("b" + std::to_string(k));
++				// the new file back to its source (the stage, or the backup of an undo), then the old one back in place
++				if (o.kind != 'd' && !fs::exists(src / o.src, ec) && fs::exists(target, ec))
++					MoveOne(target, src / o.src, why);
++				if (fs::exists(bk, ec))
++					MoveOne(bk, target, why);
++				undone++;
++			}
++			fs::remove_all(bnew, ec);
++			fs::remove(ws.Journal(), ec);
++			report = std::to_string(undone) + " step(s) undone";
++			return true;
++		}
++	}
++
++	bool Commit(const Workspace& ws, const PackSwitcher& sw, std::string& report)
++	{
++		std::error_code ec;
++		if (fs::exists(ws.Journal(), ec))
++		{
++			std::string r;
++			Recover(ws, sw, r);
++		}
++		Plan plan;
++		std::string why;
++		if (!fs::exists(ws.Pending(), ec) || !plan.Parse(ReadText(ws.Pending()), why))
++		{
++			report = why.empty() ? "nothing waiting to be applied" : "the waiting update can't be read: " + why;
++			return false;
++		}
++		const bool ok = RunPlan(ws, plan, ws.Stage(), sw, report);
++		if (!ok)
++			DropPending(ws);
++		AppendHistory(ws, std::string(ok ? "applied" : "NOT applied") + " the update" + (plan.from.empty() ? std::string() : " from " + plan.from) +
++			" (" + plan.note + "): " + report);
++		return ok;
++	}
++	bool Recover(const Workspace& ws, const PackSwitcher& sw, std::string& report)
++	{
++		std::error_code ec;
++		if (!fs::exists(ws.Journal(), ec))
++			return false;
++		RollBack(ws, sw, report);
++		DropPending(ws);
++		// an undo cut short: its source (the backup) back in its place
++		if (fs::exists(ws.dir / "undo.src", ec) && !fs::exists(ws.Backup(), ec))
++			fs::rename(ws.dir / "undo.src", ws.Backup(), ec);
++		report = "an update's apply was interrupted (Cemu closed or the PC stopped during it): " + report + ", every file put back as it was";
++		AppendHistory(ws, report);
++		return true;
++	}
++	bool HaveBackup(const Workspace& ws, std::string* text)
++	{
++		std::error_code ec;
++		if (!fs::exists(ws.Backup() / "undo.txt", ec))
++			return false;
++		Plan p;
++		std::string why;
++		if (!p.Parse(ReadText(ws.Backup() / "undo.txt"), why))
++			return false;
++		if (text)
++			*text = p.note;
++		return true;
++	}
++	bool Undo(const Workspace& ws, const PackSwitcher& sw, std::string& report)
++	{
++		std::error_code ec;
++		if (fs::exists(ws.Journal(), ec))
++		{
++			std::string r;
++			Recover(ws, sw, r);
++		}
++		Plan plan;
++		std::string why;
++		if (!fs::exists(ws.Backup() / "undo.txt", ec) || !plan.Parse(ReadText(ws.Backup() / "undo.txt"), why))
++		{
++			report = "there is no update to undo";
++			return false;
++		}
++		// the backup folder is the source: moved aside first so the new backup can take its place
++		const fs::path src = ws.dir / "undo.src";
++		fs::remove_all(src, ec);
++		fs::rename(ws.Backup(), src, ec);
++		if (ec)
++		{
++			report = "can't use the backup: " + ec.message();
++			return false;
++		}
++		const bool ok = RunPlan(ws, plan, src, sw, report);
++		if (!ok)
++		{
++			fs::rename(src, ws.Backup(), ec);
++		}
++		AppendHistory(ws, std::string(ok ? "undid" : "could NOT undo") + " the last update: " + report);
++		return ok;
++	}
++	// ============================================================================================================================
++	// the transfer
++	// ============================================================================================================================
++	Bytes MakeIndex(const fs::path& blob, std::string& why)
++	{
++		Bytes idx;
++		std::ifstream f(blob, std::ios::binary);
++		if (!f)
++		{
++			why = "can't read " + U8(blob.filename());
++			return idx;
++		}
++		std::vector<uint8_t> buf(INDEX_BLOCK);
++		while (f)
++		{
++			f.read((char*)buf.data(), INDEX_BLOCK);
++			const std::streamsize got = f.gcount();
++			if (got <= 0)
++				break;
++			const Sha s = Sha256(buf.data(), (size_t)got);
++			idx.insert(idx.end(), s.begin(), s.end());
++		}
++		return idx;
++	}
++	const char* StageName(OfferView::Stage s)
++	{
++		switch (s)
++		{
++		case OfferView::Stage::None: return "none";
++		case OfferView::Stage::Asking: return "asking";
++		case OfferView::Stage::Preparing: return "preparing";
++		case OfferView::Stage::Offered: return "offered";
++		case OfferView::Stage::NothingToDo: return "nothing to do";
++		case OfferView::Stage::CantBuild: return "can't build";
++		case OfferView::Stage::Downloading: return "downloading";
++		case OfferView::Stage::Verifying: return "verifying";
++		case OfferView::Stage::Staged: return "staged";
++		case OfferView::Stage::Failed: return "failed";
++		case OfferView::Stage::Declined: return "declined";
++		}
++		return "?";
++	}
++	namespace
++	{
++		constexpr uint8_t WIRE_VERSION = 1;
++		constexpr uint32_t RESEND_MS = 1000, SAVE_MS = 1000;
++		uint64_t Id8(const Sha& s) { uint64_t v; memcpy(&v, s.data(), 8); return v; }
++		void PutId8(Bytes& b, const Sha& s) { b.insert(b.end(), s.begin(), s.begin() + 8); }
++		uint64_t GetId8(const uint8_t* p) { uint64_t v; memcpy(&v, p, 8); return v; }
++		void PutSha(Bytes& b, const Sha& s) { b.insert(b.end(), s.begin(), s.end()); }
++		Sha GetSha(const uint8_t* p) { Sha s; memcpy(s.data(), p, 32); return s; }
++		Bytes Msg(char type) { return Bytes{ WIRE_VERSION, (uint8_t)type }; }
++
++		// one blob this side serves
++		struct Published
++		{
++			Sha id{};
++			fs::path path;
++			uint64_t size = 0;
++			std::unique_ptr<std::ifstream> f;
++			uint64_t served = 0;
++		};
++		// one blob this side pulls
++		struct Pull
++		{
++			Sha id{};
++			uint64_t size = 0, chunks = 0, have = 0;
++			fs::path part, bits, done;
++			std::vector<uint8_t> bitmap;
++			std::fstream f;
++			Bytes index;                    // the MiB blocks' hashes (empty: the whole blob's hash only, a small one)
++			std::map<uint32_t, uint64_t> inflight;   // chunk -> sent at
++			std::deque<uint32_t> retry;
++			uint64_t cursor = 0;
++			double window = 32;
++			uint32_t okSince = 0;
++			uint64_t lastSave = 0, lastShrink = 0, holdUntil = 0;
++			double srtt = 300;
++			bool complete = false, failed = false;
++			std::string why;
++			bool Has(uint64_t c) const { return (bitmap[c >> 3] >> (c & 7)) & 1; }
++			void Set(uint64_t c) { bitmap[c >> 3] |= (uint8_t)(1u << (c & 7)); }
++			void Clear(uint64_t c) { bitmap[c >> 3] &= (uint8_t)~(1u << (c & 7)); }
++		};
++	}
++
++	struct Endpoint::Impl
++	{
++		std::shared_ptr<Wire> wire;
++		Options o;
++		mutable std::mutex mu;
++		OfferView view;
++		std::atomic<bool> pausedHere{ false };
++		std::map<uint64_t, Published> pub;
++		std::unique_ptr<Pull> pullIdx, pullBlob;
++		uint64_t stopAfter = 0, gotChunks = 0;
++		uint64_t now = 0;
++		// rate cap (bytes this tick may ask for)
++		double budget = 0;
++		uint64_t lastTick = 0;
++		// stats
++		uint64_t sentMsgs = 0, recvMsgs = 0, badMsgs = 0, servedChunks = 0, askedChunks = 0, gotBytes = 0;
++		// ---- the guest's side ----
++		bool askWanted = false, haveState = false;
++		Sha stateId{}, stateIdx{};
++		uint64_t stateSize = 0, stateIdxSize = 0, lastQ = 0;
++		bool offerHave = false, accepted = false, declined = false, answerDue = false;
++		uint8_t answer = 0;
++		std::string answerText;
++		Sha updId{}, updIdxId{};
++		uint64_t updSize = 0, updIdxSize = 0, lastA = 0;
++		std::thread worker;
++		std::atomic<bool> workerBusy{ false };
++		// ---- the host's side ----
++		uint64_t jobState8 = 0;               // the guest's state the job is for
++		Sha jobStateId{}, jobIdxId{};
++		uint64_t jobStateSize = 0, jobIdxSize = 0;
++		std::atomic<int> jobStage{ 0 };       // 1 fetching its state, 2 building, 3 offered, 4 nothing, 5 failed
++		std::string jobWhy, guestName;
++		UpdateSummary jobSum;
++		Sha jobUpd{}, jobUpdIdx{};
++		uint64_t jobUpdSize = 0, jobUpdIdxSize = 0, lastO = 0;
++		bool jobAnswered = false;
++		std::atomic<int> buildPct{ 0 };
++
++		void Log(const std::string& t) { if (o.log) o.log(t); }
++		fs::path AcceptedFile() const { return o.ws.Inbox() / "accepted.txt"; }
++		bool WasAccepted(const Sha& id) const
++		{
++			const std::string want = Hex(id);
++			for (const std::string& l : Lines(ReadText(AcceptedFile())))
++				if (l == want)
++					return true;
++			return false;
++		}
++		void NoteAccepted(const Sha& id)
++		{
++			if (WasAccepted(id))
++				return;
++			std::vector<std::string> keep = Lines(ReadText(AcceptedFile()));
++			if (keep.size() > 7)
++				keep.erase(keep.begin(), keep.end() - 7);
++			std::string t;
++			for (const std::string& l : keep)
++				if (!l.empty())
++					t += l + "\n";
++			t += Hex(id) + "\n";
++			std::string w;
++			WriteText(AcceptedFile(), t, w);
++		}
++		void Bump() { view.seq++; }
++		void Send(const Bytes& m)
++		{
++			if (m.size() <= MAX_DATAGRAM && wire->Send(m.data(), m.size()))
++				sentMsgs++;
++		}
++		void Publish(const Sha& id, const fs::path& path)
++		{
++			std::error_code ec;
++			Published p;
++			p.id = id;
++			p.path = path;
++			p.size = fs::file_size(path, ec);
++			pub[Id8(id)] = std::move(p);
++		}
++		// ---- pulling ----
++		std::unique_ptr<Pull> StartPull(const Sha& id, uint64_t size, const Bytes& index, const fs::path& dir, const std::string& ext)
++		{
++			auto p = std::make_unique<Pull>();
++			p->id = id;
++			p->size = size;
++			p->chunks = (size + CHUNK - 1) / CHUNK;
++			p->index = index;
++			std::error_code ec;
++			fs::create_directories(dir, ec);
++			const std::string base = Hex(id).substr(0, 16);
++			p->part = dir / (base + ext + ".part");
++			p->bits = dir / (base + ext + ".have");
++			p->done = dir / (base + ext);
++			p->bitmap.assign((size_t)((p->chunks + 7) / 8), 0);
++			if (fs::exists(p->done, ec) && fs::file_size(p->done, ec) == size)
++			{
++				Sha s{};
++				uint64_t sz = 0;
++				std::string w;
++				if (ShaFile(p->done, s, sz, w) && s == id)
++				{
++					p->complete = true;
++					p->have = p->chunks;
++					return p;
++				}
++				fs::remove(p->done, ec);
++			}
++			// a transfer cut short before: its part file and bitmap taken up again
++			if (fs::exists(p->part, ec) && fs::file_size(p->part, ec) == size && fs::exists(p->bits, ec) &&
++				fs::file_size(p->bits, ec) == p->bitmap.size())
++			{
++				std::ifstream b(p->bits, std::ios::binary);
++				b.read((char*)p->bitmap.data(), (std::streamsize)p->bitmap.size());
++				for (uint64_t c = 0; c < p->chunks; c++)
++					p->have += p->Has(c);
++				Log("sync: resuming " + U8(p->done.filename()) + ": " + std::to_string(p->have) + " of " + std::to_string(p->chunks) +
++					" chunks already here");
++			}
++			else
++			{
++				std::ofstream mk(p->part, std::ios::binary | std::ios::trunc);
++				if (size)
++				{
++					mk.seekp((std::streamoff)(size - 1));
++					mk.put('\0');
++				}
++				std::fill(p->bitmap.begin(), p->bitmap.end(), 0);
++			}
++			p->f.open(p->part, std::ios::binary | std::ios::in | std::ios::out);
++			if (!p->f)
++			{
++				p->failed = true;
++				p->why = "can't write the download (" + U8(p->part.filename()) + ")";
++			}
++			if (p->have == p->chunks)
++				Finish(*p);
++			return p;
++		}
++		void SaveBits(Pull& p)
++		{
++			p.f.flush();
++			std::string w;
++			WriteAllAtomic(p.bits, p.bitmap.data(), p.bitmap.size(), w);
++			p.lastSave = now;
++		}
++		void Finish(Pull& p)
++		{
++			p.f.flush();
++			p.f.close();
++			// each MiB against the index; a bad one is asked again
++			std::error_code ec;
++			if (!p.index.empty())
++			{
++				std::ifstream f(p.part, std::ios::binary);
++				std::vector<uint8_t> buf(INDEX_BLOCK);
++				bool bad = false;
++				for (uint64_t blk = 0; blk * INDEX_BLOCK < p.size; blk++)
++				{
++					const uint64_t len = (std::min)((uint64_t)INDEX_BLOCK, p.size - blk * INDEX_BLOCK);
++					f.read((char*)buf.data(), (std::streamsize)len);
++					if (Sha256(buf.data(), (size_t)len) != GetSha(&p.index[blk * 32]))
++					{
++						bad = true;
++						const uint64_t c0 = blk * INDEX_BLOCK / CHUNK, c1 = (std::min)(p.chunks, (blk + 1) * INDEX_BLOCK / CHUNK);
++						for (uint64_t c = c0; c < c1; c++)
++							if (p.Has(c))
++							{
++								p.Clear(c);
++								p.have--;
++							}
++					}
++				}
++				if (bad)
++				{
++					Log("sync: " + U8(p.done.filename()) + ": a block didn't match its hash: asked again");
++					p.cursor = 0;
++					p.f.open(p.part, std::ios::binary | std::ios::in | std::ios::out);
++					SaveBits(p);
++					return;
++				}
++			}
++			Sha s{};
++			uint64_t sz = 0;
++			std::string w;
++			if (!ShaFile(p.part, s, sz, w) || s != p.id || sz != p.size)
++			{
++				if (p.index.empty())
++				{
++					// a small blob with no index: all of it again
++					std::fill(p.bitmap.begin(), p.bitmap.end(), 0);
++					p.have = 0;
++					p.cursor = 0;
++					p.f.open(p.part, std::ios::binary | std::ios::in | std::ios::out);
++					Log("sync: " + U8(p.done.filename()) + " didn't match its hash: all of it again");
++					return;
++				}
++				p.failed = true;
++				p.why = "the download doesn't match the host's file (its hash differs)";
++				return;
++			}
++			fs::remove(p.done, ec);
++			fs::rename(p.part, p.done, ec);
++			fs::remove(p.bits, ec);
++			p.complete = !ec;
++			if (ec)
++			{
++				p.failed = true;
++				p.why = "can't keep the download: " + ec.message();
++			}
++		}
++		void PumpPull(Pull& p, uint64_t peerKey8)
++		{
++			(void)peerKey8;
++			if (p.complete || p.failed || pausedHere || now < p.holdUntil)
++				return;
++			if (stopAfter && gotChunks >= stopAfter)
++				return;
++			const double rto = (std::min)(3000.0, (std::max)(100.0, 2 * p.srtt + 50));
++			bool lost = false;
++			for (auto it = p.inflight.begin(); it != p.inflight.end();)
++			{
++				if ((double)(now - it->second) > rto)
++				{
++					p.retry.push_back(it->first);
++					it = p.inflight.erase(it);
++					lost = true;
++				}
++				else
++					++it;
++			}
++			if (lost && now - p.lastShrink > (uint64_t)rto)
++			{
++				p.window = (std::max)(8.0, p.window / 2);
++				p.lastShrink = now;
++			}
++			Bytes g = Msg('G');
++			PutId8(g, p.id);
++			const size_t countAt = g.size();
++			g.push_back(0);
++			g.push_back(0);
++			uint16_t n = 0;
++			auto flush = [&] {
++				if (!n)
++					return;
++				g[countAt] = (uint8_t)n;
++				g[countAt + 1] = (uint8_t)(n >> 8);
++				Send(g);
++				g.resize(countAt + 2);
++				n = 0;
++			};
++			while (p.inflight.size() < (size_t)p.window && budget >= CHUNK)
++			{
++				uint32_t c;
++				if (!p.retry.empty())
++				{
++					c = p.retry.front();
++					p.retry.pop_front();
++					if (p.Has(c) || p.inflight.count(c))
++						continue;
++				}
++				else
++				{
++					while (p.cursor < p.chunks && (p.Has(p.cursor) || p.inflight.count((uint32_t)p.cursor)))
++						p.cursor++;
++					if (p.cursor >= p.chunks)
++						break;
++					c = (uint32_t)p.cursor++;
++				}
++				p.inflight[c] = now;
++				g.push_back((uint8_t)c);
++				g.push_back((uint8_t)(c >> 8));
++				g.push_back((uint8_t)(c >> 16));
++				g.push_back((uint8_t)(c >> 24));
++				n++;
++				askedChunks++;
++				budget -= CHUNK;
++				if (g.size() + 4 > MAX_DATAGRAM)
++					flush();
++			}
++			flush();
++			// everything asked once and nothing in flight: the misses from the start again
++			if (p.cursor >= p.chunks && p.inflight.empty() && p.retry.empty() && p.have < p.chunks)
++				p.cursor = 0;
++			if (now - p.lastSave >= SAVE_MS)
++				SaveBits(p);
++		}
++		bool TakeData(Pull& p, uint32_t c, const uint8_t* d, size_t n)
++		{
++			if (p.complete || p.failed || c >= p.chunks)
++				return false;
++			const uint64_t at = (uint64_t)c * CHUNK;
++			const uint64_t want = (std::min)((uint64_t)CHUNK, p.size - at);
++			if (n != want)
++				return false;
++			auto it = p.inflight.find(c);
++			if (it != p.inflight.end())
++			{
++				p.srtt = 0.875 * p.srtt + 0.125 * (double)(now - it->second);
++				p.inflight.erase(it);
++			}
++			if (p.Has(c))
++				return true;
++			p.f.seekp((std::streamoff)at);
++			p.f.write((const char*)d, (std::streamsize)n);
++			if (!p.f)
++			{
++				p.failed = true;
++				p.why = "can't write the download (the disk full?)";
++				return true;
++			}
++			p.Set(c);
++			p.have++;
++			gotChunks++;
++			gotBytes += n;
++			if (++p.okSince >= (uint32_t)(p.window / 2))
++			{
++				p.window = (std::min)((double)o.windowMax, p.window * 1.25 + 1);
++				p.okSince = 0;
++			}
++			if (p.have == p.chunks)
++			{
++				SaveBits(p);
++				Finish(p);
++			}
++			return true;
++		}
++		// ---- messages ----
++		void OnMsg(const Bytes& m)
++		{
++			if (m.size() < 2 || m[0] != WIRE_VERSION)
++			{
++				badMsgs++;
++				return;
++			}
++			recvMsgs++;
++			const char t = (char)m[1];
++			const uint8_t* d = m.data() + 2;
++			const size_t n = m.size() - 2;
++			if (t == 'G' && n >= 10)
++			{
++				const uint64_t id8 = GetId8(d);
++				const uint16_t cnt = (uint16_t)(d[8] | (d[9] << 8));
++				auto it = pub.find(id8);
++				if (it == pub.end() || pausedHere)
++				{
++					Bytes x = Msg('X');
++					x.insert(x.end(), d, d + 8);
++					x.push_back(it == pub.end() ? 1 : 2);
++					Send(x);
++					return;
++				}
++				Published& p = it->second;
++				if (!p.f)
++					p.f = std::make_unique<std::ifstream>(p.path, std::ios::binary);
++				uint8_t buf[CHUNK];
++				for (uint16_t k = 0; k < cnt && 10 + 4 * (size_t)k + 4 <= n; k++)
++				{
++					const uint32_t c = GetLe32(d + 10 + 4 * (size_t)k);
++					const uint64_t at = (uint64_t)c * CHUNK;
++					if (at >= p.size)
++						continue;
++					const size_t len = (size_t)(std::min)((uint64_t)CHUNK, p.size - at);
++					p.f->clear();
++					p.f->seekg((std::streamoff)at);
++					if (!p.f->read((char*)buf, (std::streamsize)len))
++						continue;
++					Bytes r = Msg('D');
++					PutId8(r, p.id);
++					PutLe32(r, c);
++					r.insert(r.end(), buf, buf + len);
++					Send(r);
++					servedChunks++;
++					p.served++;
++				}
++				return;
++			}
++			if (t == 'D' && n >= 12)
++			{
++				const uint64_t id8 = GetId8(d);
++				const uint32_t c = GetLe32(d + 8);
++				for (Pull* p : { pullIdx.get(), pullBlob.get() })
++					if (p && Id8(p->id) == id8)
++						TakeData(*p, c, d + 12, n - 12);
++				return;
++			}
++			if (t == 'X' && n >= 9)
++			{
++				const uint64_t id8 = GetId8(d);
++				for (Pull* p : { pullIdx.get(), pullBlob.get() })
++					if (p && Id8(p->id) == id8)
++					{
++						if (d[8] == 2)
++						{
++							p->holdUntil = now + 1000;      // a match runs there
++							std::unique_lock _l(mu);
++							if (!view.paused)
++							{
++								view.paused = true;
++								Bump();
++							}
++						}
++						else if (!p->failed)
++						{
++							p->failed = true;
++							p->why = "the other PC doesn't have that file any more (it restarted?)";
++						}
++					}
++				return;
++			}
++			if (o.role == PeerRole::Host)
++			{
++				std::unique_lock _l(mu);
++				OnHostMsg(t, d, n);
++			}
++			else
++				OnGuestMsg(t, d, n);
++		}
++		void OnHostMsg(char t, const uint8_t* d, size_t n)
++		{
++			if (t == 'Q' && n >= 81)
++			{
++				const Sha sid = GetSha(d), iid = GetSha(d + 40);
++				const uint64_t ssz = GetLe64(d + 32), isz = GetLe64(d + 72);
++				const size_t nl = d[80];
++				const std::string who = n >= 81 + nl ? std::string((const char*)d + 81, nl) : std::string();
++				if (Id8(sid) == jobState8 && jobStage)
++				{
++					SendStatus(true);
++					return;
++				}
++				if (workerBusy)
++					return;                              // (a build for another state still runs: its answer first)
++				if (ssz > (256ull << 20) || isz > (8ull << 20) || isz != ((ssz + INDEX_BLOCK - 1) / INDEX_BLOCK) * 32)
++				{
++					Bytes u = Msg('U');
++					PutId8(u, sid);
++					u.push_back(1);
++					const std::string w = "the state is too big or malformed";
++					u.insert(u.end(), w.begin(), w.end());
++					Send(u);
++					return;
++				}
++				jobState8 = Id8(sid);
++				jobStateId = sid;
++				jobIdxId = iid;
++				jobStateSize = ssz;
++				jobIdxSize = isz;
++				jobStage = 1;
++				jobAnswered = false;
++				guestName = who;
++				pullBlob.reset();
++				pullIdx = StartPull(iid, isz, Bytes(), o.ws.Inbox(), ".idx");
++				Log("sync: " + (who.empty() ? std::string("the guest") : who) + " asks for this PC's modpack (its state " + Hex(sid).substr(0, 8) +
++					", " + Bytes2(ssz) + "): fetching it");
++				SendStatus(true);
++				return;
++			}
++			if (t == 'A' && n >= 9)
++			{
++				if (GetId8(d) != Id8(jobUpd))
++					return;
++				const uint8_t a = d[8];
++				const std::string text(n > 9 ? std::string((const char*)d + 9, n - 9) : std::string());
++				if (!jobAnswered || a >= 2)
++					Log(std::string("sync: the guest ") + (a == 1 ? "ACCEPTED the update (downloading)" : a == 0 ? "declined the update" :
++						a == 2 ? "has the update ready to apply" : "couldn't use the update: " + text));
++				jobAnswered = true;
++				return;
++			}
++		}
++		void SendStatus(bool force)
++		{
++			if (!force && now - lastO < RESEND_MS)
++				return;
++			lastO = now;
++			if (jobStage == 1 || jobStage == 2)
++			{
++				Bytes p = Msg('P');
++				PutId8(p, jobStateId);
++				p.push_back((uint8_t)jobStage);
++				p.push_back((uint8_t)(jobStage == 2 ? buildPct.load() : 0));
++				Send(p);
++			}
++			else if (jobStage == 3 && !jobAnswered)
++			{
++				Bytes m = Msg('O');
++				PutId8(m, jobStateId);
++				PutSha(m, jobUpd);
++				PutLe64(m, jobUpdSize);
++				PutSha(m, jobUpdIdx);
++				PutLe64(m, jobUpdIdxSize);
++				PutLe64(m, jobSum.files);
++				PutLe64(m, jobSum.removed);
++				PutLe64(m, jobSum.bytes);
++				m.push_back(jobSum.exe ? 1 : 0);
++				PutLe32(m, (uint32_t)jobSum.packOps);
++				const std::string from = o.name.substr(0, 64);
++				m.push_back((uint8_t)from.size());
++				m.insert(m.end(), from.begin(), from.end());
++				Send(m);
++			}
++			else if (jobStage == 3 && force)
++			{
++				jobAnswered = false;                     // asked again (the guest restarted): the offer again
++				SendStatus(true);
++			}
++			else if (jobStage == 4 || jobStage == 5)
++			{
++				Bytes u = Msg('U');
++				PutId8(u, jobStateId);
++				u.push_back(jobStage == 4 ? 0 : 1);
++				const std::string w = jobWhy.substr(0, 900);
++				u.insert(u.end(), w.begin(), w.end());
++				Send(u);
++			}
++		}
++		void HostTick()
++		{
++			std::unique_lock _hl(mu);
++			if (jobStage == 1)
++			{
++				if (pullIdx && pullIdx->complete && !pullBlob)
++				{
++					Bytes idx;
++					std::string w;
++					if (!ReadAll(pullIdx->done, idx, 16u << 20, w) || Sha256(idx.data(), idx.size()) != jobIdxId)
++					{
++						jobStage = 5;
++						jobWhy = "the guest's state index didn't arrive whole";
++					}
++					else
++						pullBlob = StartPull(jobStateId, jobStateSize, idx, o.ws.Inbox(), ".s4state");
++				}
++				for (Pull* p : { pullIdx.get(), pullBlob.get() })
++					if (p && p->failed)
++					{
++						jobStage = 5;
++						jobWhy = "the guest's state didn't arrive: " + p->why;
++					}
++				if (pullBlob && pullBlob->complete && !workerBusy)
++				{
++					jobStage = 2;
++					buildPct = 0;
++					if (worker.joinable())
++						worker.join();
++					workerBusy = true;
++					const fs::path statePath = pullBlob->done;
++					worker = std::thread([this, statePath] {
++						Bytes sb;
++						std::string w;
++						State st;
++						UpdateSummary sum;
++						bool nothing = false, ok = false;
++						const fs::path out = o.ws.Outbox() / ("for-" + Hex(jobStateId).substr(0, 16) + ".s4mu");
++						if (ReadAll(statePath, sb, 256u << 20, w) && State::Decode(sb, st, w))
++							ok = o.makeUpdate && o.makeUpdate(st, out, sum, nothing, w);
++						else
++							w = "the guest's state can't be read: " + w;
++						Bytes idx;
++						if (ok && !nothing)
++						{
++							idx = MakeIndex(out, w);
++							ok = !idx.empty();
++						}
++						std::unique_lock _l(mu);
++						if (!ok)
++						{
++							jobStage = 5;
++							jobWhy = w;
++							Log("sync: no update for the guest: " + w);
++						}
++						else if (nothing)
++						{
++							jobStage = 4;
++							jobWhy = "the guest's modpack graphic packs and exe are this PC's already (what differs is outside them: each "
++								"player's own game files)";
++							Log("sync: the guest's modpack is this PC's already: nothing to send");
++						}
++						else
++						{
++							const fs::path idxPath = fs::path(out).concat(".idx");
++							std::string w2;
++							WriteAllAtomic(idxPath, idx.data(), idx.size(), w2);
++							Sha us{};
++							uint64_t usz = 0;
++							ShaFile(out, us, usz, w2);
++							jobUpd = us;
++							jobUpdSize = usz;
++							jobUpdIdx = Sha256(idx.data(), idx.size());
++							jobUpdIdxSize = idx.size();
++							jobSum = sum;
++							pendingPublish.emplace_back(jobUpd, out);
++							pendingPublish.emplace_back(jobUpdIdx, idxPath);
++							jobStage = 3;
++							jobAnswered = false;
++							Log("sync: the update for the guest is ready (" + Hex(us).substr(0, 8) + ", " + sum.Text() + "): offered");
++						}
++						workerBusy = false;
++						lastO = 0;
++					});
++				}
++			}
++			for (auto& [id, path] : pendingPublish)
++				Publish(id, path);
++			pendingPublish.clear();
++			if (jobStage)
++				SendStatus(false);
++			if (pullIdx && !pullBlob)
++				PumpPull(*pullIdx, 0);
++			if (pullBlob && jobStage == 1)
++				PumpPull(*pullBlob, 0);
++		}
++		std::vector<std::pair<Sha, fs::path>> pendingPublish;
++		void OnGuestMsg(char t, const uint8_t* d, size_t n)
++		{
++			std::unique_lock _l(mu);
++			if (!haveState || n < 8 || GetId8(d) != Id8(stateId))
++				return;                                  // (an answer to an older state)
++			if (t == 'P' && n >= 10)
++			{
++				if (view.stage == OfferView::Stage::Asking || view.stage == OfferView::Stage::Preparing)
++				{
++					const std::string txt = d[8] == 1 ? "the host is reading this PC's list of files" : "the host is making the update (" +
++						std::to_string(d[9]) + "%)";
++					if (view.stage != OfferView::Stage::Preparing || view.text != txt)
++					{
++						view.stage = OfferView::Stage::Preparing;
++						view.text = txt;
++						Bump();
++					}
++				}
++				return;
++			}
++			if (t == 'U' && n >= 9)
++			{
++				const std::string why(n > 9 ? std::string((const char*)d + 9, n - 9) : std::string());
++				const auto st = d[8] == 0 ? OfferView::Stage::NothingToDo : OfferView::Stage::CantBuild;
++				if (view.stage != st)
++				{
++					view.stage = st;
++					view.text = why;
++					Bump();
++					Log(std::string("sync: the host ") + (d[8] == 0 ? "has nothing to send: " : "can't make an update for this PC: ") + why);
++				}
++				return;
++			}
++			if (t == 'O' && n >= 8 + 32 + 8 + 32 + 8 + 8 + 8 + 8 + 1 + 4 + 1)
++			{
++				const uint8_t* q = d + 8;
++				const Sha uid = GetSha(q);
++				if (offerHave && uid == updId)
++					return;
++				offerHave = true;
++				updId = uid;
++				updSize = GetLe64(q + 32);
++				updIdxId = GetSha(q + 40);
++				updIdxSize = GetLe64(q + 72);
++				view.summary = UpdateSummary();
++				view.summary.files = GetLe64(q + 80);
++				view.summary.removed = GetLe64(q + 88);
++				view.summary.bytes = GetLe64(q + 96);
++				view.summary.exe = q[104] != 0;
++				view.summary.packOps = GetLe32(q + 105);
++				const size_t fl = q[109];
++				view.from = n >= 8 + 110 + fl ? std::string((const char*)q + 110, fl) : std::string();
++				view.summary.from = view.from;
++				view.summary.payload = updSize;
++				view.size = updSize;
++				view.have = 0;
++				view.updateId = uid;
++				accepted = declined = false;
++				if (updSize > MAX_BLOB_BYTES || updIdxSize != ((updSize + INDEX_BLOCK - 1) / INDEX_BLOCK) * 32)
++				{
++					view.stage = OfferView::Stage::Failed;
++					view.text = "the host's offer is malformed";
++				}
++				else if (WasAccepted(uid))
++				{
++					accepted = true;
++					answer = 1;
++					answerDue = true;
++					lastA = 0;
++					view.stage = OfferView::Stage::Downloading;
++					view.text = "taken up again (accepted before)";
++				}
++				else
++				{
++					view.stage = OfferView::Stage::Offered;
++					view.text.clear();
++				}
++				Bump();
++				Log("sync: the host (" + view.from + ") OFFERS its modpack: " + view.summary.Text() + " (" + Hex(uid).substr(0, 8) + ")");
++				return;
++			}
++		}
++		void GuestTick()
++		{
++			// the state made on the worker (Ask), then 'Q' until the host answers
++			if (askWanted && !workerBusy)
++			{
++				askWanted = false;
++				if (worker.joinable())
++					worker.join();
++				workerBusy = true;
++				worker = std::thread([this] {
++					State st;
++					std::string w;
++					bool ok = o.makeState && o.makeState(st, w);
++					fs::path path, idxPath;
++					Bytes idx;
++					Sha sid{};
++					if (ok)
++					{
++						const Bytes b = st.Encode();
++						sid = Sha256(b.data(), b.size());
++						path = o.ws.Outbox() / ("state-" + Hex(sid).substr(0, 16) + ".s4state");
++						ok = WriteAllAtomic(path, b.data(), b.size(), w);
++						if (ok)
++						{
++							idx = MakeIndex(path, w);
++							idxPath = fs::path(path).concat(".idx");
++							ok = !idx.empty() && WriteAllAtomic(idxPath, idx.data(), idx.size(), w);
++						}
++					}
++					std::unique_lock _l(mu);
++					if (!ok)
++					{
++						view.stage = OfferView::Stage::Failed;
++						view.text = "this PC's list of files couldn't be made: " + w;
++						Bump();
++					}
++					else
++					{
++						std::error_code ec;
++						stateId = sid;
++						stateSize = fs::file_size(path, ec);
++						stateIdx = Sha256(idx.data(), idx.size());
++						stateIdxSize = idx.size();
++						haveState = true;
++						pendingPublish.emplace_back(stateId, path);
++						pendingPublish.emplace_back(stateIdx, idxPath);
++						lastQ = 0;
++						offerHave = false;
++						Log("sync: this PC's modpack differs from the host's: its state made (" + Hex(sid).substr(0, 8) + ", " +
++							Bytes2(stateSize) + "): asking the host for an update");
++					}
++					workerBusy = false;
++				});
++			}
++			bool startPull = false, finished = false;
++			{
++				std::unique_lock _l(mu);
++				for (auto& [id, path] : pendingPublish)
++					Publish(id, path);
++				pendingPublish.clear();
++				if (haveState && (view.stage == OfferView::Stage::Asking || view.stage == OfferView::Stage::Preparing) && now - lastQ >= RESEND_MS)
++				{
++					lastQ = now;
++					Bytes q = Msg('Q');
++					PutSha(q, stateId);
++					PutLe64(q, stateSize);
++					PutSha(q, stateIdx);
++					PutLe64(q, stateIdxSize);
++					const std::string nm = o.name.substr(0, 64);
++					q.push_back((uint8_t)nm.size());
++					q.insert(q.end(), nm.begin(), nm.end());
++					Send(q);
++				}
++				if (answerDue && offerHave && now - lastA >= RESEND_MS)
++				{
++					lastA = now;
++					Bytes a = Msg('A');
++					PutId8(a, updId);
++					a.push_back(answer);
++					a.insert(a.end(), answerText.begin(), answerText.end());
++					Send(a);
++					if (answer != 1)
++						answerDue = false;               // (accepted: resent until the download starts; the rest once or twice)
++				}
++				startPull = accepted && offerHave && !pullIdx;
++			}
++			if (startPull)
++			{
++				pullBlob.reset();
++				pullIdx = StartPull(updIdxId, updIdxSize, Bytes(), o.ws.Inbox(), ".idx");
++			}
++			if (pullIdx && pullIdx->complete && !pullBlob)
++			{
++				Bytes idx;
++				std::string w;
++				if (!ReadAll(pullIdx->done, idx, 16u << 20, w) || Sha256(idx.data(), idx.size()) != updIdxId)
++				{
++					std::unique_lock _l(mu);
++					view.stage = OfferView::Stage::Failed;
++					view.text = "the update's index didn't arrive whole";
++					Bump();
++				}
++				else
++					pullBlob = StartPull(updId, updSize, idx, o.ws.Inbox(), ".s4mu");
++			}
++			if (pullIdx && !pullBlob)
++				PumpPull(*pullIdx, 0);
++			if (pullBlob)
++			{
++				PumpPull(*pullBlob, 0);
++				std::unique_lock _l(mu);
++				if (view.stage == OfferView::Stage::Downloading)
++				{
++					const uint64_t have = (std::min)(pullBlob->size, pullBlob->have * CHUNK);
++					if (have != view.have)
++					{
++						view.have = have;
++						Bump();
++					}
++					if (view.paused && now >= pullBlob->holdUntil && !pausedHere)
++					{
++						view.paused = false;
++						Bump();
++					}
++				}
++				if (pullBlob->failed && view.stage == OfferView::Stage::Downloading)
++				{
++					view.stage = OfferView::Stage::Failed;
++					view.text = pullBlob->why;
++					answer = 3;
++					answerText = pullBlob->why;
++					answerDue = true;
++					Bump();
++				}
++				finished = pullBlob->complete && view.stage == OfferView::Stage::Downloading;
++			}
++			if (finished && !workerBusy)
++			{
++				{
++					std::unique_lock _l(mu);
++					view.stage = OfferView::Stage::Verifying;
++					view.have = view.size;
++					Bump();
++				}
++				if (worker.joinable())
++					worker.join();
++				workerBusy = true;
++				const fs::path upd = pullBlob->done;
++				Log("sync: the update downloaded and checked (" + Bytes2(updSize) + "): staging it");
++				worker = std::thread([this, upd] {
++					UpdateSummary sum;
++					std::string w;
++					const bool ok = o.stage && o.stage(upd, sum, w);
++					std::unique_lock _l(mu);
++					view.stage = ok ? OfferView::Stage::Staged : OfferView::Stage::Failed;
++					view.text = ok ? sum.Text() : w;
++					if (ok)
++						view.summary = sum;
++					answer = ok ? 2 : 3;
++					answerText = ok ? std::string() : w.substr(0, 600);
++					answerDue = true;
++					lastA = 0;
++					Bump();
++					Log(ok ? "sync: the update is STAGED (" + sum.Text() + "): it is applied when Smash 4 restarts" : "sync: the update can't be "
++						"used here: " + w);
++					workerBusy = false;
++				});
++			}
++		}
++	};
++
++	Endpoint::Endpoint(std::shared_ptr<Wire> wire, Options o) : m(std::make_unique<Impl>())
++	{
++		m->wire = std::move(wire);
++		m->o = std::move(o);
++		std::error_code ec;
++		fs::create_directories(m->o.ws.Outbox(), ec);
++		fs::create_directories(m->o.ws.Inbox(), ec);
++	}
++	Endpoint::~Endpoint()
++	{
++		if (m->worker.joinable())
++			m->worker.join();
++		for (Pull* p : { m->pullIdx.get(), m->pullBlob.get() })
++			if (p && !p->complete && p->f.is_open())
++				m->SaveBits(*p);
++	}
++	void Endpoint::Tick(uint64_t nowMs)
++	{
++		m->now = nowMs ? nowMs : NowMsSteady();
++		const uint64_t dt = m->lastTick ? m->now - m->lastTick : 0;
++		m->lastTick = m->now;
++		m->budget = (std::min)((double)m->o.maxBytesPerSec / 4, m->budget + (double)m->o.maxBytesPerSec * (double)dt / 1000.0);
++		if (m->budget < CHUNK && dt == 0 && m->budget == 0)
++			m->budget = CHUNK * 8;
++		Bytes msg;
++		for (int k = 0; k < 4096 && m->wire->Recv(msg); k++)
++			m->OnMsg(msg);
++		if (m->o.role == PeerRole::Host)
++			m->HostTick();
++		else
++			m->GuestTick();
++	}
++	void Endpoint::SetPaused(bool here)
++	{
++		if (m->pausedHere.exchange(here) != here)
++		{
++			std::unique_lock _l(m->mu);
++			m->view.paused = here;
++			m->Bump();
++		}
++	}
++	void Endpoint::Ask()
++	{
++		std::unique_lock _l(m->mu);
++		if (m->view.stage == OfferView::Stage::Downloading || m->view.stage == OfferView::Stage::Verifying)
++			return;
++		m->askWanted = true;
++		m->haveState = false;
++		m->offerHave = false;
++		m->accepted = m->declined = false;
++		m->view.stage = OfferView::Stage::Asking;
++		m->view.text.clear();
++		m->Bump();
++	}
++	void Endpoint::Accept(bool yes)
++	{
++		std::unique_lock _l(m->mu);
++		if (m->view.stage != OfferView::Stage::Offered)
++			return;
++		m->accepted = yes;
++		m->declined = !yes;
++		m->answer = yes ? 1 : 0;
++		m->answerText.clear();
++		m->answerDue = true;
++		m->lastA = 0;
++		m->view.stage = yes ? OfferView::Stage::Downloading : OfferView::Stage::Declined;
++		if (yes)
++			m->NoteAccepted(m->updId);
++		m->Bump();
++		m->Log(yes ? "sync: the offer ACCEPTED: downloading (outside matches only)" : "sync: the offer declined");
++	}
++	OfferView Endpoint::View() const
++	{
++		std::unique_lock _l(m->mu);
++		return m->view;
++	}
++	std::string Endpoint::StatsText() const
++	{
++		return "messages sent " + std::to_string(m->sentMsgs) + ", received " + std::to_string(m->recvMsgs) + " (bad " + std::to_string(m->badMsgs) +
++			"), chunks served " + std::to_string(m->servedChunks) + ", asked " + std::to_string(m->askedChunks) + ", received " +
++			std::to_string(m->gotChunks) + " (" + Bytes2(m->gotBytes) + ")";
++	}
++	void Endpoint::TestStopAfter(uint64_t chunks)
++	{
++		m->stopAfter = chunks;
++	}
++}
+diff --git a/src/Cafe/Smash4/Smash4ModSync.h b/src/Cafe/Smash4/Smash4ModSync.h
+new file mode 100644
+index 0000000..5d81343
+--- /dev/null
++++ b/src/Cafe/Smash4/Smash4ModSync.h
+@@ -0,0 +1,335 @@
++#pragma once
++
++// Smash 4 netplay (patch 0241; docs/modpack-sync.md in the Smash4ModdingTests repository): updating and sharing the modpack and the exe.
++// This file is the part without the game or Cemu (std and zlib only): the CLI tool (Smash4ModSyncCli.cpp) and the tests build it alone,
++// Cemu's side (Smash4ModSync.inl in the probe, main.cpp's start, the Tools window) drives it.
++//  - Manifest: per-file SHA-256 over the graphic packs that change the game (its files, its memory or its code: the hellos' "gpacks"
++//    and the packs whose content folder replaces game files), the packs' names, flags and presets, and the exe Cemu runs (SHA-256, size).
++//  - State: what a guest has (its manifest, the installed packs, a block signature of its exe and, in a room, of its big files): small
++//    enough to send or attach. The host builds an update from it.
++//  - Update (.s4mu): only the files that differ (whole, or a block delta against the guest's own copy), the files to remove, the packs to
++//    switch on or off, and the exe as a delta against the guest's own exe (never the whole exe: a guest with no close base is told what
++//    it needs). The target manifest rides along: after the apply the guest's files are the host's, checked.
++//  - Apply: every path checked (inside its pack's folder under graphicPacks, or the one exe Cemu ran), every file built in a staging
++//    folder and hashed, then swapped in with a journal (an interruption is rolled back at the next start) and one backup kept (Undo).
++//  - Transfer: blobs (a state, an update) pulled in 1 KiB chunks over a datagram wire (the room's iroh connection, channel CH_SYNC), a
++//    window that grows and halves, a rate cap, paused while either PC plays a match; resumable (a part file and its bitmap on disk, each
++//    MiB checked against the blob's index); everything hashed.
++// Nothing here runs on a game frame: Cemu's side runs it on its own thread, outside matches.
++#include <array>
++#include <cstdint>
++#include <filesystem>
++#include <functional>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <set>
++#include <string>
++#include <vector>
++
++namespace Smash4ModSync
++{
++	namespace fs = std::filesystem;
++	using Bytes = std::vector<uint8_t>;
++	using Sha = std::array<uint8_t, 32>;
++
++	constexpr uint32_t FORMAT_VERSION = 1;
++	// caps: what an update or a state may hold (a bigger one is refused before anything is written)
++	constexpr uint64_t MAX_FILE_BYTES = 4ull << 30;        // one file of a pack
++	constexpr uint64_t MAX_TOTAL_BYTES = 24ull << 30;      // every file an update writes
++	constexpr uint64_t MAX_BLOB_BYTES = 24ull << 30;       // one update / state file
++	constexpr uint64_t MAX_HEADER_BYTES = 64ull << 20;     // its text header
++	constexpr size_t MAX_FILES = 200000;                   // files in a manifest
++	constexpr size_t MAX_PATH_BYTES = 400;                 // a relative path
++	constexpr uint64_t DISK_MARGIN = 256ull << 20;         // free space left after staging
++	constexpr uint64_t BIG_FILE = 1ull << 20;              // a pack file this size or more gets a block signature in a room's state
++	constexpr double EXE_LITERAL_MAX = 0.25;               // an exe delta that sends more than this share of the exe is refused
++
++	// ---- hashes ----
++	Sha Sha256(const uint8_t* d, size_t n);
++	class Sha256Ctx
++	{
++	public:
++		Sha256Ctx();
++		void Update(const uint8_t* d, size_t n);
++		Sha Final();
++	private:
++		uint32_t h[8];
++		uint64_t len = 0;
++		uint8_t buf[64];
++		size_t used = 0;
++		void Block(const uint8_t* p);
++	};
++	std::string Hex(const Sha& s);
++	bool ParseHex(const std::string& t, Sha& out);
++	bool ShaFile(const fs::path& p, Sha& out, uint64_t& size, std::string& why);
++	uint64_t Hash64(const uint8_t* d, size_t n);           // a block's strong check (fast; the file's SHA-256 is the real check)
++
++	// ---- paths ----
++	// a relative path inside a pack ("content/patch/data/fighter/x.bin", '/' only): "" when it is safe, else why not (absolute, a drive,
++	// "..", ".", an empty part, a backslash, ':', control or reserved characters, a Windows device name, a part ending in a space or a dot,
++	// too long). Also used for a pack's folder under graphicPacks
++	std::string CheckRelPath(const std::string& rel);
++	std::string Lower(std::string t);
++	std::string U8(const fs::path& p);                     // a path as UTF-8 (C++20's u8string as a std::string)
++	std::string U8G(const fs::path& p);                    // ... with '/' separators
++	fs::path P8(const std::string& s);                     // UTF-8 to a path
++	// root / rel, refused ("" and why) when rel isn't safe, when any existing part of it from the root down is a link (symlink, junction)
++	// or not a folder, or when it doesn't stay inside root once resolved
++	fs::path Confined(const fs::path& root, const std::string& rel, std::string& why);
++	std::string Esc(const std::string& t);                 // text fields: %XX for space, '%', control bytes
++	std::string Unesc(const std::string& t);
++	bool IsJunkName(const std::string& fileName);          // Thumbs.db, desktop.ini, .DS_Store: never in a manifest
++	bool IsExeName(const std::string& fileName);           // *.rpx / *.rpl: always a delta, never sent whole
++	// small file helpers (Cemu's side and the tool use them too)
++	std::string Bytes2(uint64_t bytes);                    // "3.2 MB"
++	bool ReadAll(const fs::path& p, Bytes& out, uint64_t cap, std::string& why);
++	bool WriteAllAtomic(const fs::path& p, const uint8_t* d, size_t n, std::string& why);   // a .tmp beside it, then renamed over
++	bool WriteText(const fs::path& p, const std::string& t, std::string& why);
++	std::string ReadText(const fs::path& p);               // "" when missing
++
++	// ---- the manifest ----
++	struct FileEntry
++	{
++		std::string path;            // relative to its pack's folder, '/' separators, as on disk
++		uint64_t size = 0;
++		Sha sha{};
++	};
++	struct PackEntry
++	{
++		std::string name;            // Cemu's graphic pack tree path (GetVirtualPath: "Super Smash Bros. for Wii U/Mods/...")
++		std::string folder;          // its folder under graphicPacks on this PC ('/' separators)
++		std::string configKey;       // Cemu's settings key for it (GetNormalizedPathString); empty: unknown
++		std::string presets;         // "category=preset;..." of its active presets ("" none)
++		bool active = true;          // on for the title (this PC)
++		bool ram = false, patches = false, content = false;
++		std::vector<FileEntry> files;   // sorted by Lower(path)
++	};
++	struct Manifest
++	{
++		std::string exeName;         // "cross_f.rpx"
++		std::string exeWhere;        // "update", "base", "pack:<name>" (where Cemu ran it from; information)
++		uint64_t exeSize = 0;
++		Sha exeSha{};
++		bool haveExe = false;
++		std::vector<PackEntry> packs; // the packs that matter (active, and changing files, memory or code), sorted by name
++		std::string Text() const;
++		static bool Parse(const std::string& text, Manifest& out, std::string& why);
++		// what must be the same on two PCs (the exe, each pack's name, flags, presets and files; not where they are): SHA-256
++		Sha Digest() const;
++		const PackEntry* Pack(const std::string& name) const;
++		uint64_t FileCount() const;
++		uint64_t ByteCount() const;
++	};
++	// a pack on this PC as Cemu sees it
++	struct PackSource
++	{
++		std::string name, folder, configKey, presets;
++		fs::path dir;                // its folder (host path)
++		bool active = true, ram = false, patches = false, content = false;
++	};
++	// this PC's set-up: graphicPacks' root, the packs that matter (active), every other pack installed for the title (by name: the guest's
++	// copy of a pack the host has on, found even when it's off here), the exe Cemu runs
++	struct Env
++	{
++		fs::path packsRoot;          // Cemu's graphicPacks folder
++		std::vector<PackSource> packs;
++		std::vector<PackSource> installed;
++		fs::path exePath;            // the exe's host file (empty: not a plain file: a .wua / .wud title)
++		std::string exeName, exeWhere;
++		uint64_t titleId = 0;
++		std::string Text() const;    // saved at each game start (smash4_modsync/env.txt) for the window and the tool outside a game
++		static bool Parse(const std::string& text, Env& out, std::string& why);
++	};
++	// a cache of file hashes by (path, size, mtime), so a second walk reads nothing that didn't change
++	class HashCache
++	{
++	public:
++		explicit HashCache(fs::path file);
++		bool Get(const fs::path& p, uint64_t size, int64_t mtime, Sha& out);
++		void Put(const fs::path& p, uint64_t size, int64_t mtime, const Sha& sha);
++		void Save();
++	private:
++		fs::path m_file;
++		std::map<std::string, std::tuple<uint64_t, int64_t, Sha>> m_map;
++		bool m_dirty = false, m_loaded = false;
++		std::mutex m_mu;
++		void Load();
++	};
++	using Progress = std::function<void(const std::string& what, double fraction)>;
++	bool BuildManifest(const Env& env, Manifest& out, std::string& why, HashCache* cache = nullptr, const Progress& progress = nullptr);
++
++	struct Diff
++	{
++		std::vector<std::string> changed, added, removed;     // "<pack>: <path>" (added: on the target, not the base)
++		std::vector<std::string> packsAdded, packsRemoved, packsChanged;   // packs on / off, flags or presets
++		bool exe = false;
++		bool Empty() const { return changed.empty() && added.empty() && removed.empty() && packsAdded.empty() && packsRemoved.empty() &&
++			packsChanged.empty() && !exe; }
++		std::string Text(size_t max = 12) const;
++	};
++	Diff Compare(const Manifest& base, const Manifest& target);
++
++	// ---- block signatures and deltas (rsync's way: the side with the old file sends its blocks' checks) ----
++	struct Signature
++	{
++		uint32_t blockSize = 0;
++		uint64_t fileSize = 0;
++		std::vector<uint32_t> weak;
++		std::vector<uint64_t> strong;
++		Bytes Encode() const;
++		static bool Decode(const uint8_t* d, size_t n, Signature& out);
++	};
++	uint32_t BlockSizeFor(uint64_t size);
++	Signature MakeSignature(const uint8_t* d, size_t n, uint32_t blockSize);
++	struct DeltaStats { uint64_t literal = 0, copied = 0, ops = 0; };
++	// ops: 'C' varint offset, varint length (from the base), 'L' varint length, bytes, 'E'
++	Bytes MakeDelta(const Signature& base, const uint8_t* target, size_t n, DeltaStats* st = nullptr);
++	bool ApplyDelta(const uint8_t* base, size_t baseLen, const uint8_t* delta, size_t deltaLen, Bytes& out, std::string& why);
++
++	// ---- the RPX (a Wii U ELF with zlib sections): the delta is made over its sections as they are inflated ----
++	// segments of the expanded image: raw bytes as in the file, or a section's inflated data (rebuilt by deflating it at `level`)
++	struct RpxSeg { bool z = false; uint64_t len = 0; int level = -1; int memLevel = 8; };
++	// the expanded image: every zlib section inflated (false: not an RPX we can read: the bytes as they are, one raw segment)
++	bool RpxExpand(const uint8_t* d, size_t n, Bytes& expanded, std::vector<RpxSeg>* layout, std::string* why = nullptr);
++	// the host's: the layout that rebuilds this file exactly from its expanded image (a section no zlib level rebuilds stays raw)
++	bool RpxRebuild(const Bytes& expanded, const std::vector<RpxSeg>& layout, Bytes& out, std::string& why);
++	std::string RpxLayoutText(const std::vector<RpxSeg>& layout);
++	bool RpxLayoutParse(const std::string& t, std::vector<RpxSeg>& out);
++
++	// ---- a guest's state ----
++	struct State
++	{
++		Manifest m;
++		std::string who;                                   // the player's netplay name (shown to the host)
++		std::vector<std::pair<std::string, std::string>> installed;   // every pack installed for the title: name, folder
++		bool haveExeSig = false;
++		Signature exeSig;                                  // over the exe's expanded image (RpxExpand)
++		std::map<std::string, Signature> fileSigs;         // "<pack>\n<lower path>" -> its file's signature (a room's state)
++		Bytes Encode() const;
++		static bool Decode(const Bytes& d, State& out, std::string& why);
++	};
++	// bigFiles: signatures of every pack file of BIG_FILE or more too (in a room; an exported state stays small without them)
++	bool MakeState(const Env& env, const Manifest& m, const std::string& who, bool bigFiles, State& out, std::string& why,
++		const Progress& progress = nullptr);
++
++	// ---- the update ----
++	struct UpdateSummary
++	{
++		std::string from;                                  // the host's name
++		Sha target{};                                      // the target manifest's digest
++		Sha baseExe{};                                     // the exe the delta needs (zero: no exe change)
++		bool exe = false;
++		uint64_t files = 0, removed = 0, bytes = 0, payload = 0, packOps = 0;
++		std::string Text() const;
++	};
++	struct MakeOptions
++	{
++		std::string from;
++		// the base: a guest's state, or an older copy the host has (its env: its packs' folders and exe); one of them
++		const State* state = nullptr;
++		const Env* oldEnv = nullptr;
++		const Manifest* oldManifest = nullptr;
++		bool allowWholeExe = false;                        // never set by Cemu or the tool (the tests check the refusal)
++	};
++	// writes the update to `out` (made atomically: a .tmp, then renamed). false: why (nothing to send is true with summary.files == 0 and
++	// no exe / pack change: `nothing` set)
++	bool MakeUpdate(const Env& host, const Manifest& hostM, const MakeOptions& o, const fs::path& out, UpdateSummary& summary,
++		bool& nothing, std::string& why, const Progress& progress = nullptr);
++	bool ReadUpdateSummary(const fs::path& update, UpdateSummary& out, Manifest* target, std::string& why);
++
++	// ---- the apply (staged, journaled, one backup) ----
++	// the workspace: <Cemu's user data>/smash4_modsync (outside graphicPacks: Cemu would load a pack's copy as a pack)
++	struct Workspace
++	{
++		fs::path dir;
++		fs::path Stage() const { return dir / "stage"; }
++		fs::path Backup() const { return dir / "backup"; }
++		fs::path Pending() const { return dir / "pending.txt"; }
++		fs::path Journal() const { return dir / "journal.txt"; }
++		fs::path Outbox() const { return dir / "outbox"; }
++		fs::path Inbox() const { return dir / "inbox"; }
++		fs::path History() const { return dir / "history.log"; }
++	};
++	// a pack switched on / off (and its presets) in Cemu's settings: Cemu's side does it (the tests and the tool get a log line)
++	struct PackSwitch { std::string configKey, name, folder; bool enable = true; std::string presets; };
++	using PackSwitcher = std::function<bool(const PackSwitch& s, std::string& oldPresets, bool& wasEnabled, std::string& why)>;
++	// checks the update against this PC (every path, every base hash, the exe, the caps, the disk) and builds every new file in the stage;
++	// writes pending.txt. Nothing outside the workspace changes
++	bool Stage(const Workspace& ws, const Env& env, const fs::path& update, UpdateSummary& summary, std::string& why,
++		const Progress& progress = nullptr);
++	bool HavePending(const Workspace& ws, std::string* text = nullptr);
++	void DropPending(const Workspace& ws);
++	// swaps the staged files in (journal first; any failure rolls back what was done); the old files go to the backup (the one before is
++	// deleted). Run when no game runs (Cemu's start, the tool)
++	bool Commit(const Workspace& ws, const PackSwitcher& sw, std::string& report);
++	// an interrupted Commit (a journal left behind): rolled back. true when there was one
++	bool Recover(const Workspace& ws, const PackSwitcher& sw, std::string& report);
++	bool HaveBackup(const Workspace& ws, std::string* text = nullptr);
++	// the backup swapped back in (itself journaled: the files it replaces become the backup, so Undo again redoes)
++	bool Undo(const Workspace& ws, const PackSwitcher& sw, std::string& report);
++	void AppendHistory(const Workspace& ws, const std::string& line);
++
++	// ---- the transfer ----
++	// a datagram wire to one other PC (the room connection's CH_SYNC; a test's UDP socket): unreliable, unordered, at most MAX_DATAGRAM
++	class Wire
++	{
++	public:
++		virtual ~Wire() = default;
++		virtual bool Send(const uint8_t* d, size_t n) = 0;
++		virtual bool Recv(Bytes& out) = 0;                 // false: nothing waiting
++	};
++	constexpr size_t CHUNK = 1024, MAX_DATAGRAM = 1100;
++	constexpr uint32_t INDEX_BLOCK = 1u << 20;             // a blob's index: SHA-256 of each MiB
++	Bytes MakeIndex(const fs::path& blob, std::string& why);
++	enum class PeerRole { Host, Guest };
++	// what the guest's side shows (the offer's dialog, the progress, the result)
++	struct OfferView
++	{
++		enum class Stage { None, Asking, Preparing, Offered, NothingToDo, CantBuild, Downloading, Verifying, Staged, Failed, Declined };
++		Stage stage = Stage::None;
++		std::string from;                // the host's name
++		UpdateSummary summary;
++		uint64_t size = 0, have = 0;     // the update's bytes, those received
++		double rateBps = 0;
++		std::string text;                // the host's reason (NothingToDo / CantBuild), the failure, the staged update's words
++		bool paused = false;             // a match runs on either PC
++		uint32_t seq = 0;                // counts up at each change the window should show
++		Sha updateId{};
++	};
++	const char* StageName(OfferView::Stage s);
++	// one connection's sync (host: serves its guest; guest: asks its host). Tick from one thread; the Set* / Accept calls from any
++	class Endpoint
++	{
++	public:
++		struct Options
++		{
++			PeerRole role = PeerRole::Guest;
++			Workspace ws;
++			std::string name;                              // this PC's player name (the host's goes into its offers)
++			uint64_t maxBytesPerSec = 8ull << 20;          // the rate cap (pulling)
++			uint32_t windowMax = 512;
++			std::function<void(const std::string&)> log;
++			// the host: makes the update for a guest's state (on the endpoint's worker thread): the out file, summary, nothing, why
++			std::function<bool(const State&, const fs::path&, UpdateSummary&, bool&, std::string&)> makeUpdate;
++			// the guest: makes its own state (worker thread)
++			std::function<bool(State&, std::string&)> makeState;
++			// the guest: a downloaded, verified update: stage it (worker thread)
++			std::function<bool(const fs::path&, UpdateSummary&, std::string&)> stage;
++		};
++		explicit Endpoint(std::shared_ptr<Wire> wire, Options o);
++		~Endpoint();
++		void Tick(uint64_t nowMs);
++		void SetPaused(bool here);                         // a match runs on this PC: no chunk asked or served
++		// the guest: this PC's files differ from the host's (the room check): ask for an update (once per difference; again when asked)
++		void Ask();
++		void Accept(bool yes);                             // the guest: the offer's answer
++		OfferView View() const;
++		std::string StatsText() const;
++		// tests: stop after this many chunks of a blob (an interrupted transfer: the part file and its bitmap left on disk)
++		void TestStopAfter(uint64_t chunks);
++	private:
++		struct Impl;
++		std::unique_ptr<Impl> m;
++	};
++}
+diff --git a/src/Cafe/Smash4/Smash4ModSyncCli.cpp b/src/Cafe/Smash4/Smash4ModSyncCli.cpp
+new file mode 100644
+index 0000000..e4879bc
+--- /dev/null
++++ b/src/Cafe/Smash4/Smash4ModSyncCli.cpp
+@@ -0,0 +1,219 @@
++// Patch 0241: smash4_modsync, the modpack sync's tool outside Cemu (docs/modpack-sync.md). Run beside Cemu.exe (its smash4_modsync folder
++// holds env.txt, written at each game start: the packs and exe of the modpack), or give --env.
++//   smash4_modsync manifest [--env F]                       this PC's modpack: every file and its hash, the exe
++//   smash4_modsync state OUT.s4state [--env F]              this PC's state (what it has), for a host to make an update for
++//   smash4_modsync export OUT.s4mu --state FRIEND.s4state [--env F] [--name N]
++//                                                           an update for that state (only what differs; deltas for the exe, big files)
++//   smash4_modsync export OUT.s4mu --old-packs DIR --old-exe FILE [--env F] [--name N]
++//                                                           an update for every PC that has the old release (its graphicPacks copy, its
++//                                                           exe): what a host posts for everyone after changing the modpack
++//   smash4_modsync inspect FILE.s4mu                        what an update does (nothing changed)
++//   smash4_modsync import FILE.s4mu [--env F]               checked and staged: applied when Cemu starts next (Cemu not running)
++//   smash4_modsync diff FRIEND.s4state [--env F]            what differs between this PC's modpack and a state's
++// The exe is never sent whole: an update for an exe the delta can't be made against says which exe the friend needs first.
++#include "Cafe/Smash4/Smash4ModSync.h"
++
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <vector>
++
++using namespace Smash4ModSync;
++
++static int Usage()
++{
++	std::printf("smash4_modsync: the Smash 4 modpack's updates outside Cemu (docs/modpack-sync.md)\n"
++		"  manifest [--env F]\n  state OUT.s4state [--env F]\n  export OUT.s4mu --state FRIEND.s4state [--env F] [--name N]\n"
++		"  export OUT.s4mu --old-packs DIR --old-exe FILE [--env F] [--name N]\n  inspect FILE.s4mu\n  import FILE.s4mu [--env F]\n"
++		"  diff FRIEND.s4state [--env F]\n"
++		"--env: Cemu's smash4_modsync/env.txt (written at each game start; default: smash4_modsync/env.txt here)\n");
++	return 2;
++}
++static void Bar(const std::string& what, double f)
++{
++	static int last = -1;
++	const int pct = (int)(f * 100);
++	if (pct != last)
++	{
++		last = pct;
++		std::fprintf(stderr, "\r%s %3d%%", what.c_str(), pct);
++		if (pct >= 100)
++			std::fprintf(stderr, "\n");
++	}
++}
++
++int main(int argc, char** argv)
++{
++	if (argc < 2)
++		return Usage();
++	const std::string cmd = argv[1];
++	std::vector<std::string> pos;
++	std::string envFile = "smash4_modsync/env.txt", stateFile, oldPacks, oldExe, name = "the host";
++	for (int i = 2; i < argc; i++)
++	{
++		const std::string a = argv[i];
++		auto next = [&](std::string& v) {
++			if (i + 1 >= argc)
++				return false;
++			v = argv[++i];
++			return true;
++		};
++		if ((a == "--env" && next(envFile)) || (a == "--state" && next(stateFile)) || (a == "--old-packs" && next(oldPacks)) ||
++			(a == "--old-exe" && next(oldExe)) || (a == "--name" && next(name)))
++			continue;
++		if (a.rfind("--", 0) == 0)
++			return Usage();
++		pos.push_back(a);
++	}
++	std::string why;
++	const fs::path envPath = P8(envFile);
++	const fs::path wsDir = envPath.parent_path().empty() ? fs::path("smash4_modsync") : envPath.parent_path();
++	Workspace ws;
++	ws.dir = wsDir;
++	if (cmd == "inspect")
++	{
++		if (pos.size() != 1)
++			return Usage();
++		UpdateSummary s;
++		Manifest target;
++		if (!ReadUpdateSummary(P8(pos[0]), s, &target, why))
++		{
++			std::printf("not an update: %s\n", why.c_str());
++			return 1;
++		}
++		std::printf("an update from %s: %s\nthe modpack it makes: %s (%llu files of %zu graphic pack(s), the exe %s)\n", s.from.c_str(),
++			s.Text().c_str(), Hex(s.target).substr(0, 16).c_str(), (unsigned long long)target.FileCount(), target.packs.size(),
++			target.haveExe ? Hex(target.exeSha).substr(0, 8).c_str() : "-");
++		if (s.exe)
++			std::printf("it needs the exe %s to apply its exe delta to\n", Hex(s.baseExe).substr(0, 8).c_str());
++		return 0;
++	}
++	Env env;
++	if (!Env::Parse(ReadText(envPath), env, why))
++	{
++		std::printf("can't read %s (%s): start Smash 4 in Cemu once (it writes it), or give --env\n", envFile.c_str(), why.c_str());
++		return 1;
++	}
++	HashCache hc(wsDir / "hashes.txt");
++	Manifest m;
++	if (cmd != "import")
++	{
++		if (!BuildManifest(env, m, why, &hc, Bar))
++		{
++			std::printf("this PC's modpack can't be read: %s\n", why.c_str());
++			return 1;
++		}
++		hc.Save();
++	}
++	if (cmd == "manifest")
++	{
++		std::printf("%s", m.Text().c_str());
++		std::printf("# digest %s: %llu files, %s\n", Hex(m.Digest()).c_str(), (unsigned long long)m.FileCount(), Bytes2(m.ByteCount()).c_str());
++		return 0;
++	}
++	if (cmd == "state")
++	{
++		if (pos.size() != 1)
++			return Usage();
++		State st;
++		if (!MakeState(env, m, name == "the host" ? std::string() : name, false, st, why, Bar))
++		{
++			std::printf("%s\n", why.c_str());
++			return 1;
++		}
++		const Bytes b = st.Encode();
++		if (!WriteAllAtomic(P8(pos[0]), b.data(), b.size(), why))
++		{
++			std::printf("%s\n", why.c_str());
++			return 1;
++		}
++		std::printf("this PC's state written (%s): send it to the host\n", Bytes2(b.size()).c_str());
++		return 0;
++	}
++	if (cmd == "diff")
++	{
++		if (pos.size() != 1)
++			return Usage();
++		Bytes b;
++		State st;
++		if (!ReadAll(P8(pos[0]), b, 256u << 20, why) || !State::Decode(b, st, why))
++		{
++			std::printf("not a state: %s\n", why.c_str());
++			return 1;
++		}
++		const Diff d = Compare(st.m, m);
++		std::printf("%s\n", d.Empty() ? "the same modpack" : ("to make it this PC's: " + d.Text(40)).c_str());
++		return 0;
++	}
++	if (cmd == "export")
++	{
++		if (pos.size() != 1 || (stateFile.empty() == (oldPacks.empty() || oldExe.empty())))
++			return Usage();
++		MakeOptions o;
++		o.from = name;
++		State st;
++		Env oldEnv;
++		Manifest oldM;
++		if (!stateFile.empty())
++		{
++			Bytes b;
++			if (!ReadAll(P8(stateFile), b, 256u << 20, why) || !State::Decode(b, st, why))
++			{
++				std::printf("not a state: %s\n", why.c_str());
++				return 1;
++			}
++			o.state = &st;
++		}
++		else
++		{
++			oldEnv = env;
++			oldEnv.packsRoot = P8(oldPacks);
++			for (auto* list : { &oldEnv.packs, &oldEnv.installed })
++				for (PackSource& p : *list)
++					p.dir = oldEnv.packsRoot / P8(p.folder);
++			// a pack the old release doesn't have: left out of the base (the update makes it new)
++			std::vector<PackSource> keep;
++			std::error_code ec;
++			for (const PackSource& p : oldEnv.packs)
++				if (fs::is_directory(p.dir, ec))
++					keep.push_back(p);
++			oldEnv.packs = keep;
++			oldEnv.exePath = P8(oldExe);
++			if (!BuildManifest(oldEnv, oldM, why, &hc, Bar))
++			{
++				std::printf("the old release can't be read: %s\n", why.c_str());
++				return 1;
++			}
++			o.oldEnv = &oldEnv;
++			o.oldManifest = &oldM;
++		}
++		UpdateSummary s;
++		bool nothing = false;
++		if (!MakeUpdate(env, m, o, P8(pos[0]), s, nothing, why, Bar))
++		{
++			std::printf("no update: %s\n", why.c_str());
++			return 1;
++		}
++		if (nothing)
++		{
++			std::printf("nothing differs: no update written\n");
++			return 0;
++		}
++		std::printf("the update written: %s\n", s.Text().c_str());
++		return 0;
++	}
++	if (cmd == "import")
++	{
++		if (pos.size() != 1)
++			return Usage();
++		UpdateSummary s;
++		if (!Stage(ws, env, P8(pos[0]), s, why, Bar))
++		{
++			std::printf("not staged: %s\n", why.c_str());
++			return 1;
++		}
++		std::printf("staged (%s): Cemu applies it when it starts next\n", s.Text().c_str());
++		return 0;
++	}
++	return Usage();
++}

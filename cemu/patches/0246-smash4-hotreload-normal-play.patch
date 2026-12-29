@@ -1,0 +1,541 @@
+diff --git a/src/Cafe/HW/Latte/Core/LatteOverlay.cpp b/src/Cafe/HW/Latte/Core/LatteOverlay.cpp
+index 8fdc8f3..ff459eb 100644
+--- a/src/Cafe/HW/Latte/Core/LatteOverlay.cpp
++++ b/src/Cafe/HW/Latte/Core/LatteOverlay.cpp
+@@ -54,6 +54,12 @@ void LatteOverlay_pushNotification(const std::string& text, sint32 duration)
+ 	g_notifications.emplace_back(text, duration);
+ }
+ 
++// patch 0246: (Smash 4's hot reload, its log) whether a pushed notification can show at all
++bool LatteOverlay_notificationsDrawn()
++{
++	return GetConfig().notification.position != ScreenPosition::kDisabled;
++}
++
+ struct OverlayList
+ {
+ 	std::wstring text;
+diff --git a/src/Cafe/HW/Latte/Core/LatteOverlay.h b/src/Cafe/HW/Latte/Core/LatteOverlay.h
+index 824c68b..9e4c4e0 100644
+--- a/src/Cafe/HW/Latte/Core/LatteOverlay.h
++++ b/src/Cafe/HW/Latte/Core/LatteOverlay.h
+@@ -4,4 +4,5 @@ void LatteOverlay_init();
+ void LatteOverlay_render(bool pad_view);
+ void LatteOverlay_updateStats(double fps, sint32 drawcalls, sint32 fastDrawcalls);
+ 
+-void LatteOverlay_pushNotification(const std::string& text, sint32 duration);
+\ No newline at end of file
++void LatteOverlay_pushNotification(const std::string& text, sint32 duration);
++bool LatteOverlay_notificationsDrawn();   // patch 0246: false when Cemu's notifications' position is Disabled (nothing pushed is drawn)
+\ No newline at end of file
+diff --git a/src/Cafe/Smash4/Smash4HotReload.cpp b/src/Cafe/Smash4/Smash4HotReload.cpp
+index a6afeb0..8601391 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.cpp
++++ b/src/Cafe/Smash4/Smash4HotReload.cpp
+@@ -2185,3 +2185,171 @@ namespace Smash4HotReload
+ 		return true;
+ 	}
+ }
++
++// ================================================================ patch 0246: the hot reload folders
++namespace Smash4HotReload
++{
++	bool SameFolder(const fs::path& a, const fs::path& b)
++	{
++		if (a.empty() || b.empty())
++			return false;
++		std::error_code ec;
++		if (fs::exists(a, ec) && fs::exists(b, ec))
++		{
++			const bool eq = fs::equivalent(a, b, ec);
++			if (!ec)
++				return eq;
++		}
++		auto norm = [](const fs::path& p) {
++			std::error_code e;
++			fs::path q = fs::weakly_canonical(p, e);
++			if (e)
++				q = p;
++			const auto u8 = q.lexically_normal().generic_u8string();
++			std::string s((const char*)u8.data(), u8.size());
++			while (s.size() > 1 && s.back() == '/')
++				s.pop_back();
++#ifdef _WIN32
++			for (char& c : s)
++				c = (char)tolower((unsigned char)c);
++#endif
++			return s;
++		};
++		return norm(a) == norm(b);
++	}
++
++	size_t CountDropFiles(const fs::path& dir, size_t cap)
++	{
++		std::error_code ec;
++		if (!fs::is_directory(dir, ec))
++			return 0;
++		size_t n = 0;
++		fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
++		for (; !ec && it != end && n < cap; it.increment(ec))
++		{
++			std::error_code e2;
++			if (!it->is_regular_file(e2))
++				continue;
++			const auto u8 = it->path().lexically_relative(dir).generic_u8string();
++			const std::string rel((const char*)u8.data(), u8.size());
++			if (!DropPathOf(rel).empty())
++				n++;
++		}
++		return n;
++	}
++
++	std::string UserFolderWords(const fs::path& userDir, const fs::path& exeDir)
++	{
++		if (!exeDir.empty() && SameFolder(userDir, exeDir / "portable"))
++			return "the portable folder beside Cemu.exe";
++		if (!exeDir.empty() && SameFolder(userDir, exeDir))
++			return "Cemu.exe's folder (Cemu's user folder: a settings.xml is there)";
++#ifdef _WIN32
++		return "%APPDATA%\\Cemu";
++#else
++		return "Cemu's user folder";
++#endif
++	}
++
++	std::vector<DropFolder> DropFolders(const fs::path& setting, const fs::path& userDir, const fs::path& exeDir)
++	{
++		std::vector<DropFolder> out;
++		std::error_code ec;
++		const std::string user = "smash4_hotreload in " + UserFolderWords(userDir, exeDir);
++		const fs::path userDrop = userDir / "smash4_hotreload";
++		const fs::path exeDrop = exeDir.empty() ? fs::path() : exeDir / "smash4_hotreload";
++		if (!setting.empty())
++		{
++			DropFolder f;
++			f.dir = setting;
++			while (!f.dir.has_filename() && f.dir.has_parent_path() && f.dir.parent_path() != f.dir)
++				f.dir = f.dir.parent_path();           // "D:/drop/" -> "D:/drop" (ListRoots counts the folder's own path's length)
++			const auto u8leaf = f.dir.filename().generic_u8string();
++			const std::string leaf((const char*)u8leaf.data(), u8leaf.size());
++			f.name = "CEMU_SMASH4_HOTRELOAD_DIR's folder (" + leaf + ")";
++			f.why = "CEMU_SMASH4_HOTRELOAD_DIR is set: only this folder is read";
++			f.priority = DROP_PRIORITY;
++			f.used = true;
++			out.push_back(f);
++			for (const auto& [d, n] : { std::pair<fs::path, std::string>{ userDrop, user }, { exeDrop, "smash4_hotreload beside Cemu.exe" } })
++			{
++				if (d.empty() || SameFolder(d, out[0].dir) || (out.size() > 1 && SameFolder(d, out[1].dir)))
++					continue;
++				DropFolder o;
++				o.dir = d;
++				o.name = n;
++				o.why = "not read: CEMU_SMASH4_HOTRELOAD_DIR is set";
++				out.push_back(o);
++			}
++		}
++		else
++		{
++			DropFolder f;
++			f.dir = userDrop;
++			f.name = user;
++			f.why = "Cemu's user folder (where its graphicPacks and settings.xml are)";
++			f.priority = DROP_PRIORITY;
++			f.used = true;
++			out.push_back(f);
++			if (!exeDrop.empty() && !SameFolder(exeDrop, userDrop))
++			{
++				DropFolder e;
++				e.dir = exeDrop;
++				e.name = "smash4_hotreload beside Cemu.exe";
++				e.priority = DROP_PRIORITY - 1;
++				e.used = fs::is_directory(exeDrop, ec);
++				e.why = e.used ? "read too (where the docs said before 0246); a file in both: the user folder's" : "not there";
++				out.push_back(e);
++			}
++		}
++		for (DropFolder& f : out)
++		{
++			f.exists = fs::is_directory(f.dir, ec);
++			f.files = f.exists ? CountDropFiles(f.dir) : 0;
++		}
++		return out;
++	}
++
++	std::vector<Root> DropRoots(const std::vector<DropFolder>& folders)
++	{
++		std::vector<Root> r;
++		for (const DropFolder& f : folders)
++			if (f.used)
++			{
++				Root x;
++				x.dir = f.dir;
++				x.drop = true;
++				x.redirect = true;
++				x.priority = f.priority;
++				x.label = r.empty() ? "hot reload folder" : "hot reload folder (" + f.name + ")";
++				r.push_back(x);
++			}
++		return r;
++	}
++
++	std::string DropRule(const std::vector<DropFolder>& folders)
++	{
++		std::string t;
++		for (const DropFolder& f : folders)
++			t += (t.empty() ? "" : "; ") + f.name + ": " + (f.used ? "used" : "not used") + " (" + f.why + "), " +
++				(f.exists ? std::to_string(f.files) + " file(s)" : std::string("no such folder"));
++		return t;
++	}
++
++	std::string DropHint(const std::vector<DropFolder>& folders)
++	{
++		if (folders.empty() || folders[0].files)
++			return std::string();
++		for (size_t k = 1; k < folders.size(); k++)
++		{
++			const DropFolder& o = folders[k];
++			if (!o.files)
++				continue;
++			if (o.used)
++				return std::to_string(o.files) + " file(s) read from " + o.name + "; the hot reload folder is " + folders[0].name + ": move them there";
++			return "the hot reload folder (" + folders[0].name + ") is empty, but " + o.name + " has " + std::to_string(o.files) +
++				" file(s): put them in " + folders[0].name;
++		}
++		return std::string();
++	}
++}
+diff --git a/src/Cafe/Smash4/Smash4HotReload.h b/src/Cafe/Smash4/Smash4HotReload.h
+index 3009811..53802f2 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.h
++++ b/src/Cafe/Smash4/Smash4HotReload.h
+@@ -5,6 +5,8 @@
+ // steps (a resource node's data and sizes, the ACMD swap in the fighter and weapon holders, the game's own table refresh) over a Guest
+ // interface, so the tests can run them on fake memory. The probe's side (Smash4HotReload.inl, patch 0244) implements Guest on Cemu's
+ // memory and PPCCoreCallback and places the two hooks.
++// Patch 0246: the gate on what runs (normal play), both hot reload folders (DropFolders); the tests check SMASH4_HOTRELOAD_0246.
++#define SMASH4_HOTRELOAD_0246 1
+ #include <cstdint>
+ #include <filesystem>
+ #include <functional>
+@@ -338,4 +340,33 @@ namespace Smash4HotReload
+ 	};
+ 	bool BuildBootOverlay(const BootInput& in, BootOverlay& out, std::string& why);
+ 	std::string RegionOfTable(const std::string& name);   // "resource(us_en)" -> "(us_en)"
++
++	// ---- patch 0246: the hot reload folders ----
++	// Cemu's user folder (GetUserDataPath: %APPDATA%\Cemu, or Cemu.exe's portable folder, or Cemu.exe's folder when settings.xml is there)
++	// is where the hot reload folder lives; a smash4_hotreload beside Cemu.exe (where the docs said to put it before 0246) is read too.
++	// CEMU_SMASH4_HOTRELOAD_DIR set: that folder only. Both: one tree (the user folder's file wins a clash: the first folder's priority)
++	struct DropFolder
++	{
++		fs::path dir;
++		std::string name;            // for the logs and the screen: where it is in words, never a user's path
++		std::string why;             // why it is (or isn't) used
++		int priority = 0;            // its Root's (the first folder highest)
++		bool used = false;           // read (else only looked at: its files named in a hint)
++		bool exists = false;
++		size_t files = 0;            // the files the game could take (DropPathOf's), counted
++	};
++	constexpr int DROP_PRIORITY = 0x7FFFFFFF;
++	// setting: CEMU_SMASH4_HOTRELOAD_DIR (empty: not set); userDir: Cemu's user folder; exeDir: Cemu.exe's folder ("" not known). Every folder
++	// looked at, the used ones first (their order is their priority); each counted (CountDropFiles)
++	std::vector<DropFolder> DropFolders(const fs::path& setting, const fs::path& userDir, const fs::path& exeDir);
++	size_t CountDropFiles(const fs::path& dir, size_t cap = 100000);
++	bool SameFolder(const fs::path& a, const fs::path& b);
++	// Cemu's user folder in words: "%APPDATA%\Cemu", "the portable folder beside Cemu.exe", "Cemu.exe's folder (settings.xml is there)"
++	std::string UserFolderWords(const fs::path& userDir, const fs::path& exeDir);
++	// the used folders as watcher roots (drop, redirect, their priorities)
++	std::vector<Root> DropRoots(const std::vector<DropFolder>& folders);
++	// the rule as one log line: each folder looked at, used or not and why, its files
++	std::string DropRule(const std::vector<DropFolder>& folders);
++	// the on-screen hint when the main folder is empty but another looked-at one has files ("" none)
++	std::string DropHint(const std::vector<DropFolder>& folders);
+ }
+diff --git a/src/Cafe/Smash4/Smash4HotReload.inl b/src/Cafe/Smash4/Smash4HotReload.inl
+index d6f2dff..cb2fd9e 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.inl
++++ b/src/Cafe/Smash4/Smash4HotReload.inl
+@@ -15,6 +15,14 @@
+ // smash4_hotreload_work (so a file deleted or rewritten while the game runs never changes what a read gets); while it runs the watcher takes
+ // the folder too (MergeDrop), each file's node and its redirect switched together at a safe point. Off under netplay; a non-empty folder
+ // makes the room check refuse this PC (HrDirty) and 0242's sync not ask the host.
++// patch 0246: (the user: "hotreload doesn't seem to work": an empty smash4_hotreload.log) the gate is what runs, not the settings: normal
++// play's preset (0215) sets up the With Friends room's rollback netplay for the whole run (s_rbMode RB_NET, s_frOn), which 0244 / 0245 took
++// for "netplay set" at the install (nothing placed, the folder not used; said in the probe log only) and at each safe point (s_rbMode,
++// RbNetOn, RmmNet and s_npAtRoom all true for the whole run). Now: off for the run only for a bat's / the file's CEMU_SMASH4_NET /
++// CEMU_SMASH4_RB (or a rollback mode that isn't normal play's room netplay); each safe point refuses while a netplay match, a room match or
++// a With Friends room is under way. Every reason it is off goes to smash4_hotreload.log and on screen once ("Hot reload off: ...").
++// The folders: smash4_hotreload in Cemu's user folder and, when there, smash4_hotreload beside Cemu.exe (one tree; the user folder's file
++// wins), the rule and each folder's file count in the log, a hint on screen when the folder is empty but the other place has files.
+ 
+ namespace HR = Smash4HotReload;
+ 
+@@ -73,7 +81,11 @@ static uint32 s_hrApplied = 0;
+ // 0245: the hot reload folder
+ static bool s_hrDropOn = true;                    // CEMU_SMASH4_HOTRELOAD_DROP (off: neither the boot overlay nor the watching)
+ static bool s_hrDropAllowed = false;              // ... and no netplay / rollback set for this run
+-static fs::path s_hrDropDir;                      // CEMU_SMASH4_HOTRELOAD_DIR
++static fs::path s_hrDropDir;                      // CEMU_SMASH4_HOTRELOAD_DIR (0246: the main folder: the first of s_hrDropRoots)
++static std::vector<HR::DropFolder> s_hrDropFolders;    // 0246: every folder looked at (HR::DropFolders)
++static std::vector<HR::Root> s_hrDropRoots;            // 0246: the folders read (the main one first: its files win)
++static std::string s_hrOffShown;                       // 0246: the "Hot reload off" reason last put on screen (once each)
++static std::string s_hrWaitShown;                      // 0246: the watcher's last "waiting" reason on screen
+ static std::atomic<uint32> s_hrDropBootFiles{ 0 };     // files the boot overlay gave the game (the room check)
+ struct HrDropCopy
+ {
+@@ -108,22 +120,83 @@ static void HrOsd(const std::string& t, uint32 ms = 9000)
+ 	HrLog("on screen: " + t);
+ 	RbOsd("Hot reload: " + t, ms, false);
+ }
++// 0246: why hot reload (or its folder) is off: in smash4_hotreload.log and the probe log, and on screen once
++static void HrOff(const std::string& why)
++{
++	HrLog("0246: OFF: " + why);
++	if (s_hrOffShown == why)
++		return;
++	s_hrOffShown = why;
++	const std::string t = "Hot reload off: " + HR::Scrub(why);
++	HrLog("on screen: " + t);
++	RbOsd(t, 15000, false);
++}
++// 0246: smash4_hotreload.log opened (emptied) for this run
++static void HrOpenLog()
++{
++	std::unique_lock _l(LogMutex());
++	s_hrLog.close();
++	s_hrLog.open(ActiveSettings::GetUserDataPath("smash4_hotreload.log"), std::ios::out | std::ios::trunc);
++}
++// 0246: where a setting came from (Setting's layers)
++static const char* HrSettingFrom(const char* name)
++{
++	if (const char* e = std::getenv(name); e && *e)
++		return "the environment (a bat)";
++	if (s_settings.count(name))
++		return "smash4_rollback.ini";
++	return "the settings preset";
++}
++// 0246: (the install) netplay / rollback set for the whole run by a bat or smash4_rollback.ini: hot reload off; normal play's With Friends
++// room netplay (0215's preset, the role decided in the game: s_frOn) isn't: the safe points refuse while a room or its match is under way
++static bool HrNetplaySetForRun(std::string& why)
++{
++	why.clear();
++	for (const char* n : { "CEMU_SMASH4_NET", "CEMU_SMASH4_RB" })
++		if (const char* v = Setting(n); v && *v && !RbSettingIsOff(v))
++		{
++			why = fmt::format("{}={} is set in {} (netplay / rollback for this whole run); remove it there for hot reload", n, v, HrSettingFrom(n));
++			return true;
++		}
++	if (s_rbMode != RB_OFF && !(s_rbMode == RB_NET && s_frOn.load()))
++	{
++		const char* role = Setting("CEMU_SMASH4_NET_FRIENDS_ROLE");
++		why = role && *role ? fmt::format("CEMU_SMASH4_NET_FRIENDS_ROLE={} is set in {} (a room run's netplay for this whole run); remove it "
++			"there for hot reload", role, HrSettingFrom("CEMU_SMASH4_NET_FRIENDS_ROLE")) : std::string("a rollback / netplay mode is on for this "
++			"whole run (a bat's settings)");
++		return true;
++	}
++	return false;
++}
+ 
+ // on: a safe point may apply (local play only); why: the reason it may not
+ static bool HrAllowedNow(std::string& why)
+ {
+ 	why.clear();
++	// 0246: what runs now, not the settings (normal play's preset sets up the room's netplay for the whole run: s_rbMode RB_NET, s_frOn,
++	// RmmNet and s_npAtRoom are true all run, also in Training)
++	const bool roomNet = s_rbMode == RB_NET && s_frOn.load();
+ 	if (s_hrMode == HR_OFF || !s_hrPlaced)
+ 		why = "off";
+-	else if (s_rbMode != RB_OFF)
++	else if (s_rbMode != RB_OFF && !roomNet)
+ 		why = "a rollback mode is on (CEMU_SMASH4_RB / CEMU_SMASH4_NET)";
+-	else if (RbNetOn() || RmmNet() || s_rbSession)
++	else if (s_rbSession || s_session)
+ 		why = "a netplay session";
++	else if (s_rmmMark.load())
++		why = "a room match";
+ 	else
+ 	{
+-		std::unique_lock _l(s_npRoomMu);
+-		if (s_npInRoom || s_npAtRoom.load())
+-			why = "in a room";
++		{
++			std::unique_lock _l(s_npRoomMu);
++			if (s_npInRoom)
++				why = "in a room";
++		}
++		if (why.empty())
++		{
++			std::unique_lock _l(s_fp7Mu);
++			if (s_fp7MyState != 0)
++				why = "in a room";
++		}
+ 	}
+ 	return why.empty();
+ }
+@@ -528,6 +601,16 @@ static void HrThreadMain()
+ 		if (HrAllowedNow(gate))
+ 			HrOsd(plan.fatal ? "can't load the changes: " + plan.fatalWhy : plan.Line() + (s_hrMode == HR_LOG ? " (logged only)" :
+ 				": reset the training (or start a match) to load them"), 8000);
++		else
++		{
++			// 0246: said, not silent: the plan waits until it's over (each safe point checks again)
++			HrLogF("0246: batch {}: not loaded now: {} (kept: the first training reset or match after it loads it)", s_hrPlanId + 1, gate);
++			if (s_hrWaitShown != gate)
++			{
++				s_hrWaitShown = gate;
++				HrOsd(fmt::format("{} seen, not loaded while {} (after it: a training reset or a match loads them)", plan.Line(), gate), 9000);
++			}
++		}
+ 		s_hrPlan = std::move(plan);
+ 		s_hrPlanReady = true;
+ 		s_hrPlanId++;
+@@ -959,35 +1042,50 @@ static void HrInstall()
+ 		s_hrPollMs = (std::max)(100u, (std::min)(v, 10000u));
+ 	if (ParseEnv("CEMU_SMASH4_HOTRELOAD_SETTLE_MS", v))
+ 		s_hrSettleMs = (std::max)(200u, (std::min)(v, 30000u));
++	// 0246: smash4_hotreload.log every run (its first lines say whether hot reload and its folder are on, and why not)
++	HrOpenLog();
++	s_hrOffShown.clear();
++	s_hrWaitShown.clear();
++	HrLogF("0246: the install: {}; the settings file {}", PresetOn() ? "the settings preset on (normal play)" :
++		"the settings preset off (a bat's run, or CEMU_SMASH4_PRESET / CEMU_SMASH4_FRIENDS off)", s_settingsFile.empty() ? std::string("none") :
++		std::string("smash4_rollback.ini"));
++	if (!LatteOverlay_notificationsDrawn())
++		HrLog("0246: Cemu's notifications are off (Options > General settings > Overlay: Notifications position Disabled): no on-screen line "
++			"of hot reload's shows, only this log");
+ 	// 0245: the hot reload folder (its boot overlay works with hot reload off too: a testing overlay; never with netplay set)
+ 	const char* dd = Setting("CEMU_SMASH4_HOTRELOAD_DIR");
+-	s_hrDropDir = dd && *dd ? _utf8ToPath(dd) : ActiveSettings::GetUserDataPath("smash4_hotreload");
++	const fs::path exe = ActiveSettings::GetExecutablePath();
++	s_hrDropFolders = HR::DropFolders(dd && *dd ? _utf8ToPath(dd) : fs::path(), ActiveSettings::GetUserDataPath(), exe.empty() ?
++		fs::path() : exe.parent_path());
++	s_hrDropRoots = HR::DropRoots(s_hrDropFolders);
++	s_hrDropDir = s_hrDropRoots.empty() ? ActiveSettings::GetUserDataPath("smash4_hotreload") : s_hrDropRoots[0].dir;
+ 	const char* dp = Setting("CEMU_SMASH4_HOTRELOAD_DROP");
+ 	s_hrDropOn = !(dp && (IEq(dp, "off") || !strcmp(dp, "0")));
+-	const char* net = Setting("CEMU_SMASH4_NET");
+-	const char* rb = Setting("CEMU_SMASH4_RB");
+-	const bool netSet = (net && *net && !RbSettingIsOff(net)) || (rb && *rb && !RbSettingIsOff(rb)) || s_rbMode != RB_OFF;
++	std::string netWhy;
++	const bool netSet = HrNetplaySetForRun(netWhy);
+ 	s_hrDropAllowed = s_hrDropOn && !netSet;
+-	if (s_hrDropAllowed || s_hrMode != HR_OFF)
+-	{
+-		std::unique_lock _l(LogMutex());
+-		s_hrLog.close();
+-		s_hrLog.open(ActiveSettings::GetUserDataPath("smash4_hotreload.log"), std::ios::out | std::ios::trunc);
+-	}
+-	if (s_hrDropOn && netSet)
+-		Log("[hr] 0245: the hot reload folder not used: netplay / rollback is set for this run");
+-	else if (s_hrDropAllowed)
++	HrLogF("0246: the hot reload folders: {}", HR::DropRule(s_hrDropFolders));
++	if (!s_hrDropOn)
++		HrLogF("0246: the hot reload folder off: CEMU_SMASH4_HOTRELOAD_DROP={} in {}", dp, HrSettingFrom("CEMU_SMASH4_HOTRELOAD_DROP"));
++	else if (netSet)
++		HrLogF("0245: the hot reload folder not used: {}", netWhy);
++	else
+ 		HrLogF("0245: the hot reload folder: {} (CEMU_SMASH4_HOTRELOAD_DIR; CEMU_SMASH4_HOTRELOAD_DROP=off turns it off): given to the game "
+-			"at the start{}", _pathToUtf8(s_hrDropDir.filename()), s_hrMode == HR_OFF ? " only (hot reload off: not watched)" : ", then watched");
++			"at the start{}", s_hrDropFolders.empty() ? std::string("?") : s_hrDropFolders[0].name, s_hrMode == HR_OFF ?
++			" only (hot reload off: not watched)" : ", then watched");
+ 	if (s_hrMode == HR_OFF)
+ 	{
+ 		Log("[hr] 0244: hot reload off (CEMU_SMASH4_HOTRELOAD=off)");
++		HrOff(fmt::format("CEMU_SMASH4_HOTRELOAD={} in {}{}", m ? m : "off", HrSettingFrom("CEMU_SMASH4_HOTRELOAD"), s_hrDropAllowed ?
++			std::string(" (the hot reload folder is still given to the game at the start, not watched)") : s_hrDropOn && netSet ?
++			"; the hot reload folder not used either: " + netWhy : std::string()));
+ 		return;
+ 	}
+ 	if (netSet)
+ 	{
+ 		s_hrMode = HR_OFF;
+ 		Log("[hr] 0244: hot reload off: netplay / rollback is set for this run (CEMU_SMASH4_NET / CEMU_SMASH4_RB): its hooks not placed");
++		HrOff(netWhy);
+ 		return;
+ 	}
+ 	std::string bad;
+@@ -995,13 +1093,21 @@ static void HrInstall()
+ 	{
+ 		s_hrMode = HR_OFF;
+ 		Log("[hr] 0244: hot reload NOT placed (this exe's code isn't the one read: {})", bad.empty() ? std::string("the mutex calls") : bad);
++		HrOff(fmt::format("this exe's code isn't the one hot reload reads ({}): its hooks not placed{}", bad.empty() ? std::string("the "
++			"mutex calls") : bad, s_hrDropAllowed ? " (the hot reload folder is still given to the game at the start)" : ""));
+ 		return;
+ 	}
+ 	if (!HookExact(HR_RESET, HR_RESET_WORD, "hrReset", "the training reset (0244 R)"))
++	{
++		s_hrMode = HR_OFF;
++		HrOff("its training reset hook couldn't be placed (the probe log's \"[det] no hook\" line)");
+ 		return;
++	}
+ 	if (!HookExact(HR_SETUP, HR_SETUP_WORD, "hrSetup", "a battle's set-up (0244 M)"))
+ 	{
+ 		memory_writeU32(HR_RESET, HR_RESET_WORD);
++		s_hrMode = HR_OFF;
++		HrOff("its battle set-up hook couldn't be placed (the probe log's \"[det] no hook\" line)");
+ 		return;
+ 	}
+ 	s_hrPlaced = true;
+@@ -1025,26 +1131,34 @@ static void HrBootOverlay(const std::vector<HR::Root>& roots)
+ 	fs::remove_all(work / "refresh", ec);
+ 	s_hrDropBootFiles = 0;
+ 	if (!s_hrDropAllowed)
++	{
++		HrLog("0246: the boot overlay: the hot reload folder not used this run (above): nothing given to the game");
+ 		return;
++	}
++	// 0246: the folders counted again (the title's start, not Cemu's), the rule logged, a hint when the folder is empty and the other place isn't
++	for (HR::DropFolder& f : s_hrDropFolders)
++	{
++		f.exists = fs::is_directory(f.dir, ec);
++		f.files = f.exists ? HR::CountDropFiles(f.dir) : 0;
++	}
++	HrLogF("0246: the boot overlay: the hot reload folders: {}", HR::DropRule(s_hrDropFolders));
++	if (const std::string hint = HR::DropHint(s_hrDropFolders); !hint.empty())
++		HrOsd(hint, 15000);
+ 	if (!fs::is_directory(s_hrDropDir, ec))
+ 	{
+ 		fs::create_directories(s_hrDropDir, ec);        // (made for the user to drop files in)
+-		HrLogF("0245: the hot reload folder {} made (empty)", _pathToUtf8(s_hrDropDir.filename()));
+-		return;
++		HrLogF("0245: the hot reload folder {} made (empty)", s_hrDropFolders.empty() ? std::string("?") : s_hrDropFolders[0].name);
+ 	}
+-	HR::Root dr;
+-	dr.dir = s_hrDropDir;
+-	dr.drop = true;
+-	dr.priority = 0x7FFFFFFF;
+-	dr.redirect = true;
+-	dr.label = "hot reload folder";
+ 	HR::Listing dl, ml;
+ 	std::string why;
+-	if (!HR::ListRoots({ dr }, dl, why) || dl.empty())
++	if (!HR::ListRoots(s_hrDropRoots, dl, why) || dl.empty())
+ 	{
+-		HrLogF("0245: the hot reload folder: {}", why.empty() ? std::string("empty: nothing given to the game") : why);
++		HrLogF("0245: the hot reload folder: {}", why.empty() ? std::string("empty at the game's start: nothing given to the game") + (s_hrMode ==
++			HR_OFF ? std::string(" (hot reload off: files put there later wait for a restart)") : std::string(" (files put there while it runs "
++			"are taken at the next training reset or match)")) : why);
+ 		return;
+ 	}
++	HrLogF("0246: the boot overlay: {} file(s) the game could take in the hot reload folder(s)", dl.size());
+ 	if (!HR::ListRoots(roots, ml, why))
+ 	{
+ 		HrLogF("0245: the modpack's folders can't be listed ({}): the hot reload folder NOT given to the game", why);
+@@ -1175,15 +1289,8 @@ void OnHotReloadRoots(const std::vector<HotReloadRoot>& roots)
+ 			s_hrRoots.push_back(x);
+ 		}
+ 		if (s_hrDropAllowed)
+-		{
+-			HR::Root d;                               // 0245: the hot reload folder (above every pack)
+-			d.dir = s_hrDropDir;
+-			d.drop = true;
+-			d.priority = 0x7FFFFFFF;
+-			d.redirect = true;
+-			d.label = "hot reload folder";
+-			s_hrRoots.push_back(d);
+-		}
++			for (const HR::Root& d : s_hrDropRoots)       // 0245: the hot reload folder (above every pack); 0246: and the one beside Cemu.exe
++				s_hrRoots.push_back(d);
+ 		s_hrRootsSet = true;
+ 	}
+ 	HrMaybeStart();

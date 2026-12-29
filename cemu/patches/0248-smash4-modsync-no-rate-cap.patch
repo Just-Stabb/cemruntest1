@@ -1,0 +1,76 @@
+diff --git a/src/Cafe/Smash4/Smash4ModSync.cpp b/src/Cafe/Smash4/Smash4ModSync.cpp
+index 1f7af5a..a696424 100644
+--- a/src/Cafe/Smash4/Smash4ModSync.cpp
++++ b/src/Cafe/Smash4/Smash4ModSync.cpp
+@@ -4576,9 +4576,17 @@ namespace Smash4ModSync
+ 		m->now = nowMs ? nowMs : NowMsSteady();
+ 		const uint64_t dt = m->lastTick ? m->now - m->lastTick : 0;
+ 		m->lastTick = m->now;
+-		m->budget = (std::min)((double)m->o.maxBytesPerSec / 4, m->budget + (double)m->o.maxBytesPerSec * (double)dt / 1000.0);
+-		if (m->budget < CHUNK && dt == 0 && m->budget == 0)
+-			m->budget = CHUNK * 8;
++		if (m->o.maxBytesPerSec == 0)
++		{
++			// 0248: no cap: a whole window's asks each tick (the window, not the budget, bounds what is in flight)
++			m->budget = (double)CHUNK * (double)(std::max)(m->o.windowMax, 8u) * 2;
++		}
++		else
++		{
++			m->budget = (std::min)((double)m->o.maxBytesPerSec / 4, m->budget + (double)m->o.maxBytesPerSec * (double)dt / 1000.0);
++			if (m->budget < CHUNK && dt == 0 && m->budget == 0)
++				m->budget = CHUNK * 8;
++		}
+ 		Bytes msg;
+ 		for (int k = 0; k < 4096 && m->wire->Recv(msg); k++)
+ 			m->OnMsg(msg);
+diff --git a/src/Cafe/Smash4/Smash4ModSync.h b/src/Cafe/Smash4/Smash4ModSync.h
+index d3b27d1..02ff4fb 100644
+--- a/src/Cafe/Smash4/Smash4ModSync.h
++++ b/src/Cafe/Smash4/Smash4ModSync.h
+@@ -391,7 +391,10 @@ namespace Smash4ModSync
+ 			PeerRole role = PeerRole::Guest;
+ 			Workspace ws;
+ 			std::string name;                              // this PC's player name (the host's goes into its offers)
+-			uint64_t maxBytesPerSec = 8ull << 20;          // the rate cap (pulling)
++			// the rate cap (pulling), bytes a second. Patch 0248: 0 (the default) is no cap: the pull's window (AIMD: grows while chunks
++			// come, halves on a timeout) finds the connection's speed, at most windowMax chunks in flight (windowMax KiB: the memory and the
++			// burst an uncapped pull can queue)
++			uint64_t maxBytesPerSec = 0;
+ 			uint32_t windowMax = 512;
+ 			std::function<void(const std::string&)> log;
+ 			// the host: makes the update for a guest's state (on the endpoint's worker thread): the out file, summary, nothing, why
+diff --git a/src/Cafe/Smash4/Smash4ModSync.inl b/src/Cafe/Smash4/Smash4ModSync.inl
+index 62dc438..c0eef6e 100644
+--- a/src/Cafe/Smash4/Smash4ModSync.inl
++++ b/src/Cafe/Smash4/Smash4ModSync.inl
+@@ -81,10 +81,12 @@ static Smash4ModSync::Endpoint::Options MsOptions(bool host)
+ 	o.role = host ? PeerRole::Host : PeerRole::Guest;
+ 	o.ws = Smash4ModSyncCemu::Ws();
+ 	o.name = Smash4NetName::Get();
++	// 0248: no cap by default (the pull's window finds the connection's speed, backs off on loss; nothing is asked during a match);
++	// CEMU_SMASH4_MODSYNC_RATE (KiB/s, 64 or more) still caps it
+ 	if (const char* v = Setting("CEMU_SMASH4_MODSYNC_RATE"); v && atoi(v) >= 64)
+ 		o.maxBytesPerSec = (uint64_t)atoi(v) * 1024;   // KiB/s
+ 	else
+-		o.maxBytesPerSec = 2ull << 20;
++		o.maxBytesPerSec = 0;
+ 	o.log = [](const std::string& t) { Log("[sync] 0242 +{:.1f}: {}", RbFpSecs(), t); };
+ 	o.makeUpdate = [](const State& st, const fs::path& out, UpdateSummary& sum, bool& nothing, std::string& why) {
+ 		Env env;
+@@ -327,9 +329,13 @@ static void MsInstall()
+ 				p.ep->Ask();
+ 			}
+ 	});
+-	Log("[sync] 0242: the room's modpack sync on: when the room check finds this PC's exe, game files or packs differ from the room host's, "
+-		"the host's update is offered here (only what differs; downloaded outside matches, at most {} KiB/s; applied when Smash 4 restarts)",
+-		MsOptions(false).maxBytesPerSec / 1024);
++	{
++		const uint64 cap = MsOptions(false).maxBytesPerSec;
++		Log("[sync] 0242: the room's modpack sync on: when the room check finds this PC's exe, game files or packs differ from the room host's, "
++			"the host's update is offered here (only what differs; downloaded outside matches, {}; applied when Smash 4 restarts)", cap ?
++			fmt::format("at most {} KiB/s (CEMU_SMASH4_MODSYNC_RATE)", cap / 1024) : std::string("0248: no speed cap (the pull's window finds the "
++			"connection's speed)"));
++	}
+ 	if (s_fp7NoThread || s_msThreadOn.exchange(true))
+ 		return;                                        // (the tests drive MsTick themselves, as the room link's pump)
+ 	std::thread([] {

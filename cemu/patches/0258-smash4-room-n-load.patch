@@ -1,0 +1,360 @@
+diff --git a/src/Cafe/CMakeLists.txt b/src/Cafe/CMakeLists.txt
+index 348797e..22dfaa0 100644
+--- a/src/Cafe/CMakeLists.txt
++++ b/src/Cafe/CMakeLists.txt
+@@ -39,6 +39,7 @@ add_library(CemuCafe
+   Smash4/Smash4PeerGone.inl
+   Smash4/Smash4RoomCheck.inl
+   Smash4/Smash4RoomN.inl
++  Smash4/Smash4RoomLoad.inl
+   Smash4/Smash4RoomOf3.inl
+   Smash4/Smash4NetPads.h
+   Smash4/Smash4NetPads.inl
+diff --git a/src/Cafe/Smash4/Smash4Probe.cpp b/src/Cafe/Smash4/Smash4Probe.cpp
+index 7fc888c..8b02cf1 100644
+--- a/src/Cafe/Smash4/Smash4Probe.cpp
++++ b/src/Cafe/Smash4/Smash4Probe.cpp
+@@ -32976,6 +32976,10 @@ namespace Smash4Probe
+ 	static void KaHoldFrame(PPCInterpreter_t* h);
+ 	static bool KcSendToLocked(Smash4Net::RoomLink* link, uint32 pid, const char* why);
+ 	static void KaSummary(std::ofstream& f);
++	// patch 0258 (Smash4RoomLoad.inl, below): a room match of 3 - 4's load: the battle start's room sync through the hold, a shorter hold
++	static void KsReadSettings();
++	static void KsSessionCfg(Smash4Net::Config& cfg);
++	static void KsSummary(std::ofstream& f);
+ 	static uint32 RrStationPidLocked(uint32 nr, uint32 station);
+ 	static const RbFp7Peer* RrPeerOfPidLocked(uint32 pid);
+ 	static bool RrTogetherPidLocked(uint32 pid);
+@@ -34189,6 +34193,7 @@ namespace Smash4Probe
+ 		{
+ 			RrSummary(f);                             // 0237
+ 			KaSummary(f);                             // 0257
++			KsSummary(f);                             // 0258
+ 		}
+ 	}
+ 
+@@ -36414,7 +36419,8 @@ namespace Smash4Probe
+ 		if (rnHold)
+ 		{
+ 			s_rrHoldFramesShared++;
+-			KaHoldFrame(h);                           // 0257: the battle's keepalives (0xA6) handed to the game, the rest still wait
++			KaHoldFrame(h);                           // 0257: the battle's keepalives (0xA6) handed to the game, the rest still wait;
++			                                          // 0258: the battle start's room sync (0x90 / 0x91) too before RB_FROM
+ 			RrFrame(h, room, true);
+ 			RfrFrame(h);
+ 			return;
+@@ -39070,6 +39076,7 @@ namespace Smash4Probe
+ #include "Cafe/Smash4/Smash4MiiFighters.inl"       // patch 0235: Mii Fighters in the room's battles
+ #include "Cafe/Smash4/Smash4RoomCheck.inl"         // patch 0236: the room's check before any match; a match rollback can't run on ended on both
+ #include "Cafe/Smash4/Smash4RoomN.inl"             // patch 0237: the With Friends room for 3 - 4 players
++#include "Cafe/Smash4/Smash4RoomLoad.inl"          // patch 0258: a room match of 3 - 4's load: the start's room sync through its hold
+ #include "Cafe/Smash4/Smash4RoomOf3.inl"           // patch 0257: a room match of 3 - 4's keepalives through its hold, the late 'C'
+ #include "Cafe/Smash4/Smash4NetPads.inl"           // patch 0239: the controllers Cemu presents in netplay
+ #include "Cafe/Smash4/Smash4SuddenDeathNet.inl"    // patch 0240: Sudden Death in a room match a netplay session of its own
+diff --git a/src/Cafe/Smash4/Smash4RoomLoad.inl b/src/Cafe/Smash4/Smash4RoomLoad.inl
+new file mode 100644
+index 0000000..1b65598
+--- /dev/null
++++ b/src/Cafe/Smash4/Smash4RoomLoad.inl
+@@ -0,0 +1,151 @@
++// patch 0258: a room match of 3 - 4's load (the With Friends room of 0237), from the field's third 3-PC run (Cemu 0257)
++// (included in namespace Smash4Probe by Smash4Probe.cpp, after Smash4RoomN.inl and before Smash4RoomOf3.inl: KaHoldFrame calls it)
++//
++// 1. The battle start's room sync through the match's hold. The battle's set-up (the battle sequence's state 0x6C, 0x02FF2800:
++//    0x029EF5D8(NETROOM, 1, 1, 10) at 0x02FF2854, 0201's reading) arms the keepalive (0257) AND starts the room's sync: a guest sends
++//    0x90 (the channel 3: the room object's sync, 32 bytes, to the host; 0x029F4E84 < 0x029F5194 < 0x029EF624 < 0x02FF2854), the host
++//    0x91 (104 bytes, to all; 0x029F4B4C < 0x029F517C < 0x029EF624) at its set-up and again for each guest's 0x90 it takes (0x029F52E4 <
++//    0x029F5578); the battle start 0x02FF2868 (polled once a frame by the state 0x6D, 0x02FB0EF4) returns 1 only when the room's sync
++//    state (0x02FF28C4's 0x029EF648) is 4, which it turns when those messages have come. Until then the battle's world never steps.
++//    0237 holds every message of a room match of 3 - 4 from the session's start, so in a room of 3 no PC's sync ever came: in the field
++//    every PC's world stepped twice (frames 0 and 1) and stood still while the session ran 3600 frames, the players at the "loading"
++//    screen (0257's keepalives all delivered: no popup in it); the probe ended the session at frame 3601 ("the battle world hasn't
++//    stepped for 3600 frames"), the held 0x91 / 0x90 were delivered then, a minute late, and both guests' game showed popup 3 at once
++//    (the communication error, lib::net's Cleanup from 0x029D9F2C: the room left) as their battle started: "extremely long loading then
++//    loss of connection". The kits before 0257 (the field's first two 3-PC runs) stood still the same way until the keepalive's 10 s
++//    ended them (frame ~661; 0201's 2-PC room delivers every message every frame, so its sync comes by frame ~13 and G1 opens at 60).
++//    Now (CEMU_SMASH4_ROOM_N_START=pass, the default) the hold lets the start's room sync through: while no restore can reach the frame
++//    (the session's frame + 1 before RB_FROM: corrections start there, every save point after a delivery keeps it), or after that while
++//    this PC's battle start hasn't opened yet (0201 G1; logged as a WARNING: a restore could undo it), each 0x90 / 0x91 waiting from a PC
++//    of this room is handed to the game together with the messages that PC sent before it (its order kept), as a two-PC room does every
++//    frame; the rest, and every leave, still wait for the match's end (0237's). The start is then G1's frame (60) on every PC, as in a
++//    two-PC room. A message the hub doesn't take stays first in its sender's inbox and is tried again the next update (0191's 3 s).
++//    CEMU_SMASH4_ROOM_N_START=held is 0257's (the start's sync held: the battle never starts).
++// 2. A shorter 0145 hold for a match of N. Its HoldMesh waits for every link's pings to be stable and for Config::holdMs after
++//    GekkoNet's start: 750 ms (0145's, a two-PC room skips it with the room's own round trip: 0189's preset), so a 3-PC start held
++//    1.24 - 1.31 s in the field (the round trip ready 1.0 - 1.1 s in, its pings stable long before) where a 2-PC one holds 0.3 s. A room
++//    match of N now holds CEMU_SMASH4_ROOM_N_HOLD_MS (250 ms, the default) after GekkoNet's start at least; the pings' count (holdPings,
++//    16) and their stability test are unchanged, so each PC's delay comes from the same median rule (its slowest link's, 0220's).
++//    750 is 0257's.
++
++static bool s_ksPass = true;                          // CEMU_SMASH4_ROOM_N_START: pass (the default) / held (0257's)
++static uint32 s_ksHoldMs = 250;                       // CEMU_SMASH4_ROOM_N_HOLD_MS: a match of N's 0145 hold after GekkoNet's start, at least
++constexpr uint32 RB_KS_HOLD_MS = 250;
++static uint32 s_ksDelivered = 0, s_ksBefore = 0, s_ksLate = 0, s_ksRetried = 0, s_ksDropped = 0, s_ksHolds = 0, s_ksLines = 0;
++static uint32 s_ksTries[1 + RB_RR_EXTRA] = {};        // (the game thread) the tries of the message first in that sender's inbox
++static std::string s_ksLast;
++static int s_ksTestWindow = -1;                       // the tests: -1 the session's, else KsWindow's answer forced
++
++static bool KsSyncType(uint32 t)
++{
++	return t == 0x90 || t == 0x91;                    // the channel 3's room object's sync: the battle start's (0x029EF648's state 4)
++}
++
++static void KsReadSettings()
++{
++	s_ksPass = true;
++	if (const char* v = Setting("CEMU_SMASH4_ROOM_N_START"); v && *v)
++	{
++		if (!strcmp(v, "held"))
++			s_ksPass = false;
++		else if (strcmp(v, "pass"))
++			Log("[rn] 0258: CEMU_SMASH4_ROOM_N_START={}: not pass / held; pass", v);
++	}
++	s_ksHoldMs = RB_KS_HOLD_MS;
++	if (const char* v = Setting("CEMU_SMASH4_ROOM_N_HOLD_MS"); v && *v)
++	{
++		char* end = nullptr;
++		const unsigned long n = strtoul(v, &end, 10);
++		if (end && !*end && n >= 1 && n <= 10000)
++			s_ksHoldMs = (uint32)n;
++		else
++			Log("[rn] 0258: CEMU_SMASH4_ROOM_N_HOLD_MS={}: not a number of ms from 1 to 10000; {}", v, RB_KS_HOLD_MS);
++	}
++	if (s_rrOn)
++		Log("[rn] 0258: a room match of 3 - 4's load: {}; 0145's hold {} ms after GekkoNet's start at least (CEMU_SMASH4_ROOM_N_HOLD_MS; the "
++			"pings' count and stability test as 0145's)", s_ksPass ? "the battle start's room sync (0x90 / 0x91: the room's state 4, which the "
++			"battle's start waits for) handed to the game in the hold before RB_FROM, or before this PC's start opened, with the messages its "
++			"sender sent before it (CEMU_SMASH4_ROOM_N_START=pass)" : "the battle start's room sync held with the rest "
++			"(CEMU_SMASH4_ROOM_N_START=held: 0257's; the battle's world never steps)", s_ksHoldMs);
++}
++
++// (the game thread) where the session is for the start's room sync: 0 the sync waits (0237's hold), 1 no restore reaches this frame
++// (before RB_FROM, or no rollback session), 2 past RB_FROM with this PC's battle start not open yet (G1: a restore could undo it)
++static int KsWindow()
++{
++	if (!s_ksPass)
++		return 0;
++	if (s_ksTestWindow >= 0)
++		return s_ksTestWindow;
++	if (s_rbRerun)
++		return 0;                                     // (a re-run delivers nothing: the live frames did)
++	if (!s_session || s_frame + 1 < s_rbFrom)
++		return 1;
++	if (s_sgOn && s_sgAt && SgRoomBattle())
++	{
++		SgSessionCheck();
++		if (s_sgOpen == SG_NONE)
++			return 2;
++	}
++	return 0;
++}
++
++// (s_fp7Mu held) the index of the last start sync message in q, or -1: KaHoldFrame takes q's front to it (its sender's order kept)
++static int KsLastSyncLocked(const std::deque<RbFp7Msg>& q, int window)
++{
++	if (!window)
++		return -1;
++	for (int i = (int)q.size() - 1; i >= 0; i--)
++		if (KsSyncType(q[(size_t)i].type))
++			return i;
++	return -1;
++}
++
++// (KaHoldFrame, after the hub's answer; s_fpMutex held) a start-window message (sync: a 0x90 / 0x91; else one its sender sent before it)
++static void KsNote(const RbFp7Msg& m, int from, bool sync, int window, const std::string& why)
++{
++	if (why.empty())
++	{
++		s_ksDelivered++;
++		s_fp7Delivered++;
++		s_fp7RecvTypes[m.type]++;
++		RmqNoteMsg(false, m.type, m.src, m.data.data(), m.data.size());   // 0187
++		if (!sync)
++			s_ksBefore++;
++		if (window == 2)
++			s_ksLate++;
++		if (from)
++		{
++			std::unique_lock _l7(s_fp7Mu);
++			s_rrX[from - 1].delivered++;
++			s_rrDelivered++;
++		}
++		s_ksLast = fmt::format("0x{:02x} from 0x{:08x} at session frame {}", m.type, m.src, s_frame);
++	}
++	if (s_ksLines++ < 40 || window == 2)
++		Log("[rn] 0258 +{:.1f}: {} (0x{:02x}{}) from the PC 0x{:08x} {} in the room match's hold (session frame {}{}){}", RbFpSecs(), sync ?
++			"the battle start's room sync" : "a message sent before its room sync", m.type, sync ? m.type == 0x90 ? ", a guest's" : ", the host's" :
++			std::string(", ") + RbFp6TypeName(m.type), m.src, why.empty() ? "DELIVERED to the receive path (the hub 0x030B68B8)" :
++			"NOT delivered (" + why + ")", s_frame, window == 1 ? ", before RB_FROM: no restore reaches it" : "", window == 2 ? fmt::format("; "
++			"WARNING: past RB_FROM ({}) with this PC's battle start not open yet: a restore could undo it", s_rbFrom) : std::string());
++}
++
++// RmmSessionCfg (a room match's session config): a match of N's 0145 hold, CEMU_SMASH4_ROOM_N_HOLD_MS after GekkoNet's start at least
++static void KsSessionCfg(Smash4Net::Config& cfg)
++{
++	if (!RrSessionWanted() || !cfg.holdMs || cfg.holdMs <= s_ksHoldMs)
++		return;
++	Log("[rn] 0258 +{:.1f}: the room match {}'s session of {}: 0145's hold {} ms -> {} ms after GekkoNet's start at least "
++		"(CEMU_SMASH4_ROOM_N_HOLD_MS; every link's {} pings and their stability test still waited for)", RbFpSecs(), s_rmmAg.k, s_rmmAg.roomN,
++		cfg.holdMs, s_ksHoldMs, cfg.holdPings);
++	cfg.holdMs = s_ksHoldMs;
++	s_ksHolds++;
++}
++
++static void KsSummary(std::ofstream& f)
++{
++	f << fmt::format("0258 (a room match of 3 - 4's load): the start's room sync {} (CEMU_SMASH4_ROOM_N_START): delivered in the hold {} ({} of "
++		"them sent before a sync, {} past RB_FROM), tried again {}, dropped {}{}; 0145's hold {} ms (CEMU_SMASH4_ROOM_N_HOLD_MS), shortened {} "
++		"times\n", s_ksPass ? "passed" : "held", s_ksDelivered, s_ksBefore, s_ksLate, s_ksRetried, s_ksDropped, s_ksLast.empty() ? std::string() :
++		"; the last: " + s_ksLast, s_ksHoldMs, s_ksHolds);
++}
+diff --git a/src/Cafe/Smash4/Smash4RoomMatch.inl b/src/Cafe/Smash4/Smash4RoomMatch.inl
+index 52c9138..e2606bc 100644
+--- a/src/Cafe/Smash4/Smash4RoomMatch.inl
++++ b/src/Cafe/Smash4/Smash4RoomMatch.inl
+@@ -1751,7 +1751,10 @@ static void RmmSessionCfg(Smash4Net::Config& cfg)
+ 		s_rmmPresets++;
+ 	}
+ 	else
++	{
+ 		s_rmmHolds++;
++		KsSessionCfg(cfg);                         // 0258: a match of N's 0145 hold shorter (CEMU_SMASH4_ROOM_N_HOLD_MS)
++	}
+ 	if (!s_sdSession)
+ 	{
+ 		s_rmmFirstCs = RbNetChecksum(nullptr);     // (0240: Sudden Death's session keeps the match's first frame for 'E')
+diff --git a/src/Cafe/Smash4/Smash4RoomN.inl b/src/Cafe/Smash4/Smash4RoomN.inl
+index c0a9aa5..d81d50c 100644
+--- a/src/Cafe/Smash4/Smash4RoomN.inl
++++ b/src/Cafe/Smash4/Smash4RoomN.inl
+@@ -131,6 +131,7 @@ static void RrReadSettings()
+ 	else if (s_frOn.load())
+ 		Log("[rn] 0237: CEMU_SMASH4_ROOM_SIZE=2: the With Friends room takes one guest (0216 - 0236's room, its iroh room not in mesh mode)");
+ 	KaReadSettings();                                // 0257: the keepalives through a match's hold, the late 'C'
++	KsReadSettings();                                // 0258: the battle start's room sync through the hold, a shorter 0145 hold
+ }
+ 
+ // ---- the PCs of the room (s_fp7Mu held) ----
+diff --git a/src/Cafe/Smash4/Smash4RoomOf3.inl b/src/Cafe/Smash4/Smash4RoomOf3.inl
+index 4a9e6f7..c373e65 100644
+--- a/src/Cafe/Smash4/Smash4RoomOf3.inl
++++ b/src/Cafe/Smash4/Smash4RoomOf3.inl
+@@ -81,6 +81,9 @@ static bool KcSendToLocked(Smash4Net::RoomLink* link, uint32 pid, const char* wh
+ // it again. So each PC's last keepalive is also handed again every RB_KA_AGAIN lib::net updates (half a second) while its link is up:
+ // its station's stamp is never older than that plus a restore's frames, far from the 10 s. A PC whose link is down gets none: its
+ // leave waits for the match's end (0237's), and the game's own check on the host's stamp is as a two-PC room's after 10 s.
++// 0258: while the battle start's room sync window is open (KsWindow: before RB_FROM, or before this PC's G1 opened) each sender's 0x90 /
++// 0x91 is taken too, with every message that sender sent before it (its order kept); one the hub refuses goes back first, those behind it
++// after it, tried again next update (Smash4RoomLoad.inl).
+ constexpr uint32 RB_KA_AGAIN = 30;
+ struct KaLast
+ {
+@@ -99,7 +102,8 @@ static void KaReset()
+ 
+ static void KaHoldFrame(PPCInterpreter_t* h)
+ {
+-	if (!s_kaPass)
++	const int window = KsWindow();                    // 0258: the battle start's room sync passes too while no restore can reach it
++	if (!s_kaPass && !window)
+ 		return;
+ 	s_kaHoldFrames++;
+ 	struct Ka
+@@ -107,6 +111,7 @@ static void KaHoldFrame(PPCInterpreter_t* h)
+ 		RbFp7Msg m;
+ 		int from;                                     // 0 remote 0, else 1 + its s_rrX index
+ 		bool again;
++		bool start;                                   // 0258: a start-window message (a 0x90 / 0x91, or one its sender sent before it)
+ 	};
+ 	std::vector<Ka> ks;
+ 	{
+@@ -116,26 +121,37 @@ static void KaHoldFrame(PPCInterpreter_t* h)
+ 			if (!together || (last.have && last.m.src != pid))
+ 				last = KaLast();
+ 			bool fresh = false;
+-			for (auto it = q.begin(); it != q.end();)
++			const int upTo = together ? KsLastSyncLocked(q, window) : -1;   // 0258: the front to the last sync, in order
++			int i = 0;
++			for (auto it = q.begin(); it != q.end(); i++)
+ 			{
+-				if (it->type == RB_KA_TYPE)
++				const bool ka = it->type == RB_KA_TYPE && s_kaPass;
++				if (i <= upTo || ka)
+ 				{
+-					ks.push_back({ *it, from, false });
+-					fresh = true;
++					ks.push_back({ *it, from, false, i <= upTo && it->type != RB_KA_TYPE });
++					fresh = fresh || it->type == RB_KA_TYPE;
+ 					it = q.erase(it);
+ 				}
+ 				else
+ 					++it;
+ 			}
+-			if (!fresh && last.have && alive && ++last.since >= RB_KA_AGAIN)
+-				ks.push_back({ last.m, from, true });
++			if (s_kaPass && !fresh && last.have && alive && ++last.since >= RB_KA_AGAIN)
++				ks.push_back({ last.m, from, true, false });
+ 		};
+ 		take(s_fp7Inbox, 0, RbFp7Together(), s_fp7Alive, s_fp7Peer.pid);
+ 		for (uint32 i = 0; i < RB_RR_EXTRA; i++)
+ 			take(s_rrX[i].inbox, 1 + (int)i, s_rrX[i].together, s_rrX[i].alive, s_rrX[i].p.pid);
+ 	}
++	bool stop[1 + RB_RR_EXTRA] = {};                  // 0258: a sender whose start message the hub didn't take: the rest back after it
++	std::vector<RbFp7Msg> back[1 + RB_RR_EXTRA];
+ 	for (const Ka& k : ks)
+ 	{
++		if (stop[k.from])
++		{
++			if (!k.again)
++				back[k.from].push_back(k.m);
++			continue;
++		}
+ 		bool together;
+ 		{
+ 			std::unique_lock _l7(s_fp7Mu);
+@@ -144,6 +160,30 @@ static void KaHoldFrame(PPCInterpreter_t* h)
+ 		bool byteOff = false;
+ 		const std::string why = together ? RbFp7Deliver(h, k.m, byteOff) : std::string("the sender isn't in this PC's room");
+ 		std::unique_lock _l(s_fpMutex);
++		if (k.start)
++		{
++			// 0258: kept first and tried again next update (0191's 3 s), its sender's later ones behind it
++			if (!why.empty() && together && !byteOff && ++s_ksTries[k.from] < RB_FP191_RETRY_FRAMES)
++			{
++				if (s_ksTries[k.from] == 1)
++				{
++					s_ksRetried++;
++					KsNote(k.m, k.from, KsSyncType(k.m.type), window, why + "; kept first, tried again next update");
++				}
++				stop[k.from] = true;
++				back[k.from].push_back(k.m);
++				continue;
++			}
++			if (!why.empty())
++			{
++				s_ksDropped++;
++				s_fp7NotDelivered++;
++				s_fp7NotDeliveredWhy = why;
++			}
++			s_ksTries[k.from] = 0;
++			KsNote(k.m, k.from, KsSyncType(k.m.type), window, why);
++			continue;
++		}
+ 		{
+ 			std::unique_lock _l7(s_fp7Mu);
+ 			KaLast& last = s_kaLast[k.from];
+@@ -184,6 +224,15 @@ static void KaHoldFrame(PPCInterpreter_t* h)
+ 				"DELIVERED to the receive path (the hub 0x030B68B8)" : "NOT delivered (" + why + ")", RB_KA_AGAIN, s_kaLines == 12 ?
+ 				" (the next ones not logged: the summary counts them)" : "");
+ 	}
++	{
++		std::unique_lock _l7(s_fp7Mu);
++		for (int from = 0; from <= (int)RB_RR_EXTRA; from++)
++		{
++			std::deque<RbFp7Msg>& q = !from ? s_fp7Inbox : s_rrX[from - 1].inbox;
++			for (auto it = back[from].rbegin(); it != back[from].rend(); ++it)
++				q.push_front(*it);                    // (first again, in their order)
++		}
++	}
+ }
+ 
+ static void KaSummary(std::ofstream& f)

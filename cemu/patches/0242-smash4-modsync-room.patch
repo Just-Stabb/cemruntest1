@@ -1,0 +1,1556 @@
+diff --git a/src/Cafe/CMakeLists.txt b/src/Cafe/CMakeLists.txt
+index 26897a0..b534d90 100644
+--- a/src/Cafe/CMakeLists.txt
++++ b/src/Cafe/CMakeLists.txt
+@@ -54,6 +54,11 @@ add_library(CemuCafe
+   Smash4/Smash4Logs.cpp
+   Smash4/Smash4Logs.h
+   Smash4/Smash4Logs.inl
++  Smash4/Smash4ModSync.cpp
++  Smash4/Smash4ModSync.h
++  Smash4/Smash4ModSync.inl
++  Smash4/Smash4ModSyncCemu.cpp
++  Smash4/Smash4ModSyncCemu.h
+   GameProfile/GameProfile.cpp
+   GameProfile/GameProfile.h
+   GraphicPack/GraphicPack2.cpp
+diff --git a/src/Cafe/CafeSystem.cpp b/src/Cafe/CafeSystem.cpp
+index c4e306d..28d4797 100644
+--- a/src/Cafe/CafeSystem.cpp
++++ b/src/Cafe/CafeSystem.cpp
+@@ -26,6 +26,7 @@
+ #include "Common/FileStream.h"
+ #include "GamePatch.h"
+ #include "Cafe/Smash4/Smash4Probe.h"                 // patch 0151: the active graphic packs for the netplay hellos
++#include "Cafe/Smash4/Smash4ModSyncCemu.h"           // patch 0242: the modpack sync's view of the title (its packs, its exe)
+ #include "Cafe/Smash4/Smash4CpuMode.h"               // patch 0236: Smash 4 on the single-core recompiler (the CPU-Mode line)
+ #include "HW/Espresso/Debugger/GDBStub.h"
+ 
+@@ -371,6 +372,8 @@ uint32 LoadSharedData()
+ 	return mmuRange_SHARED_AREA.getBase() + sizeof(SharedDataEntry) * numEntries;
+ }
+ 
++namespace CafeSystem { fs::path Smash4ModSyncExeHost(std::string& where); }   // patch 0242 (below)
++
+ void cemu_initForGame()
+ {
+ 	WindowSystem::UpdateWindowTitles(false, true, 0.0);
+@@ -451,6 +454,12 @@ void cemu_initForGame()
+ 		}
+ 		Smash4Probe::OnGraphicPacks(packs);
+ 	}
++	{
++		// patch 0242: the modpack sync's view of this title: the packs that change the game's memory, code or files, and the exe's file
++		std::string where;
++		const fs::path exeHost = CafeSystem::Smash4ModSyncExeHost(where);
++		Smash4ModSyncCemu::OnTitleStart(CafeSystem::GetForegroundTitleId(), _pathToExecutable, exeHost, where);
++	}
+ 	{
+ 		// patch 0155: one controller per PC: the netplay stand-in's controller (a Wii U Pro Controller with no device, not saved) when the
+ 		// probe wants one on a KPAD channel Cemu has none on (the game only reads a channel it was told is connected)
+@@ -903,6 +912,30 @@ namespace CafeSystem
+         }
+     }
+ 
++	// patch 0242: the exe's file for the modpack sync: a plain folder title's code/<the exe> (the update's before the base's); empty when the
++	// title is a .wua / .wud / NUS (the sync can't write those)
++	fs::path Smash4ModSyncExeHost(std::string& where)
++	{
++		where.clear();
++		const fs::path name = _utf8ToPath(_pathToExecutable).filename();
++		if (name.empty() || !sGameInfo_ForegroundTitle.IsValid())
++			return {};
++		std::error_code ec;
++		auto tryOne = [&](TitleInfo& t, const char* w) -> fs::path {
++			if (!t.IsValid() || t.GetFormat() != TitleInfo::TitleDataFormat::HOST_FS)
++				return {};
++			const fs::path p = t.GetPath() / "code" / name;
++			if (!fs::is_regular_file(p, ec))
++				return {};
++			where = w;
++			return p;
++		};
++		if (sGameInfo_ForegroundTitle.HasUpdate())
++			if (fs::path p = tryOne(sGameInfo_ForegroundTitle.GetUpdate(), "update"); !p.empty())
++				return p;
++		return tryOne(sGameInfo_ForegroundTitle.GetBase(), "base");
++	}
++
+ 	PREPARE_STATUS_CODE PrepareExecutable()
+ 	{
+ 		// set rpx path from cos.xml if available
+diff --git a/src/Cafe/Smash4/Smash4ModSync.inl b/src/Cafe/Smash4/Smash4ModSync.inl
+new file mode 100644
+index 0000000..647eb0f
+--- /dev/null
++++ b/src/Cafe/Smash4/Smash4ModSync.inl
+@@ -0,0 +1,359 @@
++// Patch 0242: the room's modpack sync (docs/modpack-sync.md). Included in Smash4Probe.cpp after Smash4RoomCheck.inl / Smash4RoomN.inl.
++// When 0236's room check finds the exe, the game's files, MEM2 or the packs that change memory or code differ from the room host's, and the
++// host's PC runs 0242 too ('V''s modsync=1), this PC (the guest) asks the host for an update: its own state (Smash4ModSync::State: what it
++// has, the signatures the host's deltas are made against) goes to the host, the host makes the update (only what differs: deltas for its
++// exe and big files) and offers it; the window (Smash4ModSyncWindow) shows the offer (from whom, its size, its files, whether the exe
++// changes); accepted, it downloads on the room's own connection (Mux channel CH_SYNC, a datagram pull with its own rate cap), is checked
++// (each MiB's hash, then the whole file's, then every file it makes) and staged; Cemu restarts on the game to apply it (Smash4ModSyncCemu,
++// before the graphic packs load). The host is authoritative: its files are the target, a guest never offers. Nothing changes a file here:
++// the apply is at Cemu's start, with no game running. Nothing is sent or asked while a match runs on this PC (the battle session, the
++// room match's mark) or on the other one (its 'busy' answer); none of it runs on the emulation's thread: its own thread, every 5 ms while
++// a transfer runs (50 ms otherwise). CEMU_SMASH4_MODSYNC=off: no room offers ('V' says modsync=0).
++// (Smash4ModSync.h and Smash4ModSyncCemu.h: included at the top of Smash4Probe.cpp)
++
++struct MsWire : Smash4ModSync::Wire
++{
++	std::shared_ptr<Smash4Net::Mux> mux;
++	explicit MsWire(std::shared_ptr<Smash4Net::Mux> m) : mux(std::move(m)) { mux->Attach(Smash4Net::Mux::CH_SYNC, true); }
++	~MsWire() override { mux->Attach(Smash4Net::Mux::CH_SYNC, false); }
++	bool Send(const uint8_t* d, size_t n) override { return mux->Send(Smash4Net::Mux::CH_SYNC, d, n); }
++	bool Recv(Smash4ModSync::Bytes& out) override { return mux->Recv(Smash4Net::Mux::CH_SYNC, out); }
++};
++struct MsPeer
++{
++	Smash4Net::Mux* key = nullptr;
++	std::unique_ptr<Smash4ModSync::Endpoint> ep;
++	bool host = false;                                // this PC hosts (serves the peer)
++	uint32 pid = 0;
++	std::string name;
++	std::string askedFor;                             // (a guest) the room check's texts its last Ask was for
++	Smash4ModSync::OfferView::Stage lastStage = Smash4ModSync::OfferView::Stage::None;
++};
++static std::mutex s_msMu;                             // the peers (the sync's thread; the window's answer)
++static std::vector<MsPeer> s_msPeers;
++static std::atomic<bool> s_msThreadOn{ false }, s_msOn{ false };
++static std::string s_msDigest;                        // (s_msMu) this PC's modpack manifest's digest (16 digits; the 'V''s ~msd)
++static uint32 s_msOffers = 0, s_msAccepted = 0, s_msStaged = 0, s_msServed = 0, s_msAsks = 0;
++
++// the 'V' keys (RvOwnTextLocked, s_fp7Mu held; s_msMu after it is the order)
++static std::string MsRoomKeys()
++{
++	std::unique_lock _l(s_msMu);
++	return std::string("modsync=") + (s_msOn ? "1" : "0") + "\n" + (s_msDigest.empty() ? std::string() : "~msd=" + s_msDigest + "\n");
++}
++// what 0236 would refuse that an update can fix: the exe, the game's files, MEM2, the packs, the modpack's own digest (only keys both sent)
++static bool MsDiffers(const std::string& mine, const std::string& theirs)
++{
++	const auto a = Smash4Net::ParseKeys(mine), b = Smash4Net::ParseKeys(theirs);
++	for (const char* k : { "exe", "files", "mem2", "gpacks", "~msd" })
++	{
++		auto i = a.find(k), j = b.find(k);
++		if (i != a.end() && j != b.end() && i->second != j->second && i->second != "pending" && j->second != "pending")
++			return true;
++	}
++	return false;
++}
++static std::string MsKeysOf(const std::string& text)
++{
++	const auto a = Smash4Net::ParseKeys(text);
++	std::string t;
++	for (const char* k : { "exe", "files", "mem2", "gpacks", "~msd" })
++	{
++		auto i = a.find(k);
++		t += std::string(k) + "=" + (i == a.end() ? std::string() : i->second) + ";";
++	}
++	return t;
++}
++
++static Smash4ModSync::Endpoint::Options MsOptions(bool host)
++{
++	using namespace Smash4ModSync;
++	Endpoint::Options o;
++	o.role = host ? PeerRole::Host : PeerRole::Guest;
++	o.ws = Smash4ModSyncCemu::Ws();
++	o.name = Smash4NetName::Get();
++	if (const char* v = Setting("CEMU_SMASH4_MODSYNC_RATE"); v && atoi(v) >= 64)
++		o.maxBytesPerSec = (uint64_t)atoi(v) * 1024;   // KiB/s
++	else
++		o.maxBytesPerSec = 2ull << 20;
++	o.log = [](const std::string& t) { Log("[sync] 0242 +{:.1f}: {}", RbFpSecs(), t); };
++	o.makeUpdate = [](const State& st, const fs::path& out, UpdateSummary& sum, bool& nothing, std::string& why) {
++		Env env;
++		bool last = false;
++		if (!Smash4ModSyncCemu::CurrentEnv(env, last))
++		{
++			why = "the host's Cemu doesn't know its modpack yet";
++			return false;
++		}
++		Manifest m;
++		HashCache hc(Smash4ModSyncCemu::Ws().dir / "hashes.txt");
++		if (!BuildManifest(env, m, why, &hc))
++			return false;
++		hc.Save();
++		MakeOptions mo;
++		mo.from = Smash4NetName::Get();
++		mo.state = &st;
++		return MakeUpdate(env, m, mo, out, sum, nothing, why);
++	};
++	o.makeState = [](State& st, std::string& why) {
++		Env env;
++		bool last = false;
++		if (!Smash4ModSyncCemu::CurrentEnv(env, last))
++		{
++			why = "this PC's game hasn't started";
++			return false;
++		}
++		Manifest m;
++		HashCache hc(Smash4ModSyncCemu::Ws().dir / "hashes.txt");
++		if (!BuildManifest(env, m, why, &hc))
++			return false;
++		hc.Save();
++		return MakeState(env, m, Smash4NetName::Get(), true, st, why);
++	};
++	o.stage = [](const fs::path& u, UpdateSummary& s, std::string& why) {
++		Env env;
++		bool last = false;
++		if (!Smash4ModSyncCemu::CurrentEnv(env, last))
++		{
++			why = "this PC's game hasn't started";
++			return false;
++		}
++		Smash4ModSyncCemu::CancelUndo();
++		return Stage(Smash4ModSync::Workspace(Smash4ModSyncCemu::Ws()), env, u, s, why);
++	};
++	return o;
++}
++
++struct MsSeen
++{
++	std::shared_ptr<Smash4Net::Mux> mux;
++	bool host = false, differs = false;
++	uint32 pid = 0;
++	std::string name, keys;
++};
++// (the sync's thread) the room's PCs this one syncs with now: a guest its host; the host each guest admitted
++static std::vector<MsSeen> MsSnapshot(bool& busy)
++{
++	std::vector<MsSeen> v;
++	std::unique_lock _l(s_fp7Mu);
++	busy = s_rbSession.load() || s_rmmMark.load();
++	if (!s_fp7Link || !s_fp7Alive || s_titleGone.load())
++		return v;
++	if (s_fp7Mux && RbFp7Together() && s_rvPeerHave)
++	{
++		const bool host = s_fp7MyState == 1;
++		const bool guestOfIt = s_fp7MyState == 2 && s_fp7Peer.pid == s_fp7RoomHost;
++		if ((host || guestOfIt) && RvKey(s_rvPeerText, "modsync") == "1")
++			v.push_back({ s_fp7Mux, host, MsDiffers(s_rvOwnText, s_rvPeerText), s_fp7Peer.pid, s_fp7Peer.name, MsKeysOf(s_rvOwnText) + "|" +
++				MsKeysOf(s_rvPeerText) });
++	}
++	if (s_fp7MyState == 1)
++		for (const RrRemote& x : s_rrX)
++			if (RrTogetherX(x) && x.mux && x.rvHave && RvKey(x.rvText, "modsync") == "1")
++				v.push_back({ x.mux, true, MsDiffers(s_rrRvOwn, x.rvText), x.p.pid, x.p.name, std::string() });
++	return v;
++}
++
++static void MsTick(uint64 nowMs)
++{
++	using namespace Smash4ModSync;
++	bool busy = false;
++	const std::vector<MsSeen> seen = MsSnapshot(busy);
++	std::vector<std::pair<std::string, uint32>> tells;   // (on screen once s_msMu is let go: RbRoomTell's own locks)
++	std::unique_lock _l(s_msMu);
++	// endpoints for the PCs gone dropped (a download's part kept: taken up again when the room comes back)
++	for (auto it = s_msPeers.begin(); it != s_msPeers.end();)
++	{
++		const bool still = std::any_of(seen.begin(), seen.end(), [&](const MsSeen& s) { return s.mux.get() == it->key && s.host == it->host; });
++		if (!still)
++		{
++			Log("[sync] 0242 +{:.1f}: the sync with {} ended ({}): {}", RbFpSecs(), it->name.empty() ? std::string("the other PC") : it->name,
++				it->host ? "this PC hosted" : "its host", it->ep->StatsText());
++			it = s_msPeers.erase(it);
++		}
++		else
++			++it;
++	}
++	bool anyGuest = false;
++	Smash4ModSyncCemu::RoomUi ui;
++	uint32 serving = 0;
++	for (const MsSeen& s : seen)
++	{
++		auto it = std::find_if(s_msPeers.begin(), s_msPeers.end(), [&](const MsPeer& p) { return p.key == s.mux.get() && p.host == s.host; });
++		if (it == s_msPeers.end())
++		{
++			MsPeer p;
++			p.key = s.mux.get();
++			p.host = s.host;
++			p.pid = s.pid;
++			p.name = s.name;
++			p.ep = std::make_unique<Endpoint>(std::make_shared<MsWire>(s.mux), MsOptions(s.host));
++			Log("[sync] 0242 +{:.1f}: the sync with {} on ({}; the room's connection, its own channel)", RbFpSecs(), s.name.empty() ?
++				std::string("the other PC") : s.name, s.host ? "this PC hosts: it answers a guest's request with its modpack's update" :
++				"this PC is the guest: it asks the host when the room check finds a difference");
++			s_msPeers.push_back(std::move(p));
++			it = std::prev(s_msPeers.end());
++		}
++		MsPeer& p = *it;
++		p.ep->SetPaused(busy);
++		if (!p.host)
++		{
++			anyGuest = true;
++			const OfferView v = p.ep->View();
++			const bool settled = v.stage == OfferView::Stage::Downloading || v.stage == OfferView::Stage::Verifying ||
++				v.stage == OfferView::Stage::Staged || v.stage == OfferView::Stage::Offered;
++			if (s.differs && !settled && p.askedFor != s.keys && !Smash4ModSync::HavePending(Smash4ModSyncCemu::Ws()))
++			{
++				p.askedFor = s.keys;
++				s_msAsks++;
++				Log("[sync] 0242 +{:.1f}: the room check finds this PC's modpack differs from the host's ({}): asking the host for an update",
++					RbFpSecs(), p.name.empty() ? std::string("the other PC") : p.name);
++				p.ep->Ask();
++			}
++		}
++		p.ep->Tick(nowMs);
++		if (!p.host)
++		{
++			const OfferView v = p.ep->View();
++			if (v.stage != p.lastStage)
++			{
++				if (v.stage == OfferView::Stage::Offered)
++				{
++					s_msOffers++;
++					tells.emplace_back("the host can send you its modpack (" + v.summary.Text() + "): answer in Cemu's window", 10000);
++				}
++				else if (v.stage == OfferView::Stage::Staged)
++				{
++					s_msStaged++;
++					tells.emplace_back("the host's modpack is downloaded and checked: restart Smash 4 to use it (Cemu's window: Restart now)", 15000);
++				}
++				p.lastStage = v.stage;
++			}
++			ui.on = true;
++			ui.v = v;
++			ui.host = p.name;
++		}
++		else
++			serving++;
++	}
++	if (!anyGuest)
++		ui.on = false;
++	ui.hostServing = serving;
++	Smash4ModSyncCemu::SetRoomUi(ui);
++	_l.unlock();
++	for (auto& [t, ms] : tells)
++		RbRoomTell(t, ms);
++}
++
++static void MsComputeDigest()
++{
++	using namespace Smash4ModSync;
++	Env env;
++	bool last = false;
++	if (!Smash4ModSyncCemu::CurrentEnv(env, last) || last)
++		return;
++	Manifest m;
++	std::string why;
++	HashCache hc(Smash4ModSyncCemu::Ws().dir / "hashes.txt");
++	if (!BuildManifest(env, m, why, &hc))
++	{
++		Log("[sync] 0242: this PC's modpack couldn't be read: {}", why);
++		return;
++	}
++	hc.Save();
++	const std::string d = Hex(m.Digest()).substr(0, 16);
++	{
++		std::unique_lock _l(s_msMu);
++		s_msDigest = d;
++	}
++	Log("[sync] 0242: this PC's modpack: {} graphic pack(s), {} files ({}), the exe {} ({}): its digest {} (the room check's ~msd)", m.packs.size(),
++		m.FileCount(), Bytes2(m.ByteCount()), m.haveExe ? Hex(m.exeSha).substr(0, 8) : std::string("not read"), m.exeWhere, d);
++	std::unique_lock _l7(s_fp7Mu);
++	s_rvSendDue = true;                                // the 'V' again with the digest
++}
++
++// (RvInstall) the sync's thread started once (the room's netplay set up)
++static void MsInstall()
++{
++	s_msOn = s_rvOn && Smash4ModSyncCemu::Enabled();
++	{
++		const std::string r = Smash4ModSyncCemu::StartReport();
++		if (!r.empty())
++			Log("[sync] 0242: at this Cemu's start: {}", r);
++	}
++	if (!s_msOn)
++	{
++		Log("[sync] 0242: the room's modpack sync off ({})", !s_rvOn ? "the room check is off" : "CEMU_SMASH4_MODSYNC=off");
++		return;
++	}
++	Smash4ModSyncCemu::SetAnswerHook([](bool yes) {
++		std::unique_lock _l(s_msMu);
++		for (MsPeer& p : s_msPeers)
++			if (!p.host)
++			{
++				if (yes)
++					s_msAccepted++;
++				p.ep->Accept(yes);
++			}
++	});
++	Smash4ModSyncCemu::SetAskHook([] {
++		std::unique_lock _l(s_msMu);
++		for (MsPeer& p : s_msPeers)
++			if (!p.host)
++			{
++				p.askedFor = "(asked by hand)";
++				p.ep->Ask();
++			}
++	});
++	Log("[sync] 0242: the room's modpack sync on: when the room check finds this PC's exe, game files or packs differ from the room host's, "
++		"the host's update is offered here (only what differs; downloaded outside matches, at most {} KiB/s; applied when Smash 4 restarts)",
++		MsOptions(false).maxBytesPerSec / 1024);
++	if (s_fp7NoThread || s_msThreadOn.exchange(true))
++		return;                                        // (the tests drive MsTick themselves, as the room link's pump)
++	std::thread([] {
++		bool digestDone = false;
++		uint64 lastTry = 0;
++		while (!s_fp7Stop.load())
++		{
++			const uint64 now = (uint64)(NowNs() / 1000000);
++			if (s_titleGone.load())
++			{
++				std::unique_lock _l(s_msMu);
++				s_msPeers.clear();
++			}
++			else
++			{
++				if (!digestDone && now - lastTry > 5000)
++				{
++					lastTry = now;
++					uint64_t tid = Smash4ModSyncCemu::RunningTitle();
++					if (tid)
++					{
++						MsComputeDigest();
++						digestDone = true;
++					}
++				}
++				MsTick(now);
++			}
++			bool active = false;
++			{
++				std::unique_lock _l(s_msMu);
++				for (MsPeer& p : s_msPeers)
++				{
++					const auto st = p.ep->View().stage;
++					active = active || p.host || st == Smash4ModSync::OfferView::Stage::Downloading || st == Smash4ModSync::OfferView::Stage::Asking ||
++						st == Smash4ModSync::OfferView::Stage::Preparing;
++				}
++			}
++			std::this_thread::sleep_for(std::chrono::milliseconds(active ? 5 : 50));
++		}
++		s_msThreadOn = false;
++	}).detach();
++}
++
++// (RmmSummary, s_fp7Mu held)
++static void MsSummary(std::ofstream& f)
++{
++	f << fmt::format("0242 (the modpack sync): {}; asked {}, offers {}, accepted {}, staged {}\n", s_msOn ? "on" : "off", s_msAsks, s_msOffers,
++		s_msAccepted, s_msStaged);
++}
+diff --git a/src/Cafe/Smash4/Smash4ModSyncCemu.cpp b/src/Cafe/Smash4/Smash4ModSyncCemu.cpp
+new file mode 100644
+index 0000000..15a644e
+--- /dev/null
++++ b/src/Cafe/Smash4/Smash4ModSyncCemu.cpp
+@@ -0,0 +1,439 @@
++// Patch 0242: Smash4ModSync in Cemu (Smash4ModSyncCemu.h; docs/modpack-sync.md)
++#include "Cafe/Smash4/Smash4ModSyncCemu.h"
++#include "Cafe/GraphicPack/GraphicPack2.h"
++#include "config/ActiveSettings.h"
++#include "config/CemuConfig.h"
++#include "Cemu/Logging/CemuLogging.h"
++#include "Cafe/Smash4/Smash4NetName.h"
++
++#include <algorithm>
++#include <set>
++
++#include <atomic>
++#include <chrono>
++#include <cstdlib>
++#include <fstream>
++#include <mutex>
++#include <thread>
++
++#if BOOST_OS_WINDOWS
++#include <Windows.h>
++#else
++#include <signal.h>
++#include <spawn.h>
++#include <unistd.h>
++extern char** environ;
++#endif
++
++namespace Smash4ModSyncCemu
++{
++	using namespace Smash4ModSync;
++	namespace fsys = std::filesystem;
++
++	static std::mutex s_mu;
++	static Env s_env;
++	static bool s_envHave = false;
++	static uint64_t s_title = 0;
++	static std::string s_startReport;
++	static RoomUi s_ui;
++	static std::function<void(bool)> s_answer;
++	static std::function<void()> s_ask;
++
++	Workspace Ws()
++	{
++		Workspace w;
++		w.dir = ActiveSettings::GetUserDataPath("smash4_modsync");
++		return w;
++	}
++	bool Enabled()
++	{
++		const char* v = std::getenv("CEMU_SMASH4_MODSYNC");
++		return !(v && (std::string(v) == "off" || std::string(v) == "0"));
++	}
++	void LogLine(const std::string& t)
++	{
++		cemuLog_log(LogType::Force, "[sync] {}", t);
++	}
++
++	// ---- Cemu's settings: a pack on (its presets) or off; its key the settings' own (GetNormalizedPathString), else made from its folder ----
++	static fs::path KeyOf(const PackSwitch& s)
++	{
++		if (!s.configKey.empty())
++			return _utf8ToPath(s.configKey).lexically_normal();
++		return _utf8ToPath("graphicPacks/" + s.folder + "/rules.txt").lexically_normal();
++	}
++	static bool SwitchInSettings(const PackSwitch& s, std::string& oldPresets, bool& was, std::string& why)
++	{
++		if (s.folder.empty() && s.configKey.empty())
++		{
++			why = "a graphic pack switch with no folder";
++			return false;
++		}
++		auto& entries = GetConfigHandle().data().graphic_pack_entries;
++		const fs::path key = KeyOf(s);
++		auto it = entries.find(key);
++		was = it != entries.end() && !it->second.contains("_disabled");
++		oldPresets.clear();
++		if (it != entries.end())
++			for (auto& [cat, name] : it->second)
++				if (cat != "_disabled")
++					oldPresets += (oldPresets.empty() ? "" : ";") + cat + "=" + name;
++		auto& e = entries[key];
++		e.clear();
++		if (!s.enable)
++			e.emplace("_disabled", "true");
++		else
++		{
++			size_t at = 0;
++			while (at <= s.presets.size() && !s.presets.empty())
++			{
++				const size_t semi = s.presets.find(';', at);
++				const std::string one = s.presets.substr(at, semi == std::string::npos ? std::string::npos : semi - at);
++				const size_t eq = one.find('=');
++				if (eq != std::string::npos)
++					e[one.substr(0, eq)] = one.substr(eq + 1);
++				if (semi == std::string::npos)
++					break;
++				at = semi + 1;
++			}
++		}
++		LogLine(std::string("the graphic pack ") + s.name + (s.enable ? " switched ON" : " switched OFF") + (s.enable && !s.presets.empty() ?
++			" (presets " + s.presets + ")" : std::string()));
++		return true;
++	}
++
++	void WaitForOldCemu()
++	{
++		const char* v = std::getenv("CEMU_SMASH4_MODSYNC_WAITPID");
++		if (!v || !*v)
++			return;
++		const unsigned long pid = std::strtoul(v, nullptr, 10);
++		if (!pid)
++			return;
++#if BOOST_OS_WINDOWS
++		HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
++		if (h)
++		{
++			WaitForSingleObject(h, 20000);
++			CloseHandle(h);
++		}
++		SetEnvironmentVariableA("CEMU_SMASH4_MODSYNC_WAITPID", nullptr);
++#else
++		for (int i = 0; i < 200 && kill((pid_t)pid, 0) == 0; i++)
++			std::this_thread::sleep_for(std::chrono::milliseconds(100));
++		unsetenv("CEMU_SMASH4_MODSYNC_WAITPID");
++#endif
++	}
++
++	void ApplyAtStart()
++	{
++		const Workspace ws = Ws();
++		std::string report, r;
++		bool changed = false;
++		const PackSwitcher sw = SwitchInSettings;
++		if (Recover(ws, sw, r))
++		{
++			report = r;
++			changed = true;
++		}
++		const fs::path undoWanted = ws.dir / "undo.wanted";
++		std::error_code ec;
++		if (fs::exists(undoWanted, ec))
++		{
++			fs::remove(undoWanted, ec);
++			const bool ok = Undo(ws, sw, r);
++			report += (report.empty() ? "" : "; ") + std::string(ok ? "the last update UNDONE: " : "the undo didn't run: ") + r;
++			changed = changed || ok;
++		}
++		else if (HavePending(ws))
++		{
++			const bool ok = Commit(ws, sw, r);
++			report += (report.empty() ? "" : "; ") + std::string(ok ? "the update APPLIED: " : "the update was NOT applied: ") + r;
++			changed = changed || ok;
++		}
++		if (changed)
++			GetConfigHandle().Save();
++		if (!report.empty())
++			LogLine("0242 at Cemu's start: " + report);
++		std::unique_lock _l(s_mu);
++		s_startReport = report;
++	}
++	std::string StartReport()
++	{
++		std::unique_lock _l(s_mu);
++		return s_startReport;
++	}
++
++	void OnTitleStart(uint64_t titleId, const std::string& virtualExePath, const fs::path& exeHost, const std::string& exeWhere)
++	{
++		Env env;
++		env.packsRoot = ActiveSettings::GetUserDataPath("graphicPacks");
++		env.titleId = titleId;
++		env.exeName = _pathToUtf8(_utf8ToPath(virtualExePath).filename());
++		std::error_code ec;
++		const fs::path root = fs::weakly_canonical(env.packsRoot, ec);
++		std::set<const GraphicPack2*> active;
++		for (const auto& gp : GraphicPack2::GetActiveGraphicPacks())
++			active.insert(gp.get());
++		for (const auto& gp : GraphicPack2::GetGraphicPacks())
++		{
++			if (!gp->ContainsTitleId(titleId))
++				continue;
++			PackSource s;
++			s.name = gp->GetVirtualPath();
++			s.dir = gp->GetRulesPath().parent_path();
++			const std::string generic = U8G(fs::weakly_canonical(s.dir, ec).lexically_relative(root));
++			if (generic.empty() || generic == "." || generic.rfind("..", 0) == 0 || !CheckRelPath(generic).empty())
++				continue;                                 // (a pack outside Cemu's graphicPacks folder: not one the sync can write)
++			s.folder = generic;
++			s.configKey = gp->GetNormalizedPathString();
++			for (const auto& p : gp->GetActivePresets())
++				s.presets += (s.presets.empty() ? "" : ";") + p->category + "=" + p->name;
++			s.active = active.count(gp.get()) != 0;
++			s.ram = gp->HasRAMMappings();
++			s.patches = gp->HasPatches();
++			s.content = fs::is_directory(s.dir / "content", ec) || fs::is_directory(s.dir / "aoc", ec) || fs::is_directory(s.dir / "code", ec);
++			env.installed.push_back(s);
++			// the packs that matter: those that change the game's memory, code or files (one only changing how it looks stays each player's own)
++			if (s.active && (s.ram || s.patches || s.content))
++			{
++				env.packs.push_back(s);
++				if (env.exePath.empty() && !env.exeName.empty() && fs::is_regular_file(s.dir / "code" / _utf8ToPath(env.exeName), ec))
++				{
++					env.exePath = s.dir / "code" / _utf8ToPath(env.exeName);
++					env.exeWhere = "pack:" + s.name;
++				}
++			}
++		}
++		if (env.exePath.empty())
++		{
++			env.exePath = exeHost;
++			env.exeWhere = exeHost.empty() ? "archive" : exeWhere;
++		}
++		std::sort(env.packs.begin(), env.packs.end(), [](const PackSource& a, const PackSource& b) { return a.name < b.name; });
++		std::string why;
++		fs::create_directories(Ws().dir, ec);
++		WriteText(Ws().dir / "env.txt", env.Text(), why);
++		LogLine(fmt::format("0242: this title's modpack: {} graphic pack(s) that change the game's memory, code or files, the exe {} ({})",
++			env.packs.size(), env.exeName, env.exeWhere == "archive" ? "in a .wua / .wud: the sync can't update it" : env.exeWhere));
++		std::unique_lock _l(s_mu);
++		s_env = env;
++		s_envHave = true;
++		s_title = titleId;
++	}
++	bool CurrentEnv(Env& out, bool& fromLastRun)
++	{
++		{
++			std::unique_lock _l(s_mu);
++			if (s_envHave)
++			{
++				out = s_env;
++				fromLastRun = false;
++				return true;
++			}
++		}
++		fromLastRun = true;
++		std::string why;
++		return Env::Parse(ReadText(Ws().dir / "env.txt"), out, why);
++	}
++	uint64_t RunningTitle()
++	{
++		std::unique_lock _l(s_mu);
++		return s_title;
++	}
++
++	bool Relaunch(uint64_t titleId, std::string& why)
++	{
++		const fs::path exe = ActiveSettings::GetExecutablePath();
++		const std::string tid = fmt::format("{:016x}", titleId);
++#if BOOST_OS_WINDOWS
++		SetEnvironmentVariableA("CEMU_SMASH4_MODSYNC_WAITPID", std::to_string(GetCurrentProcessId()).c_str());
++		std::wstring cmd = L"\"" + exe.wstring() + L"\"";
++		if (titleId)
++			cmd += L" -t " + std::wstring(tid.begin(), tid.end());
++		STARTUPINFOW si{};
++		si.cb = sizeof(si);
++		PROCESS_INFORMATION pi{};
++		const fs::path cwd = exe.parent_path();
++		const BOOL ok = CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, cwd.c_str(), &si, &pi);
++		SetEnvironmentVariableA("CEMU_SMASH4_MODSYNC_WAITPID", nullptr);
++		if (!ok)
++		{
++			why = fmt::format("Cemu couldn't be started again (error {}): start it yourself", (unsigned)GetLastError());
++			return false;
++		}
++		CloseHandle(pi.hThread);
++		CloseHandle(pi.hProcess);
++#else
++		setenv("CEMU_SMASH4_MODSYNC_WAITPID", std::to_string(getpid()).c_str(), 1);
++		const std::string e = _pathToUtf8(exe);
++		std::vector<std::string> args = { e };
++		if (titleId)
++		{
++			args.push_back("-t");
++			args.push_back(tid);
++		}
++		std::vector<char*> argv;
++		for (auto& a : args)
++			argv.push_back(a.data());
++		argv.push_back(nullptr);
++		pid_t pid = 0;
++		const int rc = posix_spawn(&pid, e.c_str(), nullptr, nullptr, argv.data(), environ);
++		unsetenv("CEMU_SMASH4_MODSYNC_WAITPID");
++		if (rc != 0)
++		{
++			why = "Cemu couldn't be started again: start it yourself";
++			return false;
++		}
++#endif
++		LogLine(titleId ? "0242: Cemu started again on the game to apply the update; this Cemu closes" : "0242: Cemu started again to apply the "
++			"update; this Cemu closes");
++		return true;
++	}
++
++	bool WantUndo(std::string& why)
++	{
++		const Workspace ws = Ws();
++		std::string text;
++		if (!HaveBackup(ws, &text))
++		{
++			why = "there is no update to undo";
++			return false;
++		}
++		DropPending(ws);
++		return WriteText(ws.dir / "undo.wanted", "undo\n", why);
++	}
++	bool UndoWanted()
++	{
++		std::error_code ec;
++		return fs::exists(Ws().dir / "undo.wanted", ec);
++	}
++	void CancelUndo()
++	{
++		std::error_code ec;
++		fs::remove(Ws().dir / "undo.wanted", ec);
++	}
++
++	void SetRoomUi(const RoomUi& ui)
++	{
++		std::unique_lock _l(s_mu);
++		s_ui = ui;
++	}
++	RoomUi GetRoomUi()
++	{
++		std::unique_lock _l(s_mu);
++		return s_ui;
++	}
++	void SetAnswerHook(std::function<void(bool)> hook)
++	{
++		std::unique_lock _l(s_mu);
++		s_answer = std::move(hook);
++	}
++	void Answer(bool accept)
++	{
++		std::function<void(bool)> h;
++		{
++			std::unique_lock _l(s_mu);
++			h = s_answer;
++		}
++		if (h)
++			h(accept);
++	}
++	void SetAskHook(std::function<void()> hook)
++	{
++		std::unique_lock _l(s_mu);
++		s_ask = std::move(hook);
++	}
++	void AskAgain()
++	{
++		std::function<void()> h;
++		{
++			std::unique_lock _l(s_mu);
++			h = s_ask;
++		}
++		if (h)
++			h();
++	}
++
++	// ---- the window's tools ----
++	static bool TheEnv(Env& env, std::string& report)
++	{
++		bool last = false;
++		if (!CurrentEnv(env, last))
++		{
++			report = "start Smash 4 once first (the sync learns its graphic packs and exe from a game start)";
++			return false;
++		}
++		return true;
++	}
++	bool ExportState(const fs::path& out, std::string& report, const Progress& progress)
++	{
++		Env env;
++		if (!TheEnv(env, report))
++			return false;
++		Manifest m;
++		HashCache hc(Ws().dir / "hashes.txt");
++		if (!BuildManifest(env, m, report, &hc, progress))
++			return false;
++		hc.Save();
++		State st;
++		if (!MakeState(env, m, "", false, st, report, progress))
++			return false;
++		const Bytes b = st.Encode();
++		if (!WriteAllAtomic(out, b.data(), b.size(), report))
++			return false;
++		report = fmt::format("this PC's state saved ({}, {} files of {} graphic pack(s), the exe {}): send it to the player whose modpack you "
++			"want; they make an update for it (Tools > Smash 4 modpack > Make an update for a friend)", Bytes2(b.size()), m.FileCount(), m.packs.size(),
++			Hex(m.exeSha).substr(0, 8));
++		LogLine("0242: " + report);
++		return true;
++	}
++	bool ExportUpdate(const fs::path& statePath, const fs::path& out, std::string& report, const Progress& progress)
++	{
++		Env env;
++		if (!TheEnv(env, report))
++			return false;
++		Bytes sb;
++		State st;
++		if (!ReadAll(statePath, sb, 256u << 20, report) || !State::Decode(sb, st, report))
++		{
++			report = "the friend's state can't be read: " + report;
++			return false;
++		}
++		Manifest m;
++		HashCache hc(Ws().dir / "hashes.txt");
++		if (!BuildManifest(env, m, report, &hc, progress))
++			return false;
++		hc.Save();
++		MakeOptions o;
++		o.from = Smash4NetName::Get();
++		o.state = &st;
++		UpdateSummary sum;
++		bool nothing = false;
++		if (!MakeUpdate(env, m, o, out, sum, nothing, report, progress))
++			return false;
++		if (nothing)
++		{
++			report = "the friend's modpack graphic packs and exe are this PC's already: nothing to send";
++			return false;
++		}
++		report = "the update is made: " + sum.Text() + ". Send the file; the friend imports it (Tools > Smash 4 modpack > Import an update) and "
++			"restarts Smash 4";
++		LogLine("0242: " + report);
++		return true;
++	}
++	bool ImportUpdate(const fs::path& update, std::string& report, const Progress& progress)
++	{
++		Env env;
++		if (!TheEnv(env, report))
++			return false;
++		UpdateSummary sum;
++		if (!Stage(Ws(), env, update, sum, report, progress))
++			return false;
++		CancelUndo();
++		report = "the update" + (sum.from.empty() ? std::string() : " from " + sum.from) + " is checked and ready: " + sum.Text() +
++			". It is applied when Smash 4 restarts";
++		LogLine("0242: " + report);
++		return true;
++	}
++}
+diff --git a/src/Cafe/Smash4/Smash4ModSyncCemu.h b/src/Cafe/Smash4/Smash4ModSyncCemu.h
+new file mode 100644
+index 0000000..b42b97c
+--- /dev/null
++++ b/src/Cafe/Smash4/Smash4ModSyncCemu.h
+@@ -0,0 +1,59 @@
++#pragma once
++// Patch 0242: Smash4ModSync (0241) in Cemu: the title's Env (its modpack packs and exe), a waiting update applied when Cemu starts (before
++// the graphic packs load: no game runs, nothing open), Cemu started again on the game to apply one, and the bridge between the probe's room
++// endpoints (Smash4ModSync.inl) and the window (Smash4ModSyncWindow). Nothing here runs on the emulation's per-frame path. docs/modpack-sync.md
++#include "Cafe/Smash4/Smash4ModSync.h"
++
++#include <functional>
++#include <string>
++
++namespace Smash4ModSyncCemu
++{
++	Smash4ModSync::Workspace Ws();                    // <Cemu's user data>/smash4_modsync
++	bool Enabled();                                   // CEMU_SMASH4_MODSYNC=off: no room offers (the window's tools still work)
++	// main.cpp, before the settings load: the Cemu that started this one to apply an update closed first (its settings saved before
++	// this one reads them; CEMU_SMASH4_MODSYNC_WAITPID, set by Relaunch; at most 20 s)
++	void WaitForOldCemu();
++	// main.cpp, right after the settings load, before the graphic packs load: an interrupted apply put back, then a waiting update (or
++	// undo) applied: files, the exe, the packs switched in the settings (saved). What it did: StartReport() ("" nothing)
++	void ApplyAtStart();
++	std::string StartReport();
++	// CafeSystem.cpp, right after the title's graphic packs are active: this title's Env (written to env.txt for the window's tools and
++	// the next run)
++	// (exeHost: the exe's file in the title's plain folder, the update's before the base's (empty: a .wua / .wud); exeWhere "update" /
++	// "base"; a pack's code/ folder with the exe goes before both)
++	void OnTitleStart(uint64_t titleId, const std::string& virtualExePath, const std::filesystem::path& exeHost, const std::string& exeWhere);
++	bool CurrentEnv(Smash4ModSync::Env& out, bool& fromLastRun);
++	uint64_t RunningTitle();                          // the title OnTitleStart saw this run (0 none)
++	// Cemu started again on the game (-t), this one to close: the window's "Restart now"
++	bool Relaunch(uint64_t titleId, std::string& why);
++	// an undo of the last update asked: done at the next start (like an update)
++	bool WantUndo(std::string& why);
++	bool UndoWanted();
++	void CancelUndo();
++
++	// ---- the room's offer, between the probe and the window ----
++	struct RoomUi
++	{
++		bool on = false;                              // a guest endpoint on (in a room, the host's PC on 0242)
++		Smash4ModSync::OfferView v;
++		std::string host;                             // the room host's player name
++		uint32_t hostServing = 0;                     // (the host) guests it serves now (sent an update to / making one)
++		std::string hostLine;                         // (the host) its last line: "making an update for Name", "Name downloads ..."
++	};
++	void SetRoomUi(const RoomUi& ui);
++	RoomUi GetRoomUi();
++	void SetAnswerHook(std::function<void(bool accept)> hook);
++	void Answer(bool accept);                          // the window's Accept / Decline
++	void SetAskHook(std::function<void()> hook);
++	void AskAgain();                                   // the window's "Check again"
++
++	// ---- the window's tools (outside netplay: files sent by hand) ----
++	// this PC's state (.s4state: what it has, for a friend to make an update for); an update made for a friend's state (.s4mu);
++	// an update staged (applied at the next start)
++	bool ExportState(const std::filesystem::path& out, std::string& report, const Smash4ModSync::Progress& progress = nullptr);
++	bool ExportUpdate(const std::filesystem::path& state, const std::filesystem::path& out, std::string& report,
++		const Smash4ModSync::Progress& progress = nullptr);
++	bool ImportUpdate(const std::filesystem::path& update, std::string& report, const Smash4ModSync::Progress& progress = nullptr);
++	void LogLine(const std::string& t);                // to Cemu's log (no absolute paths are ever written here)
++}
+diff --git a/src/Cafe/Smash4/Smash4Net.h b/src/Cafe/Smash4/Smash4Net.h
+index c9d657f..9ea18a7 100644
+--- a/src/Cafe/Smash4/Smash4Net.h
++++ b/src/Cafe/Smash4/Smash4Net.h
+@@ -115,8 +115,8 @@ namespace Smash4Net
+ 	};
+ 	struct MuxStats
+ 	{
+-		uint64_t sent[5] = {}, received[5] = {};         // messages, by channel (1 the battle's, 2 the match link's, 3 0173's mesh hello,
+-		                                                 // 4 0183's room channel)
++		uint64_t sent[6] = {}, received[6] = {};         // messages, by channel (1 the battle's, 2 the match link's, 3 0173's mesh hello,
++		                                                 // 4 0183's room channel, 5 0242's modpack sync)
+ 		uint64_t fragmented = 0, fragments = 0;          // messages sent in fragments, the fragments sent
+ 		uint64_t reassembled = 0, fragLost = 0;          // messages put together again; partial ones given up (a fragment lost)
+ 		uint64_t sendFailed = 0, tooBig = 0;             // datagrams the pipe didn't take (not connected); messages over 255 fragments
+@@ -133,7 +133,9 @@ namespace Smash4Net
+ 		// 0183: CH_ROOM, the With Friends room bridge (CEMU_SMASH4_NET_FRIENDS_PROBE=7): the game's own room messages and the bridge's
+ 		// hello over RoomLink (an older build counts its datagrams as not ours: the netplay hello's protocol is 0101-0185; 0185's 'H' has
+ 		// a tail a 0183 / 0184 build reads past)
+-		enum : uint8_t { CH_BATTLE = 1, CH_MATCH = 2, CH_MESH = 3, CH_ROOM = 4, CH_COUNT = 5 };
++		// 0242: CH_SYNC, the modpack sync (Smash4ModSync's transfer, outside matches only; an older build counts its datagrams as not
++		// ours and drops them: the room's 'V' says whether the other side has it, modsync=1)
++		enum : uint8_t { CH_BATTLE = 1, CH_MATCH = 2, CH_MESH = 3, CH_ROOM = 4, CH_SYNC = 5, CH_COUNT = 6 };
+ 		static constexpr uint8_t FRAG = 0x80;
+ 		static constexpr size_t FRAG_HEAD = 5, MAX_FRAGS = 255;
+ 		explicit Mux(std::shared_ptr<Pipe> pipe);
+diff --git a/src/Cafe/Smash4/Smash4Probe.cpp b/src/Cafe/Smash4/Smash4Probe.cpp
+index 4ec117e..03bfee0 100644
+--- a/src/Cafe/Smash4/Smash4Probe.cpp
++++ b/src/Cafe/Smash4/Smash4Probe.cpp
+@@ -16,6 +16,8 @@
+ #include "Cafe/Smash4/Smash4RoomMatch.h"            // patch 0189: the room match's seed, round trip and messages
+ #include "Cafe/Smash4/Smash4CpuMode.h"              // patch 0236: the CPU mode Cemu runs Smash 4 with (forced single-core)
+ #include "Cafe/Smash4/Smash4NetPads.h"              // patch 0239: the controllers Cemu presents in netplay
++#include "Cafe/Smash4/Smash4ModSync.h"              // patch 0242: the modpack sync (the room's offers: Smash4ModSync.inl)
++#include "Cafe/Smash4/Smash4ModSyncCemu.h"
+ #include "Cafe/Filesystem/fsc.h"                     // patch 0127: the hello's file hashes
+ #include "Cafe/HW/Latte/Core/LatteOverlay.h"         // patch 0127: netplay's messages on screen
+ #include "Cafe/OS/RPL/rpl_structs.h"                // patch 0007
+@@ -186,6 +188,9 @@ namespace Smash4Probe
+ 	static void RvAtMark(uint32 k);
+ 	static void RvInstall();
+ 	static void RvSummary(std::ofstream& f);
++	static std::string MsRoomKeys();              // 0242: the modpack sync's 'V' keys (modsync=1, ~msd: its modpack's digest)
++	static void MsInstall();                      // 0242: the room's modpack sync (Smash4ModSync.inl, below)
++	static void MsSummary(std::ofstream& f);
+ 	static std::string s_rbOffWhy;                // 0236: why this battle's Rb_SessionInit turned rollback off (its own words)
+ 	// patch 0216 (Smash4FriendRooms.inl, below): Friend Codes stage 2, the roles decided in the game (Friends on, no F6 role)
+ 	static std::atomic<bool> s_frOn{ false };     // the mode is on for this game (RmmRoomNetRole at the install)
+@@ -38980,6 +38985,7 @@ namespace Smash4Probe
+ #include "Cafe/Smash4/Smash4RoomN.inl"             // patch 0237: the With Friends room for 3 - 4 players
+ #include "Cafe/Smash4/Smash4NetPads.inl"           // patch 0239: the controllers Cemu presents in netplay
+ #include "Cafe/Smash4/Smash4SuddenDeathNet.inl"    // patch 0240: Sudden Death in a room match a netplay session of its own
++#include "Cafe/Smash4/Smash4ModSync.inl"           // patch 0242: the room's modpack sync (the host's update offered when the files differ)
+ 
+ 	// ---- 0184: the Profile screen's name editor (Online > Internet Options > Profile; docs/with-friends-piggyback.md 19) ----
+ 	// OptionViewProfileScene (its vtable 0x10029568 at +0x54, stored by the ctor at 0x021BEA4C) shows the own Mii's name in its purple oval:
+diff --git a/src/Cafe/Smash4/Smash4RoomCheck.inl b/src/Cafe/Smash4/Smash4RoomCheck.inl
+index 2515c9a..4e16235 100644
+--- a/src/Cafe/Smash4/Smash4RoomCheck.inl
++++ b/src/Cafe/Smash4/Smash4RoomCheck.inl
+@@ -101,6 +101,7 @@ static std::string RvOwnTextLocked()
+ 		std::unique_lock _l2(s_npMu);
+ 		t += s_npRoomKeys;                             // 0239: the controllers the game reads (ctl, ctl_own, ctl_extra; an older reader skips them)
+ 	}
++	t += MsRoomKeys();                                 // 0242: the modpack sync (modsync=1, ~msd; an older reader skips them)
+ 	return t;
+ }
+ static std::string RvKey(const std::string& text, const char* k)
+@@ -451,6 +452,7 @@ static void RvInstall()
+ 			"at once ('v'); an older build's PC drops both (nothing shown)", Smash4CpuMode::Name(ActiveSettings::GetCPUMode()), !c.known ?
+ 			std::string("") : c.forced ? fmt::format(", forced by 0236: the profile said {}", Smash4CpuMode::Name(c.profile)) : c.optOut ?
+ 			std::string(", CEMU_SMASH4_CPU_MODE=profile") : std::string());
++	MsInstall();                                       // 0242: the room's modpack sync (it needs the room check's 'V')
+ }
+ 
+ // (s_fp7Mu held: RmmSummary's)
+diff --git a/src/Cafe/Smash4/Smash4RoomMatch.inl b/src/Cafe/Smash4/Smash4RoomMatch.inl
+index c05e56b..ba73c9f 100644
+--- a/src/Cafe/Smash4/Smash4RoomMatch.inl
++++ b/src/Cafe/Smash4/Smash4RoomMatch.inl
+@@ -1826,6 +1826,7 @@ static void RmmSummary(std::ofstream& f)
+ 	RcSummary(f);                                  // 0197
+ 	MfSummary(f);                                  // 0235
+ 	RvSummary(f);                                  // 0236
++	MsSummary(f);                                  // 0242
+ }
+ 
+ static void RmmOff()
+diff --git a/src/gui/wxgui/CMakeLists.txt b/src/gui/wxgui/CMakeLists.txt
+index 3baf3e6..6ced1e1 100644
+--- a/src/gui/wxgui/CMakeLists.txt
++++ b/src/gui/wxgui/CMakeLists.txt
+@@ -98,6 +98,8 @@ add_library(CemuWxGui STATIC
+   Smash4ProfileIconPicker.h
+   Smash4FriendsWindow.cpp
+   Smash4FriendsWindow.h
++  Smash4ModSyncWindow.cpp
++  Smash4ModSyncWindow.h
+   MemorySearcherTool.cpp
+   MemorySearcherTool.h
+   PadViewFrame.cpp
+diff --git a/src/gui/wxgui/MainWindow.cpp b/src/gui/wxgui/MainWindow.cpp
+index e4b304d..b2460c7 100644
+--- a/src/gui/wxgui/MainWindow.cpp
++++ b/src/gui/wxgui/MainWindow.cpp
+@@ -24,6 +24,7 @@
+ #include "Smash4RoomWindow.h"                       // patch 0162: the netplay room window
+ #include "Smash4ProfileIconPicker.h"                // patch 0196: the profile picture's picker
+ #include "Smash4FriendsWindow.h"                    // patch 0213: the Friends window (Friend Codes)
++#include "Smash4ModSyncWindow.h"                    // patch 0242: the modpack sync's window (the room host's update, the tools)
+ 
+ #if BOOST_OS_LINUX || BOOST_OS_MACOS || BOOST_OS_BSD
+ #include "resource/embedded/resources.h"
+@@ -118,6 +119,7 @@ enum
+ 	MAINFRAME_MENU_ID_TOOLS_DOWNLOAD_MANAGER,
+ 	MAINFRAME_MENU_ID_TOOLS_EMULATED_USB_DEVICES,
+ 	MAINFRAME_MENU_ID_TOOLS_SMASH4_FRIENDS,         // patch 0213
++	MAINFRAME_MENU_ID_TOOLS_SMASH4_MODSYNC,         // patch 0242
+ 	// cpu
+ 	// cpu->timer speed
+ 	MAINFRAME_MENU_ID_TIMER_SPEED_1X = 20700,
+@@ -205,6 +207,7 @@ EVT_MENU(MAINFRAME_MENU_ID_TOOLS_TITLE_MANAGER, MainWindow::OnToolsInput)
+ EVT_MENU(MAINFRAME_MENU_ID_TOOLS_DOWNLOAD_MANAGER, MainWindow::OnToolsInput)
+ EVT_MENU(MAINFRAME_MENU_ID_TOOLS_EMULATED_USB_DEVICES, MainWindow::OnToolsInput)
+ EVT_MENU(MAINFRAME_MENU_ID_TOOLS_SMASH4_FRIENDS, MainWindow::OnToolsInput)
++EVT_MENU(MAINFRAME_MENU_ID_TOOLS_SMASH4_MODSYNC, MainWindow::OnToolsInput)
+ // cpu menu
+ EVT_MENU(MAINFRAME_MENU_ID_TIMER_SPEED_8X, MainWindow::OnDebugSetting)
+ EVT_MENU(MAINFRAME_MENU_ID_TIMER_SPEED_4X, MainWindow::OnDebugSetting)
+@@ -1568,6 +1571,9 @@ void MainWindow::OnToolsInput(wxCommandEvent& event)
+ 	case MAINFRAME_MENU_ID_TOOLS_SMASH4_FRIENDS:   // patch 0213: the Friends window
+ 		Smash4FriendsWindow::Open(this);
+ 		break;
++	case MAINFRAME_MENU_ID_TOOLS_SMASH4_MODSYNC:   // patch 0242: the modpack sync's window
++		Smash4ModSyncWindow::Open(this);
++		break;
+ 	break;
+ 	}
+ }
+@@ -1866,6 +1872,7 @@ void MainWindow::OnTimer(wxTimerEvent& event)
+ 	Smash4RoomWindow::Poll(this);                   // patch 0162: the netplay room (CEMU_SMASH4_NET_TRANSPORT=iroh)
+ 	Smash4ProfileIconPicker::Poll(this);            // patch 0196: the profile picture's picker (the Profile screen's Mii box)
+ 	Smash4FriendsWindow::Poll(this);                // patch 0213: Friend Codes (the friends service, this player's presence, the window)
++	Smash4ModSyncWindow::Poll(this);                // patch 0242: the room host's modpack offered, the download, the restart
+ 
+ 	if(m_update_available.valid() && future_is_ready(m_update_available))
+ 	{
+@@ -2291,6 +2298,7 @@ void MainWindow::RecreateMenu()
+ 	toolsMenu->Append(MAINFRAME_MENU_ID_TOOLS_DOWNLOAD_MANAGER, _("&Download Manager"));
+ 	toolsMenu->Append(MAINFRAME_MENU_ID_TOOLS_EMULATED_USB_DEVICES, _("&Emulated USB Devices"));
+ 	toolsMenu->Append(MAINFRAME_MENU_ID_TOOLS_SMASH4_FRIENDS, _("Smash 4 &friends (Friend Codes)"));   // patch 0213
++	toolsMenu->Append(MAINFRAME_MENU_ID_TOOLS_SMASH4_MODSYNC, _("Smash 4 &modpack (update, share)"));   // patch 0242
+ 
+ 	m_menuBar->Append(toolsMenu, _("&Tools"));
+ 
+diff --git a/src/gui/wxgui/Smash4ModSyncWindow.cpp b/src/gui/wxgui/Smash4ModSyncWindow.cpp
+new file mode 100644
+index 0000000..317a5fd
+--- /dev/null
++++ b/src/gui/wxgui/Smash4ModSyncWindow.cpp
+@@ -0,0 +1,343 @@
++// Smash 4: the modpack sync's window (patch 0242; Smash4ModSyncWindow.h)
++#include "wxgui/Smash4ModSyncWindow.h"
++#include "wxgui/wxgui.h"
++#include "Cafe/Smash4/Smash4ModSyncCemu.h"
++
++#include <wx/button.h>
++#include <wx/filedlg.h>
++#include <wx/gauge.h>
++#include <wx/msgdlg.h>
++#include <wx/sizer.h>
++#include <wx/stattext.h>
++
++#include <functional>
++
++Smash4ModSyncWindow* Smash4ModSyncWindow::s_open = nullptr;
++
++namespace
++{
++	using Stage = Smash4ModSync::OfferView::Stage;
++	std::filesystem::path PathOf(const wxString& s)
++	{
++		return Smash4ModSync::P8(std::string(s.utf8_str()));
++	}
++	wxString W(const std::string& s) { return wxString::FromUTF8(s); }
++	std::string Words(const Smash4ModSync::UpdateSummary& s)
++	{
++		std::string t = " - " + std::to_string(s.files) + " file(s) written, " + std::to_string(s.removed) + " removed\n";
++		t += s.exe ? " - the game's exe (cross_f.rpx) CHANGES\n" : " - the exe stays as it is\n";
++		if (s.packOps)
++			t += " - " + std::to_string(s.packOps) + " graphic pack(s) switched on / off in Cemu's settings\n";
++		t += " - " + Smash4ModSync::Bytes2(s.payload) + " to download\n";
++		return t;
++	}
++}
++
++void Smash4ModSyncWindow::Poll(wxWindow* parent)
++{
++	static uint32_t s_seenSeq = 0xFFFFFFFF;
++	static int s_seenStage = -1;
++	static bool s_reportShown = false;
++	const Smash4ModSyncCemu::RoomUi ui = Smash4ModSyncCemu::GetRoomUi();
++	if (ui.on && (ui.v.seq != s_seenSeq || (int)ui.v.stage != s_seenStage))
++	{
++		const bool show = (ui.v.stage == Stage::Offered || ui.v.stage == Stage::Staged || ui.v.stage == Stage::Failed) && (int)ui.v.stage != s_seenStage;
++		s_seenSeq = ui.v.seq;
++		s_seenStage = (int)ui.v.stage;
++		if (show)
++			Open(parent);
++	}
++	if (!s_reportShown)
++	{
++		s_reportShown = true;
++		if (!Smash4ModSyncCemu::StartReport().empty())
++			Open(parent);   // (what this start applied, once)
++	}
++	if (s_open)
++		s_open->Reload(false);
++}
++
++void Smash4ModSyncWindow::Open(wxWindow* parent)
++{
++	if (!s_open)
++		s_open = new Smash4ModSyncWindow(parent);
++	s_open->Reload(true);
++	s_open->Show();
++	s_open->Raise();
++}
++
++Smash4ModSyncWindow::Smash4ModSyncWindow(wxWindow* parent)
++	: wxDialog(parent, wxID_ANY, _("Smash 4 modpack"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER)
++{
++	auto* sizer = new wxBoxSizer(wxVERTICAL);
++	m_title = new wxStaticText(this, wxID_ANY, wxEmptyString);
++	m_title->SetFont(m_title->GetFont().Bold().Larger());
++	sizer->Add(m_title, 0, wxLEFT | wxRIGHT | wxTOP | wxEXPAND, 10);
++	m_body = new wxStaticText(this, wxID_ANY, wxEmptyString);
++	m_body->SetMinSize(wxSize(560, -1));
++	sizer->Add(m_body, 0, wxLEFT | wxRIGHT | wxTOP | wxEXPAND, 10);
++	m_gauge = new wxGauge(this, wxID_ANY, 1000);
++	sizer->Add(m_gauge, 0, wxLEFT | wxRIGHT | wxTOP | wxEXPAND, 10);
++
++	auto* answer = new wxBoxSizer(wxHORIZONTAL);
++	m_accept = new wxButton(this, wxID_ANY, _("Download and install"));
++	m_accept->Bind(wxEVT_BUTTON, &Smash4ModSyncWindow::OnAccept, this);
++	answer->Add(m_accept, 0, wxRIGHT, 6);
++	m_decline = new wxButton(this, wxID_ANY, _("Not now"));
++	m_decline->Bind(wxEVT_BUTTON, &Smash4ModSyncWindow::OnDecline, this);
++	answer->Add(m_decline, 0, wxRIGHT, 6);
++	m_restart = new wxButton(this, wxID_ANY, _("Restart Smash 4 now"));
++	m_restart->Bind(wxEVT_BUTTON, &Smash4ModSyncWindow::OnRestart, this);
++	answer->Add(m_restart, 0, wxRIGHT, 6);
++	answer->AddStretchSpacer();
++	m_check = new wxButton(this, wxID_ANY, _("Check with the host again"));
++	m_check->Bind(wxEVT_BUTTON, &Smash4ModSyncWindow::OnCheck, this);
++	answer->Add(m_check, 0);
++	sizer->Add(answer, 0, wxLEFT | wxRIGHT | wxTOP | wxEXPAND, 10);
++
++	sizer->Add(new wxStaticText(this, wxID_ANY, _("Outside a room (files sent by hand, e.g. on Discord): the player who needs the modpack "
++		"exports their state and sends it; the host makes an update for it and sends that back; the player imports it and restarts.")), 0,
++		wxLEFT | wxRIGHT | wxTOP | wxEXPAND, 10);
++	auto* tools = new wxBoxSizer(wxHORIZONTAL);
++	const wxString names[4] = { _("Export my state..."), _("Make an update for a friend..."), _("Import an update..."), _("Undo the last update") };
++	void (Smash4ModSyncWindow::*handlers[4])(wxCommandEvent&) = { &Smash4ModSyncWindow::OnExportState, &Smash4ModSyncWindow::OnExportUpdate,
++		&Smash4ModSyncWindow::OnImport, &Smash4ModSyncWindow::OnUndo };
++	for (int i = 0; i < 4; i++)
++	{
++		m_tools[i] = new wxButton(this, wxID_ANY, names[i]);
++		m_tools[i]->Bind(wxEVT_BUTTON, handlers[i], this);
++		tools->Add(m_tools[i], 0, wxRIGHT, 6);
++	}
++	sizer->Add(tools, 0, wxLEFT | wxRIGHT | wxTOP | wxEXPAND, 10);
++
++	m_status = new wxStaticText(this, wxID_ANY, wxEmptyString);
++	sizer->Add(m_status, 0, wxLEFT | wxRIGHT | wxTOP | wxEXPAND, 10);
++	auto* closeBtn = new wxButton(this, wxID_CLOSE, _("Close"));
++	closeBtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { Hide(); });
++	sizer->Add(closeBtn, 0, wxALL | wxALIGN_RIGHT, 10);
++	SetSizerAndFit(sizer);
++	CentreOnParent();
++	Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent&) { Hide(); });
++}
++
++Smash4ModSyncWindow::~Smash4ModSyncWindow()
++{
++	if (m_job.joinable())
++		m_job.join();
++	s_open = nullptr;
++}
++
++void Smash4ModSyncWindow::Reload(bool force)
++{
++	const Smash4ModSyncCemu::RoomUi ui = Smash4ModSyncCemu::GetRoomUi();
++	std::string pending;
++	const bool havePending = Smash4ModSync::HavePending(Smash4ModSyncCemu::Ws(), &pending);
++	const bool undoWanted = Smash4ModSyncCemu::UndoWanted();
++	std::string job;
++	double jobFrac = -1;
++	{
++		std::unique_lock _l(m_jobMu);
++		if (m_jobBusy || m_jobDone)
++		{
++			job = m_jobWhat + ": " + m_jobText;
++			jobFrac = m_jobBusy ? m_jobFrac : -1;
++		}
++	}
++	const std::string extra = pending + (undoWanted ? "u" : "") + job + Smash4ModSyncCemu::StartReport();
++	if (!force && ui.v.seq == m_shownSeq && (int)ui.v.stage == m_shownStage && extra == m_shownExtra && jobFrac < 0)
++		return;
++	m_shownSeq = ui.v.seq;
++	m_shownStage = (int)ui.v.stage;
++	m_shownExtra = extra;
++	const std::string host = ui.host.empty() ? std::string("The room host") : ui.host;
++	std::string title, body;
++	double frac = -1;
++	bool canAnswer = false, canRestart = havePending || undoWanted;
++	switch (ui.on ? ui.v.stage : Stage::None)
++	{
++	case Stage::Offered:
++		title = host + " can send you their modpack";
++		body = "Your game files differ from the host's (the room check), so a match can't start. " + host + "'s update makes yours the same:\n" +
++			Words(ui.v.summary) + "\nIt downloads between matches only. Nothing changes until you restart Smash 4; the files it replaces are kept "
++			"(Undo the last update puts them back).";
++		canAnswer = true;
++		break;
++	case Stage::Asking:
++	case Stage::Preparing:
++		title = "Asking " + host + " for their modpack";
++		body = ui.v.text.empty() ? std::string("Your files differ from the host's: asking it for an update.") : ui.v.text;
++		break;
++	case Stage::Downloading:
++		title = "Downloading " + host + "'s modpack";
++		body = Smash4ModSync::Bytes2(ui.v.have) + " of " + Smash4ModSync::Bytes2(ui.v.size) + (ui.v.paused ? " (paused: a match is under way)" :
++			"") + "\nYou can keep playing in the room; nothing changes until you restart Smash 4.";
++		frac = ui.v.size ? (double)ui.v.have / (double)ui.v.size : 0;
++		break;
++	case Stage::Verifying:
++		title = "Checking the update";
++		body = "Every file is checked against the host's hashes before anything is staged.";
++		break;
++	case Stage::Staged:
++		title = "The host's modpack is ready";
++		body = "It is downloaded and checked: " + ui.v.text + "\nRestart Smash 4 to use it: Cemu closes, starts again on the game and applies it "
++			"before the game loads. Join the room again after.";
++		break;
++	case Stage::NothingToDo:
++		title = "Nothing to download";
++		body = ui.v.text;
++		break;
++	case Stage::CantBuild:
++	case Stage::Failed:
++		title = ui.v.stage == Stage::Failed ? "The update didn't work" : "The host can't make an update for you";
++		body = ui.v.text + "\nNothing was changed on this PC.";
++		break;
++	case Stage::Declined:
++		title = "Update declined";
++		body = "Nothing was downloaded. A match can't start while the files differ; Check with the host again to see the offer again.";
++		break;
++	default:
++		title = havePending ? "An update is ready" : "Smash 4 modpack";
++		body = havePending ? pending + "\nRestart Smash 4 to apply it." : undoWanted ? std::string("The last update is undone when Smash 4 "
++			"restarts.") : std::string("In a With Friends room, Cemu checks your modpack against the host's and offers the host's update when "
++			"they differ.");
++		break;
++	}
++	if (const std::string r = Smash4ModSyncCemu::StartReport(); !r.empty() && !(ui.on && ui.v.stage != Stage::None))
++		body += "\n\nAt this start: " + r;
++	if (jobFrac >= 0)
++		frac = jobFrac;
++	m_title->SetLabel(W(title));
++	m_body->SetLabel(W(body));
++	m_body->Wrap(560);
++	m_gauge->SetValue(frac >= 0 ? (int)(frac * 1000) : 0);
++	m_gauge->Show(frac >= 0);
++	m_accept->Show(canAnswer);
++	m_decline->Show(canAnswer);
++	m_restart->Show(canRestart || (ui.on && ui.v.stage == Stage::Staged));
++	m_check->Show(ui.on && ui.v.stage != Stage::Downloading && ui.v.stage != Stage::Verifying);
++	for (wxButton* b : m_tools)
++		b->Enable(!m_jobBusy);
++	m_status->SetLabel(W(job));
++	m_status->Wrap(560);
++	Layout();
++	Fit();
++}
++
++void Smash4ModSyncWindow::OnAccept(wxCommandEvent&)
++{
++	Smash4ModSyncCemu::Answer(true);
++	Reload(true);
++}
++void Smash4ModSyncWindow::OnDecline(wxCommandEvent&)
++{
++	Smash4ModSyncCemu::Answer(false);
++	Reload(true);
++}
++void Smash4ModSyncWindow::OnCheck(wxCommandEvent&)
++{
++	Smash4ModSyncCemu::AskAgain();
++	Reload(true);
++}
++void Smash4ModSyncWindow::OnRestart(wxCommandEvent&)
++{
++	if (wxMessageBox(_("Smash 4 closes and Cemu starts again on the game, applying the update before it loads. Restart now?"),
++		_("Restart Smash 4"), wxYES_NO | wxICON_QUESTION, this) != wxYES)
++		return;
++	std::string why;
++	if (!Smash4ModSyncCemu::Relaunch(Smash4ModSyncCemu::RunningTitle(), why))
++	{
++		wxMessageBox(W(why), _("Restart Smash 4"), wxOK | wxICON_WARNING, this);
++		return;
++	}
++	if (wxWindow* main = GetParent())
++		main->Close(true);
++}
++
++void Smash4ModSyncWindow::RunJob(const std::string& what, std::function<bool(std::string&)> job)
++{
++	if (m_jobBusy.exchange(true))
++		return;
++	if (m_job.joinable())
++		m_job.join();
++	{
++		std::unique_lock _l(m_jobMu);
++		m_jobWhat = what;
++		m_jobText = "working...";
++		m_jobFrac = 0;
++		m_jobDone = false;
++	}
++	m_job = std::thread([this, job] {
++		std::string report;
++		const bool ok = job(report);
++		std::unique_lock _l(m_jobMu);
++		m_jobText = report;
++		m_jobOk = ok;
++		m_jobDone = true;
++		m_jobBusy = false;
++	});
++	Reload(true);
++}
++
++void Smash4ModSyncWindow::OnExportState(wxCommandEvent&)
++{
++	wxFileDialog d(this, _("Save this PC's modpack state"), wxEmptyString, "my_modpack.s4state", "Smash 4 modpack state (*.s4state)|*.s4state",
++		wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
++	if (d.ShowModal() != wxID_OK)
++		return;
++	const auto out = PathOf(d.GetPath());
++	RunJob("Export my state", [this, out](std::string& r) {
++		return Smash4ModSyncCemu::ExportState(out, r, [this](const std::string&, double f) { std::unique_lock _l(m_jobMu); m_jobFrac = f; });
++	});
++}
++void Smash4ModSyncWindow::OnExportUpdate(wxCommandEvent&)
++{
++	wxFileDialog in(this, _("The friend's state (.s4state)"), wxEmptyString, wxEmptyString, "Smash 4 modpack state (*.s4state)|*.s4state",
++		wxFD_OPEN | wxFD_FILE_MUST_EXIST);
++	if (in.ShowModal() != wxID_OK)
++		return;
++	wxFileDialog d(this, _("Save the update for the friend"), wxEmptyString, "modpack_update.s4mu", "Smash 4 modpack update (*.s4mu)|*.s4mu",
++		wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
++	if (d.ShowModal() != wxID_OK)
++		return;
++	const auto st = PathOf(in.GetPath()), out = PathOf(d.GetPath());
++	RunJob("Make an update for a friend", [this, st, out](std::string& r) {
++		return Smash4ModSyncCemu::ExportUpdate(st, out, r, [this](const std::string&, double f) { std::unique_lock _l(m_jobMu); m_jobFrac = f; });
++	});
++}
++void Smash4ModSyncWindow::OnImport(wxCommandEvent&)
++{
++	wxFileDialog in(this, _("Import a modpack update (.s4mu)"), wxEmptyString, wxEmptyString, "Smash 4 modpack update (*.s4mu)|*.s4mu",
++		wxFD_OPEN | wxFD_FILE_MUST_EXIST);
++	if (in.ShowModal() != wxID_OK)
++		return;
++	Smash4ModSync::UpdateSummary s;
++	Smash4ModSync::Manifest target;
++	std::string why;
++	if (!Smash4ModSync::ReadUpdateSummary(PathOf(in.GetPath()), s, &target, why))
++	{
++		wxMessageBox(W("This isn't a modpack update: " + why), _("Import an update"), wxOK | wxICON_WARNING, this);
++		return;
++	}
++	if (wxMessageBox(W("An update from " + (s.from.empty() ? std::string("(no name)") : s.from) + ":\n" + Words(s) + "\nCheck it and keep it "
++		"ready for the next start of Smash 4?"), _("Import an update"), wxYES_NO | wxICON_QUESTION, this) != wxYES)
++		return;
++	const auto u = PathOf(in.GetPath());
++	RunJob("Import an update", [this, u](std::string& r) {
++		return Smash4ModSyncCemu::ImportUpdate(u, r, [this](const std::string&, double f) { std::unique_lock _l(m_jobMu); m_jobFrac = f; });
++	});
++}
++void Smash4ModSyncWindow::OnUndo(wxCommandEvent&)
++{
++	std::string text;
++	if (!Smash4ModSync::HaveBackup(Smash4ModSyncCemu::Ws(), &text))
++	{
++		wxMessageBox(_("There is no update to undo."), _("Undo the last update"), wxOK | wxICON_INFORMATION, this);
++		return;
++	}
++	if (wxMessageBox(W("Put back " + text + " when Smash 4 restarts?"), _("Undo the last update"), wxYES_NO | wxICON_QUESTION, this) != wxYES)
++		return;
++	std::string why;
++	if (!Smash4ModSyncCemu::WantUndo(why))
++		wxMessageBox(W(why), _("Undo the last update"), wxOK | wxICON_WARNING, this);
++	Reload(true);
++}
+diff --git a/src/gui/wxgui/Smash4ModSyncWindow.h b/src/gui/wxgui/Smash4ModSyncWindow.h
+new file mode 100644
+index 0000000..35e0fa6
+--- /dev/null
++++ b/src/gui/wxgui/Smash4ModSyncWindow.h
+@@ -0,0 +1,63 @@
++#pragma once
++
++// Smash 4: the modpack sync's window (patch 0242; docs/modpack-sync.md in the Smash4ModdingTests repository). In a With Friends room it
++// opens by itself when the room host offers its modpack (the room check found this PC's exe, game files or packs differ): who it is from,
++// what it changes (files written / removed, whether the exe changes) and its download size, with Download and install / Not now; then the
++// download's progress (between matches only), and once it is checked, Restart Smash 4 now (Cemu starts again on the game and applies it
++// before the game loads). Outside netplay (Tools > Smash 4 modpack): export this PC's state for a host, make an update for a friend's state,
++// import an update (checked and staged, applied at the restart), undo the last update. MainWindow's timer calls Poll.
++#include <wx/dialog.h>
++#include <atomic>
++#include <cstdint>
++#include <functional>
++#include <mutex>
++#include <string>
++#include <thread>
++
++class wxStaticText;
++class wxButton;
++class wxGauge;
++
++class Smash4ModSyncWindow : public wxDialog
++{
++public:
++	static void Poll(wxWindow* parent);
++	static void Open(wxWindow* parent);
++
++private:
++	explicit Smash4ModSyncWindow(wxWindow* parent);
++	~Smash4ModSyncWindow() override;
++	void Reload(bool force);
++	void OnAccept(wxCommandEvent& event);
++	void OnDecline(wxCommandEvent& event);
++	void OnRestart(wxCommandEvent& event);
++	void OnCheck(wxCommandEvent& event);
++	void OnExportState(wxCommandEvent& event);
++	void OnExportUpdate(wxCommandEvent& event);
++	void OnImport(wxCommandEvent& event);
++	void OnUndo(wxCommandEvent& event);
++	void RunJob(const std::string& what, std::function<bool(std::string&)> job);
++
++	wxStaticText* m_title = nullptr;
++	wxStaticText* m_body = nullptr;
++	wxGauge* m_gauge = nullptr;
++	wxStaticText* m_status = nullptr;
++	wxButton* m_accept = nullptr;
++	wxButton* m_decline = nullptr;
++	wxButton* m_restart = nullptr;
++	wxButton* m_check = nullptr;
++	wxButton* m_tools[4] = {};
++	uint32_t m_shownSeq = 0xFFFFFFFF;
++	int m_shownStage = -1;
++	std::string m_shownExtra;
++
++	// a tool's job (hashing can take a while): its own thread, its result shown by Reload
++	std::thread m_job;
++	std::atomic<bool> m_jobBusy{ false };
++	std::mutex m_jobMu;
++	std::string m_jobWhat, m_jobText;
++	double m_jobFrac = 0;
++	bool m_jobDone = false, m_jobOk = false;
++
++	static Smash4ModSyncWindow* s_open;
++};
+diff --git a/src/main.cpp b/src/main.cpp
+index ab91559..8264a7f 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -25,6 +25,7 @@
+ 
+ #include "audio/IAudioAPI.h"
+ #include "audio/IAudioInputAPI.h"
++#include "Cafe/Smash4/Smash4ModSyncCemu.h"           // patch 0242: a waiting modpack update applied at the start
+ #if BOOST_OS_WINDOWS
+ #pragma comment(lib,"Dbghelp.lib")
+ #endif
+@@ -124,8 +125,13 @@ void CemuCommonInit()
+ 
+ 	WindowsInitCwd();
+     ExceptionHandler_Init();
++	// patch 0242: a Cemu started again to apply a modpack update waits for the one that started it to close (its settings saved first)
++	Smash4ModSyncCemu::WaitForOldCemu();
+ 	// read config
+ 	GetConfigHandle().Load();
++	// patch 0242: a waiting modpack update (or an undo) applied before the graphic packs load: no game runs, no file of the game is open
++	// (an apply cut short by a crash or a power cut put back first); the packs it switches set in the settings
++	Smash4ModSyncCemu::ApplyAtStart();
+ 	if (NetworkConfig::XMLExists())
+ 		n_config.Load();
+ 	// parallelize expensive init code

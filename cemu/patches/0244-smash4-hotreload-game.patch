@@ -1,0 +1,1048 @@
+diff --git a/src/Cafe/CMakeLists.txt b/src/Cafe/CMakeLists.txt
+index c8820e1..57b01ac 100644
+--- a/src/Cafe/CMakeLists.txt
++++ b/src/Cafe/CMakeLists.txt
+@@ -56,6 +56,7 @@ add_library(CemuCafe
+   Smash4/Smash4Logs.inl
+   Smash4/Smash4HotReload.cpp
+   Smash4/Smash4HotReload.h
++  Smash4/Smash4HotReload.inl
+   Smash4/Smash4ModSync.cpp
+   Smash4/Smash4ModSync.h
+   Smash4/Smash4ModSync.inl
+diff --git a/src/Cafe/CafeSystem.cpp b/src/Cafe/CafeSystem.cpp
+index 28d4797..ea98728 100644
+--- a/src/Cafe/CafeSystem.cpp
++++ b/src/Cafe/CafeSystem.cpp
+@@ -373,6 +373,7 @@ uint32 LoadSharedData()
+ }
+ 
+ namespace CafeSystem { fs::path Smash4ModSyncExeHost(std::string& where); }   // patch 0242 (below)
++namespace CafeSystem { void Smash4HotReloadTitleRoots(std::vector<Smash4Probe::HotReloadRoot>& roots); }   // patch 0244 (below)
+ 
+ void cemu_initForGame()
+ {
+@@ -453,6 +454,20 @@ void cemu_initForGame()
+ 			packs.push_back(std::move(info));
+ 		}
+ 		Smash4Probe::OnGraphicPacks(packs);
++		// patch 0244: hot reload's folders: each active pack's content/patch, then the title's own (update, base)
++		std::vector<Smash4Probe::HotReloadRoot> roots;
++		for (const auto& gp : GraphicPack2::GetActiveGraphicPacks())
++		{
++			std::error_code ec;
++			fs::path dir = gp->GetRulesPath();
++			dir = dir.remove_filename();
++			dir.append("content");
++			dir.append("patch");
++			if (fs::is_directory(dir, ec))
++				roots.push_back({ _pathToUtf8(dir), gp->GetFsPriority(), true, "pack:" + gp->GetVirtualPath() });
++		}
++		CafeSystem::Smash4HotReloadTitleRoots(roots);
++		Smash4Probe::OnHotReloadRoots(roots);
+ 	}
+ 	{
+ 		// patch 0242: the modpack sync's view of this title: the packs that change the game's memory, code or files, and the exe's file
+@@ -914,6 +929,24 @@ namespace CafeSystem
+ 
+ 	// patch 0242: the exe's file for the modpack sync: a plain folder title's code/<the exe> (the update's before the base's); empty when the
+ 	// title is a .wua / .wud / NUS (the sync can't write those)
++	// patch 0244: the title's own content/patch folders (a folder on the PC: not a .wua / .wud), below every graphic pack
++	void Smash4HotReloadTitleRoots(std::vector<Smash4Probe::HotReloadRoot>& roots)
++	{
++		auto one = [&](TitleInfo& t, const char* label) {
++			std::error_code ec;
++			if (!t.IsValid() || t.GetFormat() != TitleInfo::TitleDataFormat::HOST_FS)
++				return;
++			const fs::path dir = t.GetPath() / "content" / "patch";
++			if (fs::is_directory(dir, ec))
++				roots.push_back({ _pathToUtf8(dir), std::numeric_limits<int>::min(), false, label });
++		};
++		if (!sGameInfo_ForegroundTitle.IsValid())
++			return;
++		if (sGameInfo_ForegroundTitle.HasUpdate())
++			one(sGameInfo_ForegroundTitle.GetUpdate(), "title update");
++		one(sGameInfo_ForegroundTitle.GetBase(), "title base");
++	}
++
+ 	fs::path Smash4ModSyncExeHost(std::string& where)
+ 	{
+ 		where.clear();
+diff --git a/src/Cafe/Filesystem/fsc.h b/src/Cafe/Filesystem/fsc.h
+index 8b8ed5e..245df57 100644
+--- a/src/Cafe/Filesystem/fsc.h
++++ b/src/Cafe/Filesystem/fsc.h
+@@ -213,3 +213,4 @@ bool FSCDeviceHostFS_Mount(std::string_view mountPath, std::string_view hostTarg
+ // redirect device
+ void fscDeviceRedirect_map();
+ void fscDeviceRedirect_add(std::string_view virtualSourcePath, size_t fileSize, const fs::path& targetFilePath, sint32 priority);
++void fscDeviceRedirect_replace(std::string_view virtualSourcePath, size_t fileSize, const fs::path& targetFilePath, sint32 priority);   // patch 0244
+diff --git a/src/Cafe/Filesystem/fscDeviceRedirect.cpp b/src/Cafe/Filesystem/fscDeviceRedirect.cpp
+index 9c62d37..f8f1177 100644
+--- a/src/Cafe/Filesystem/fscDeviceRedirect.cpp
++++ b/src/Cafe/Filesystem/fscDeviceRedirect.cpp
+@@ -10,9 +10,11 @@ struct RedirectEntry
+ };
+ 
+ FSAFileTree<RedirectEntry> redirectTree;
++std::recursive_mutex redirectTreeMutex;             // patch 0244: hot reload adds entries while the game runs (Smash4HotReload.inl)
+ 
+ void fscDeviceRedirect_add(std::string_view virtualSourcePath, size_t fileSize, const fs::path& targetFilePath, sint32 priority)
+ {
++	std::unique_lock _l(redirectTreeMutex);
+ 	// check if source already has a redirection
+ 	RedirectEntry* existingEntry;
+ 	if (redirectTree.getFile(virtualSourcePath, existingEntry))
+@@ -27,11 +29,25 @@ void fscDeviceRedirect_add(std::string_view virtualSourcePath, size_t fileSize,
+ 	redirectTree.addFile(virtualSourcePath, fileSize, entry);
+ }
+ 
++// patch 0244: an entry put in whatever was there (hot reload's table for the game's refresh)
++void fscDeviceRedirect_replace(std::string_view virtualSourcePath, size_t fileSize, const fs::path& targetFilePath, sint32 priority)
++{
++	std::unique_lock _l(redirectTreeMutex);
++	RedirectEntry* existingEntry;
++	if (redirectTree.getFile(virtualSourcePath, existingEntry))
++	{
++		redirectTree.removeFile(virtualSourcePath);
++		delete existingEntry;
++	}
++	redirectTree.addFile(virtualSourcePath, fileSize, new RedirectEntry(targetFilePath, priority));
++}
++
+ class fscDeviceTypeRedirect : public fscDeviceC
+ {
+ 	FSCVirtualFile* fscDeviceOpenByPath(std::string_view path, FSC_ACCESS_FLAG accessFlags, void* ctx, sint32* fscStatus) override
+ 	{
+ 		RedirectEntry* redirectionEntry;
++		std::unique_lock _l(redirectTreeMutex);     // patch 0244
+ 
+ 		if (HAS_FLAG(accessFlags, FSC_ACCESS_FLAG::OPEN_FILE) && redirectTree.getFile(path, redirectionEntry))
+ 			return FSCVirtualFile_Host::OpenFile(redirectionEntry->dstPath, accessFlags, *fscStatus);
+diff --git a/src/Cafe/GraphicPack/GraphicPack2.h b/src/Cafe/GraphicPack/GraphicPack2.h
+index ce6545b..9464816 100644
+--- a/src/Cafe/GraphicPack/GraphicPack2.h
++++ b/src/Cafe/GraphicPack/GraphicPack2.h
+@@ -106,6 +106,7 @@ public:
+ 	bool IsActivated() const { return m_activated; }
+ 	sint32 GetVersion() const { return m_version; }
+ 	const fs::path GetRulesPath() const { return m_rulesPath; }
++	sint32 GetFsPriority() const { return m_fs_priority; }   // patch 0244: hot reload's view of the redirect tree
+ 	std::string GetNormalizedPathString() const;
+ 	bool RequiresRestart(bool changeEnableState, bool changePreset);
+ 	bool Reload();
+diff --git a/src/Cafe/Smash4/Smash4HotReload.inl b/src/Cafe/Smash4/Smash4HotReload.inl
+new file mode 100644
+index 0000000..cc00739
+--- /dev/null
++++ b/src/Cafe/Smash4/Smash4HotReload.inl
+@@ -0,0 +1,808 @@
++// patch 0244: hot reload of mod files for local testing (Smash4HotReload.h, docs/hot-reload-research.md). Included inside namespace
++// Smash4Probe. A watcher thread polls the mod folders (the graphic packs' content/patch and the title's own) and makes a plan when a batch of
++// changes has settled; the game's own thread applies it at two safe points:
++//   R 0x02FBA350 (stwu r1,-0x28(r1)): a training reset, before the fighters are put back (the scripts they run are bound again after it):
++//     the ACMD files swapped in the fighters' and weapons' script sets, fighter_param*.bin read and parsed again, new files added to the
++//     game's table (the game's own refresh 0x032DBD38, CEMU_SMASH4_HOTRELOAD_NEW=game);
++//   M 0x02E4E654 (mflr r0): a battle's set-up, before its holders and params are made: every changed file's node brought to the new file
++//     (its loaded copy replaced or its sizes set), so the match loads it; our ACMD buffers freed (no holder exists then).
++// Off under netplay and rollback: never placed when CEMU_SMASH4_NET / CEMU_SMASH4_RB is set at the install, and each safe point does
++// nothing (the displaced word only) in a room, a session or any rollback mode. Once anything was applied, a room's rollback refuses this PC
++// (RvCanRunHere: the files differ from the ones Cemu started with and hashed) until Cemu restarts.
++
++namespace HR = Smash4HotReload;
++
++constexpr uint32 HR_RESET = 0x02FBA350, HR_RESET_WORD = 0x9421FFD8;    // the training reset (a virtual: 0x1014B3DC, 0x1014B9FC)
++constexpr uint32 HR_SETUP = 0x02E4E654, HR_SETUP_WORD = 0x7C0802A6;    // the battle's set-up (callers 0x0290FFA0, 0x02912F2C, 0x02FF67A8)
++constexpr uint8 HR_MODE_TRAINING = 0x18;
++
++// the code the plan relies on (the same in cross_f v288 and the modpack's exes)
++static const RbF2Word s_hrWords[] = {
++	{ HR_RESET, HR_RESET_WORD, "stwu r1,-0x28(r1): the training reset's first word (R)" },
++	{ HR_SETUP, HR_SETUP_WORD, "mflr r0: the battle set-up's first word (M)" },
++	{ 0x02BEE1CC, 0x9421FFE0, "stwu r1,-0x20(r1): the ACMD set (0x02BEE1CC: a file's CRCs converted in place, its first node reused)" },
++	{ 0x02BEE27C, 0x2C060002, "cmpwi r6, 2: the set converts a file whose +4 is 2" },
++	{ 0x02BEE2DC, 0x901F0004, "stw r0, 4(r31): ... and writes +4 = 1" },
++	{ 0x02E41EB4, 0x907F0430, "stw r3, 0x430(r31): the fighter holder's common game.bin data word" },
++	{ 0x02E41EF4, 0x907F043C, "stw r3, 0x43c(r31): ... common effect.bin" },
++	{ 0x02E41F34, 0x907F0438, "stw r3, 0x438(r31): ... common sound.bin" },
++	{ 0x02E41F74, 0x907F0434, "stw r3, 0x434(r31): ... common expression.bin" },
++	{ 0x032D48C8, 0x7C0802A6, "mflr r0: a node's block allocated (0x032D48C8)" },
++	{ 0x032D4C18, 0x7C0802A6, "mflr r0: a node's alignment" },
++	{ 0x032D403C, 0x7C0802A6, "mflr r0: a node's block freed" },
++	{ 0x032D3FE8, 0x7C0802A6, "mflr r0: a node's heap" },
++	{ 0x032D3578, 0x7C0802A6, "mflr r0: a block's owner set" },
++	{ 0x032D4488, 0x7C0802A6, "mflr r0: a block freed" },
++	{ 0x032DBD38, 0x9421FE70, "stwu r1,-0x190(r1): the resource table's refresh (0x032DBD38)" },
++	{ 0x032DB358, 0x9421FDA0, "stwu r1,-0x260(r1): its merge (0x032DB358)" },
++	{ 0x02EA5BC0, 0x7C0802A6, "mflr r0: FighterParamManager's read of fighter_param*.bin (0x02EA5BC0)" },
++	{ 0x03374578, 0x7C0802A6, "mflr r0: operator new" },
++	{ 0x0337460C, 0x2C030000, "cmpwi r3, 0: operator delete" },
++};
++
++enum HrMode : uint32 { HR_OFF = 0, HR_ON = 1, HR_LOG = 2 };
++static uint32 s_hrMode = HR_OFF;
++static bool s_hrNewGame = true, s_hrParamsAtReset = true, s_hrReplaceLoaded = true;
++static uint32 s_hrPollMs = 500, s_hrSettleMs = 1500;
++static std::atomic<bool> s_hrPlaced{ false }, s_hrRun{ false }, s_hrDirtyFlag{ false };
++static std::mutex s_hrMu;                         // what follows
++static std::vector<HR::Root> s_hrRoots;
++static bool s_hrRootsSet = false;
++static std::map<std::string, HR::Table> s_hrBoot; // the tables as the game started (by name: "resource(us_en)")
++static std::map<std::string, HR::Bytes> s_hrBootRaw;
++static HR::Table s_hrLive;                        // what the running game's nodes say (the boot table, then each apply's)
++static std::string s_hrLiveName;
++static bool s_hrLiveSet = false;
++static std::set<std::string> s_hrChanged;         // the paths changed since the last apply
++static HR::Plan s_hrPlan;                         // the last plan (s_hrPlanReady)
++static bool s_hrPlanReady = false;
++static uint32 s_hrPlanId = 0;
++static HR::Bytes s_hrTableRaw;                    // the new table's bytes (the plan's)
++static std::map<std::string, HR::Item> s_hrNodeWork;   // items whose node still has the old file (the next safe point brings it)
++static std::map<std::string, uint32> s_hrDeferred;     // ... and how many safe points found it locked
++static std::vector<uint32> s_hrOurs;              // our ACMD buffers (freed at a set-up with no holder)
++static std::thread s_hrThread;
++static std::ofstream s_hrLog;
++static uint32 s_hrApplied = 0;
++
++static void HrLog(const std::string& t)
++{
++	const std::string s = HR::Scrub(t);
++	Log("[hr] {}", s);
++	std::unique_lock _l(LogMutex());
++	if (s_hrLog.is_open())
++	{
++		s_hrLog << s << '\n';
++		s_hrLog.flush();
++	}
++}
++template<typename... T>
++static void HrLogF(fmt::format_string<T...> f, T&&... args)
++{
++	HrLog(fmt::format(f, std::forward<T>(args)...));
++}
++static void HrOsd(const std::string& t, uint32 ms = 9000)
++{
++	HrLog("on screen: " + t);
++	RbOsd("Hot reload: " + t, ms, false);
++}
++
++// on: a safe point may apply (local play only); why: the reason it may not
++static bool HrAllowedNow(std::string& why)
++{
++	why.clear();
++	if (s_hrMode == HR_OFF || !s_hrPlaced)
++		why = "off";
++	else if (s_rbMode != RB_OFF)
++		why = "a rollback mode is on (CEMU_SMASH4_RB / CEMU_SMASH4_NET)";
++	else if (RbNetOn() || RmmNet() || s_rbSession)
++		why = "a netplay session";
++	else
++	{
++		std::unique_lock _l(s_npRoomMu);
++		if (s_npInRoom || s_npAtRoom.load())
++			why = "in a room";
++	}
++	return why.empty();
++}
++// (RvCanRunHere) the files differ from the ones this Cemu run started with
++static bool HrDirty(std::string& why)
++{
++	if (!s_hrDirtyFlag)
++		return false;
++	why = "hot reload changed this game's mod files since Cemu started (smash4_hotreload.log): restart Cemu before netplay";
++	return true;
++}
++
++// ---- the guest, for Smash4HotReload's steps: Cemu's memory, the game's functions called on this thread ----
++struct HrGuest final : HR::Guest
++{
++	bool Mapped(uint32_t a, uint32_t n) override { return RbFp4Mapped(a, n); }
++	uint8_t R8(uint32_t a) override { return memory_readU8(a); }
++	uint16_t R16(uint32_t a) override { return memory_readU16(a); }
++	uint32_t R32(uint32_t a) override { return memory_readU32(a); }
++	void W16(uint32_t a, uint16_t v) override { memory_writeU16(a, v); }
++	void W32(uint32_t a, uint32_t v) override { memory_writeU32(a, v); }
++	void Write(uint32_t a, const uint8_t* d, size_t n) override { memcpy(memory_getPointerFromVirtualOffset(a), d, n); }
++	uint32_t Call(uint32_t fn, std::vector<uint32_t> a) override
++	{
++		if (!PPCInterpreter_getCurrentInstance())
++			return 0;
++		a.resize(6, 0);
++		RbPcScope sc("0244's hot reload (a game function on its own thread)", a[0], fn, 0, s_frame);
++		return PPCCoreCallback(fn, a[0], a[1], a[2], a[3], a[4], a[5]);
++	}
++	void Log(const std::string& t) override { HrLog(t); }
++};
++
++// a bl's target as Cemu relocated it (an import's stub: OSLockMutex / OSUnlockMutex)
++static uint32 HrBlTarget(uint32 at)
++{
++	const uint32 w = memory_readU32(at);
++	if ((w & 0xFC000003) != 0x48000001)
++		return 0;
++	return at + (uint32)((sint32)((w & 0x03FFFFFC) << 6) >> 6);
++}
++
++static bool HrReadFile(const HR::DiskFile& f, HR::Bytes& out, std::string& why)
++{
++	std::ifstream in(f.host, std::ios::binary);
++	if (!in)
++	{
++		why = "can't be opened";
++		return false;
++	}
++	out.resize((size_t)f.size);
++	in.read((char*)out.data(), (std::streamsize)out.size());
++	if ((uint64)in.gcount() != f.size)
++	{
++		why = "shorter than listed (still being written?)";
++		return false;
++	}
++	char extra;
++	if (in.read(&extra, 1))
++	{
++		why = "longer than listed (still being written?)";
++		return false;
++	}
++	return true;
++}
++
++// the region the game's tables are named after ("(us_en)"), once the context is up ("" before)
++static std::string HrRegion()
++{
++	const uint32 ctx = RbFp4Mapped(HR::A::CTX_PTR) ? memory_readU32(HR::A::CTX_PTR) : 0;
++	if (!ctx || !RbFp4Mapped(ctx + HR::A::CTX_REGION, 8))
++		return std::string();
++	HrGuest g;
++	std::string r;
++	return HR::ReadFixedString(g, ctx + HR::A::CTX_REGION, r) ? r : std::string();
++}
++
++// (s_hrMu) the live table chosen: the boot table named after the game's region (else the only one)
++static bool HrPickLiveLocked()
++{
++	if (s_hrLiveSet)
++		return true;
++	const std::string region = HrRegion();
++	std::string name = "resource" + region;
++	if (!s_hrBoot.count(name))
++	{
++		if (region.empty() && s_hrBoot.size() == 1)
++			name = s_hrBoot.begin()->first;
++		else
++			return false;
++	}
++	s_hrLive = s_hrBoot[name];
++	s_hrLiveName = name;
++	s_hrLiveSet = true;
++	HrLogF("0244: the running game's table: {} ({} entries, timestamp {}), as the mod folder had it when the game started", name,
++		s_hrLive.e.size(), s_hrLive.ts);
++	return true;
++}
++
++// ---- the watcher's thread ----
++static void HrThreadMain()
++{
++	HR::Watcher::Options o;
++	{
++		std::unique_lock _l(s_hrMu);
++		o.roots = s_hrRoots;
++	}
++	o.settleMs = s_hrSettleMs;
++	HR::Watcher w(o);
++	std::string why;
++	if (!w.Start(why))
++	{
++		HrLogF("0244: the watcher couldn't list the mod folders ({}): hot reload off this run", why);
++		return;
++	}
++	{
++		std::unique_lock _l(s_hrMu);
++		for (auto& [p, f] : w.Baseline())
++			if (w.IsTable(p))
++			{
++				HR::Bytes raw;
++				HR::Table t;
++				if (HrReadFile(f, raw, why) && HR::ParseTable(raw, t, why))
++				{
++					s_hrBoot[p] = std::move(t);
++					s_hrBootRaw[p] = std::move(raw);
++				}
++				else
++					HrLogF("0244: the table {} couldn't be read at the start ({}): files it lists can't be checked", p, why);
++			}
++	}
++	size_t files = w.Baseline().size();
++	HrLogF("0244: watching {} file(s) in {} folder(s) ({}; a poll every {} ms, a batch {} ms after its last change; the tables: {})", files,
++		o.roots.size(), [&] {
++			std::string t;
++			for (const HR::Root& r : o.roots)
++				t += (t.empty() ? "" : ", ") + r.label + (r.redirect ? fmt::format(" priority {}", r.priority) : std::string(" (lowest)"));
++			return t;
++		}(), s_hrPollMs, s_hrSettleMs, [&] {
++			std::unique_lock _l(s_hrMu);
++			std::string t;
++			for (auto& [n, tb] : s_hrBoot)
++				t += (t.empty() ? "" : ", ") + fmt::format("{} ({} entries)", n, tb.e.size());
++			return t.empty() ? std::string("none") : t;
++		}());
++	while (s_hrRun)
++	{
++		for (uint32 slept = 0; slept < s_hrPollMs && s_hrRun; slept += 50)
++			std::this_thread::sleep_for(std::chrono::milliseconds(50));
++		if (!s_hrRun)
++			break;
++		std::set<std::string> changed;
++		HR::Listing listing;
++		std::string note;
++		if (!w.Poll(changed, listing, note))
++		{
++			if (!note.empty() && note != "waiting for the table")
++				HrLogF("0244: poll: {}", note);
++			continue;
++		}
++		const auto t0 = std::chrono::steady_clock::now();
++		std::unique_lock _l(s_hrMu);
++		if (!HrPickLiveLocked())
++		{
++			HrLog("0244: a batch of changes, but the game's table isn't known yet (its region not read): kept for the next one");
++			s_hrChanged.insert(changed.begin(), changed.end());
++			w.Accept(listing);
++			continue;
++		}
++		s_hrChanged.insert(changed.begin(), changed.end());
++		// the table now (the live one's name)
++		std::unique_ptr<HR::Table> now;
++		HR::Bytes nowRaw;
++		std::string tableWhy;
++		if (auto it = listing.find(s_hrLiveName); it != listing.end())
++		{
++			auto b = s_hrBootRaw.find(s_hrLiveName);
++			HR::Bytes raw;
++			if (HrReadFile(it->second, raw, tableWhy))
++			{
++				if (b == s_hrBootRaw.end() || raw != b->second)
++				{
++					now = std::make_unique<HR::Table>();
++					if (!HR::ParseTable(raw, *now, tableWhy))
++						now.reset();
++					else
++						nowRaw = std::move(raw);
++				}
++			}
++			if (!tableWhy.empty())
++			{
++				HrLogF("0244: the table {} can't be read now ({}): the next change tries again", s_hrLiveName, tableWhy);
++				continue;                             // (not accepted: polled again)
++			}
++		}
++		else
++		{
++			HrLogF("0244: the table {} is gone from the mod folder: nothing applied (the game would hang loading files it lists)", s_hrLiveName);
++			continue;
++		}
++		HR::Plan plan = HR::MakePlan(s_hrLive, now.get(), listing, s_hrChanged, HrReadFile, s_hrNewGame);
++		w.Accept(listing);
++		plan.tableName = s_hrLiveName;
++		s_hrTableRaw = std::move(nowRaw);
++		const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++		HrLogF("0244: batch {}: {} path(s) changed{} (read in {:.0f} ms): {}", s_hrPlanId + 1, s_hrChanged.size(), now ? ", the table too" : "",
++			ms, plan.Line());
++		if (now)
++			for (const HR::TableChange& c : HR::DiffTables(s_hrLive, *now))
++				HrLogF("0244:   table: {} {} ({})", c.type == HR::TableChange::Added ? "added  " : c.type == HR::TableChange::Removed ? "removed" :
++					c.type == HR::TableChange::Flags ? "flags  " : "changed", c.path, c.note);
++		for (const HR::Item& it : plan.items)
++			HrLogF("0244:   {} [{}] {}{}: {}", HR::WhenName(it.when), HR::KindName(it.kind), it.path, it.isNew ? " (new)" : it.sizeChanged ?
++				fmt::format(" ({} -> {} bytes)", it.live.dec, it.now.dec) : std::string(), it.why);
++		for (const std::string& r : plan.refused)
++			HrLogF("0244:   refused: {}", r);
++		std::string gate;
++		if (HrAllowedNow(gate))
++			HrOsd(plan.fatal ? "can't load the changes: " + plan.fatalWhy : plan.Line() + (s_hrMode == HR_LOG ? " (logged only)" :
++				": reset the training (or start a match) to load them"), 8000);
++		s_hrPlan = std::move(plan);
++		s_hrPlanReady = true;
++		s_hrPlanId++;
++	}
++}
++
++static void HrMaybeStart()
++{
++	std::unique_lock _l(s_hrMu);
++	if (!s_hrPlaced || !s_hrRootsSet || s_hrRun || s_hrMode == HR_OFF)
++		return;
++	if (s_hrRoots.empty())
++	{
++		HrLog("0244: no mod folder to watch (no active graphic pack with content/patch, no title folder on the PC): hot reload idle");
++		return;
++	}
++	s_hrRun = true;
++	s_hrThread = std::thread(HrThreadMain);
++}
++
++static void HrStop()
++{
++	s_hrRun = false;
++	if (s_hrThread.joinable())
++		s_hrThread.join();
++}
++
++// ---- the safe points ----
++struct HrRegs
++{
++	uint32 gpr[32];
++	uint32 lr, ctr;
++	uint8 cr[32];
++	FPR_t fpr[32];
++	explicit HrRegs(PPCInterpreter_t* h)
++	{
++		memcpy(fpr, h->fpr, sizeof(fpr));
++		memcpy(gpr, h->gpr, sizeof(gpr));
++		lr = h->spr.LR;
++		ctr = h->spr.CTR;
++		memcpy(cr, h->cr, sizeof(cr));
++	}
++	void Restore(PPCInterpreter_t* h) const
++	{
++		memcpy(h->gpr, gpr, sizeof(gpr));
++		h->spr.LR = lr;
++		h->spr.CTR = ctr;
++		memcpy(h->cr, cr, sizeof(cr));
++		memcpy(h->fpr, fpr, sizeof(fpr));
++	}
++};
++
++// the context's mutex held (OSLockMutex is recursive: the resource functions lock it themselves)
++struct HrCtxLock
++{
++	HrGuest& g;
++	uint32 mutex = 0, unlock = 0;
++	HrCtxLock(HrGuest& gg, uint32 ctx) : g(gg)
++	{
++		const uint32 lock = HrBlTarget(HR::A::CALL_LOCK);
++		unlock = HrBlTarget(HR::A::CALL_UNLOCK);
++		mutex = RbFp4Mapped(ctx + HR::A::CTX_MUTEX) ? memory_readU32(ctx + HR::A::CTX_MUTEX) : 0;
++		if (mutex && lock && unlock)
++			g.Call(lock, { mutex });
++		else
++			mutex = 0;
++	}
++	~HrCtxLock()
++	{
++		if (mutex)
++			g.Call(unlock, { mutex });
++	}
++};
++
++// (s_hrMu) every node-work item's node brought to its new file; lockedOk: false at a reset (a loaded file may be in use)
++static void HrNodeWorkLocked(HrGuest& g, uint32 ctx, bool between, std::vector<std::string>& done, std::vector<std::string>& restart)
++{
++	for (auto it = s_hrNodeWork.begin(); it != s_hrNodeWork.end();)
++	{
++		HR::Item& item = it->second;
++		const uint32 node = HR::FindNode(g, ctx, item.path);
++		std::string why;
++		HR::NodeResult r = HR::NodeResult::NoNode;
++		const HR::NodeInfo before = HR::ReadNode(g, node);
++		if (node && !between && before.loaded())
++		{
++			++it;                                     // a reset: a loaded copy may be in use: the next match's set-up
++			continue;
++		}
++		if (node && before.loaded() && !s_hrReplaceLoaded)
++		{
++			HrLogF("0244: {}: loaded ({}): left as it is (CEMU_SMASH4_HOTRELOAD_LOADED=keep): needs a restart", item.path, before.Text());
++			restart.push_back(item.path);
++			it = s_hrNodeWork.erase(it);
++			continue;
++		}
++		if (node)
++			r = HR::RefreshNode(g, ctx, node, item, why);
++		HrLogF("0244: {}: {} ({}{})", item.path, HR::NodeResultName(r), node ? before.Text() : std::string("the game has no node for it"),
++			why.empty() ? std::string() : "; " + why);
++		if (r == HR::NodeResult::Deferred)
++		{
++			if (++s_hrDeferred[item.path] >= 2)
++			{
++				restart.push_back(item.path);
++				HrLogF("0244: {}: still in use at {} safe points: the game keeps it loaded (needs a restart; kept for a later set-up)",
++					item.path, s_hrDeferred[item.path]);
++			}
++			++it;
++			continue;
++		}
++		if (r == HR::NodeResult::Failed)
++		{
++			restart.push_back(item.path);
++			++it;
++			continue;
++		}
++		if (r == HR::NodeResult::NoNode && !item.isNew)
++		{
++			restart.push_back(item.path);
++			it = s_hrNodeWork.erase(it);
++			continue;
++		}
++		HR::Plan one;
++		one.items.push_back(item);
++		HR::ApplyToLive(s_hrLive, one, { item.path });
++		s_hrDeferred.erase(item.path);
++		done.push_back(item.path);
++		it = s_hrNodeWork.erase(it);
++	}
++}
++
++// (s_hrMu) new files: the game's own refresh given the new table with the running game's entries as they are (it adds the new nodes only)
++static bool HrNewFilesLocked(HrGuest& g, uint32 ctx, const std::vector<const HR::Item*>& news, std::string& why)
++{
++	if (s_hrTableRaw.empty())
++	{
++		why = "the table didn't change";
++		return false;
++	}
++	// 1. every new file reachable at its game path (a graphic pack's: added to Cemu's redirect tree)
++	for (const HR::Item* it : news)
++	{
++		const std::string vpath = "vol/content/patch/" + it->path;
++		if (it->disk.redirect)
++			fscDeviceRedirect_add(vpath, it->disk.size, it->disk.host, it->disk.priority);
++		if (!fsc_doesFileExist(("/" + vpath).c_str()))
++		{
++			why = it->path + " can't be opened at /" + vpath + " (the game would retry it forever)";
++			return false;
++		}
++	}
++	// 2. the table the refresh reads: the new one with the running game's entries as they are
++	HR::Bytes crafted;
++	uint32 added = 0;
++	const uint32 ts = s_hrLive.ts + 0x100 + s_hrApplied;
++	if (!HR::CraftTable(s_hrTableRaw, s_hrLive, ts, crafted, added, why))
++		return false;
++	const fs::path dir = ActiveSettings::GetUserDataPath("smash4_hotreload");
++	std::error_code ec;
++	fs::create_directories(dir, ec);
++	const fs::path file = dir / s_hrLiveName;
++	{
++		std::ofstream out(file, std::ios::binary | std::ios::trunc);
++		out.write((const char*)crafted.data(), (std::streamsize)crafted.size());
++		if (!out)
++		{
++			why = "the table for the refresh couldn't be written in Cemu's folder";
++			return false;
++		}
++	}
++	const std::string tvpath = "vol/content/patch/" + s_hrLiveName;
++	fscDeviceRedirect_replace(tvpath, crafted.size(), file, 0x7FFFFFFF);
++	if (!fsc_doesFileExist(("/" + tvpath).c_str()))
++	{
++		why = "the table can't be opened at /" + tvpath;
++		return false;
++	}
++	std::string region = HrRegion();
++	if ("resource" + region != s_hrLiveName)
++	{
++		why = "the game's region (" + region + ") doesn't name " + s_hrLiveName;
++		return false;
++	}
++	HrLogF("0244: new files: {} added to the table the refresh reads ({} bytes, timestamp {}; the running game's {} entries as it has them); "
++		"the game's refresh 0x032DBD38 called, its DIRECT root /vol/content/patch/", added, crafted.size(), ts, s_hrLive.e.size());
++	const auto clock = [] { return (double)NowNs() / 1e6; };
++	const HR::DevRefreshResult r = HR::DevRefresh(g, ctx, ts, HrBlTarget(HR::A::CALL_LOCK), HrBlTarget(HR::A::CALL_UNLOCK), clock);
++	HrLogF("0244: the game's refresh: {} in {:.1f} ms; DIRECT nodes {} -> {}{}", r.ran ? "took the new table" : "did NOT take it", r.ms,
++		r.directBefore, r.directAfter, r.why.empty() ? std::string() : " (" + r.why + ")");
++	if (!r.ran)
++	{
++		why = r.why;
++		return false;
++	}
++	for (const HR::Item* it : news)
++	{
++		const uint32 node = HR::FindNode(g, ctx, it->path);
++		HrLogF("0244:   {}: {}", it->path, node ? HR::ReadNode(g, node).Text() : std::string("NO node after the refresh"));
++	}
++	return true;
++}
++
++// a safe point (the game's thread, inside the hooked function's first word): reset true = the training reset, else a battle's set-up
++static void HrSafePoint(bool reset)
++{
++	std::string why;
++	if (!HrAllowedNow(why))
++		return;
++	const uint32 ctx = RbFp4Mapped(HR::A::CTX_PTR) ? memory_readU32(HR::A::CTX_PTR) : 0;
++	if (!ctx || !RbFp4Mapped(ctx, 0x134000))
++		return;
++	const uint8 mode = RbFp4Mapped(RB_NG_MODE_AT, 1) ? memory_readU8(RB_NG_MODE_AT) : 0xFF;
++	if (reset && mode != HR_MODE_TRAINING)
++		return;
++	std::unique_lock _l(s_hrMu);
++	if (!s_hrPlanReady && s_hrNodeWork.empty() && (reset || s_hrOurs.empty()))
++		return;
++	HrGuest g;
++	const char* where = reset ? "the training reset" : "a battle's set-up";
++	if (!reset && !s_hrOurs.empty())
++	{
++		const size_t n = s_hrOurs.size();
++		if (HR::FreeOurs(g, s_hrOurs, why))
++			HrLogF("0244: {}: our {} ACMD buffer(s) freed (no holder exists)", where, n);
++		else
++			HrLogF("0244: {}: our ACMD buffers kept ({})", where, why);
++	}
++	std::vector<std::string> reloaded, nextMatch, restart, refused;
++	if (s_hrPlanReady)
++	{
++		HR::Plan plan = std::move(s_hrPlan);
++		s_hrPlanReady = false;
++		if (plan.fatal)
++		{
++			HrOsd("nothing loaded: " + plan.fatalWhy, 12000);
++			return;
++		}
++		if (s_hrMode == HR_LOG)
++		{
++			HrOsd(plan.Line() + " (CEMU_SMASH4_HOTRELOAD=log: nothing applied)");
++			return;
++		}
++		s_hrChanged.clear();
++		s_hrDirtyFlag = true;
++		s_hrApplied++;
++		HrCtxLock lock(g, ctx);
++		std::map<std::string, const HR::Item*> acmd;
++		std::vector<const HR::Item*> params, news;
++		for (const HR::Item& it : plan.items)
++		{
++			if (it.when == HR::When::Restart || it.when == HR::When::Refused)
++			{
++				restart.push_back(it.path);
++				continue;
++			}
++			if (it.disk.redirect)                     // a pack's file Cemu's redirect tree didn't have (added to a pack since): the game reads it
++				fscDeviceRedirect_add("vol/content/patch/" + it.path, it.disk.size, it.disk.host, it.disk.priority);
++			if (it.isNew)
++			{
++				news.push_back(&it);
++				continue;
++			}
++			if (it.kind == HR::Kind::Acmd && reset)
++				acmd[it.path] = &it;
++			if (it.kind == HR::Kind::FighterParam && reset && s_hrParamsAtReset)
++				params.push_back(&it);
++			s_hrNodeWork[it.path] = it;               // the node: now (not loaded, or a set-up) or at the next set-up
++		}
++		refused = plan.refused;
++		if (!acmd.empty())
++		{
++			const HR::SwapResult sr = HR::SwapAcmd(g, ctx, acmd, s_hrOurs);
++			for (const std::string& l : sr.lines)
++				HrLogF("0244: ACMD: {}", l);
++			HrLogF("0244: ACMD at {}: {} file(s) swapped ({} set nodes), {} failed; {} not in this match's sets (the next match loads them)",
++				where, sr.swapped, sr.setNodes, sr.failed, acmd.size() - sr.swapped - sr.failed);
++			for (const std::string& p : sr.paths)
++				reloaded.push_back(p);
++		}
++		if (!params.empty())
++		{
++			// their nodes first (released after each read: not locked), then the manager reads them again
++			bool all = true;
++			for (const HR::Item* it : params)
++			{
++				const uint32 node = HR::FindNode(g, ctx, it->path);
++				std::string w;
++				const HR::NodeResult r = node ? HR::RefreshNode(g, ctx, node, *it, w) : HR::NodeResult::NoNode;
++				HrLogF("0244: params: {}: {}{}", it->path, HR::NodeResultName(r), w.empty() ? std::string() : " (" + w + ")");
++				if (r == HR::NodeResult::Sized || r == HR::NodeResult::Replaced || r == HR::NodeResult::Same)
++				{
++					s_hrNodeWork.erase(it->path);
++					HR::Plan one;
++					one.items.push_back(*it);
++					HR::ApplyToLive(s_hrLive, one, { it->path });
++				}
++				else
++					all = false;
++			}
++			const uint32 mgr = memory_readU32(HR::A::PARAM_MGR);
++			if (all && mgr && RbFp4Mapped(mgr, 0x40B0))
++			{
++				const double t0 = (double)NowNs() / 1e6;
++				g.Call(HR::A::PARAM_REBIND, { mgr });
++				HrLogF("0244: params: FighterParamManager 0x{:08x} read fighter_param*.bin again ({:.1f} ms); a value a fighter copied when it was "
++					"made keeps the old one until the next match", mgr, (double)NowNs() / 1e6 - t0);
++				for (const HR::Item* it : params)
++					reloaded.push_back(it->path);
++			}
++			else
++				for (const HR::Item* it : params)
++					nextMatch.push_back(it->path);
++		}
++		if (!news.empty())
++		{
++			if (HrNewFilesLocked(g, ctx, news, why))
++			{
++				std::set<std::string> paths;
++				for (const HR::Item* it : news)
++					paths.insert(it->path), nextMatch.push_back(it->path);
++				HR::ApplyToLive(s_hrLive, plan, paths);
++			}
++			else
++			{
++				HrLogF("0244: new files NOT added ({}): they need a restart", why);
++				for (const HR::Item* it : news)
++					restart.push_back(it->path);
++			}
++		}
++	}
++	std::vector<std::string> done, late;
++	{
++		HrCtxLock lock(g, ctx);
++		HrNodeWorkLocked(g, ctx, !reset, done, late);
++	}
++	for (const std::string& p : done)
++		if (std::find(reloaded.begin(), reloaded.end(), p) == reloaded.end() && std::find(nextMatch.begin(), nextMatch.end(), p) == nextMatch.end())
++			(reset ? nextMatch : reloaded).push_back(p);
++	for (auto& [p, it] : s_hrNodeWork)
++		if (std::find(reloaded.begin(), reloaded.end(), p) == reloaded.end() && std::find(late.begin(), late.end(), p) == late.end())
++			nextMatch.push_back(p);
++	for (const std::string& p : late)
++		restart.push_back(p);
++	auto uniq = [](std::vector<std::string>& v) {
++		std::sort(v.begin(), v.end());
++		v.erase(std::unique(v.begin(), v.end()), v.end());
++	};
++	uniq(reloaded), uniq(nextMatch), uniq(restart);
++	auto names = [](const std::vector<std::string>& v) {
++		std::string t;
++		for (size_t k = 0; k < v.size() && k < 3; k++)
++		{
++			const size_t s = v[k].find_last_of('/');
++			const size_t s2 = s == std::string::npos || s == 0 ? std::string::npos : v[k].find_last_of('/', s - 1);
++			t += (t.empty() ? "" : ", ") + (s2 == std::string::npos ? v[k] : v[k].substr(s2 + 1));
++		}
++		return v.size() > 3 ? t + fmt::format(" +{}", v.size() - 3) : t;
++	};
++	std::string line;
++	if (!reloaded.empty())
++		line += fmt::format("{} {}: {}", reset ? "reloaded" : "loaded for this match", reloaded.size(), names(reloaded));
++	if (!nextMatch.empty())
++		line += fmt::format("{}next match {}: {}", line.empty() ? "" : "; ", nextMatch.size(), names(nextMatch));
++	if (!restart.empty())
++		line += fmt::format("{}needs a restart {}: {}", line.empty() ? "" : "; ", restart.size(), names(restart));
++	if (!refused.empty())
++		line += fmt::format("{}refused {} (smash4_hotreload.log)", line.empty() ? "" : "; ", refused.size());
++	if (!line.empty())
++		HrOsd(line, 12000);
++}
++
++static void HLE_HrReset(PPCInterpreter_t* hCPU)
++{
++	{
++		const HrRegs regs(hCPU);
++		HrSafePoint(true);
++		regs.Restore(hCPU);
++	}
++	RunDisplaced(hCPU, HR_RESET, HR_RESET_WORD);
++}
++static void HLE_HrSetup(PPCInterpreter_t* hCPU)
++{
++	{
++		const HrRegs regs(hCPU);
++		HrSafePoint(false);
++		regs.Restore(hCPU);
++	}
++	RunDisplaced(hCPU, HR_SETUP, HR_SETUP_WORD);
++}
++
++static void HrRegisterHLE()
++{
++	osLib_addFunction("smash4probe", "hrReset", HLE_HrReset);
++	osLib_addFunction("smash4probe", "hrSetup", HLE_HrSetup);
++}
++
++static void HrInstall()
++{
++	HrStop();
++	s_hrPlaced = false;
++	{
++		std::unique_lock _l(s_hrMu);
++		s_hrBoot.clear(), s_hrBootRaw.clear(), s_hrChanged.clear(), s_hrNodeWork.clear(), s_hrDeferred.clear(), s_hrOurs.clear();
++		s_hrLive = HR::Table();
++		s_hrLiveSet = s_hrPlanReady = false;
++		s_hrTableRaw.clear();
++		s_hrApplied = 0;
++	}
++	s_hrDirtyFlag = false;
++	const char* m = Setting("CEMU_SMASH4_HOTRELOAD");
++	s_hrMode = !m || !*m || IEq(m, "on") || IEq(m, "auto") || !strcmp(m, "1") ? HR_ON : IEq(m, "log") ? HR_LOG : HR_OFF;
++	const char* nw = Setting("CEMU_SMASH4_HOTRELOAD_NEW");
++	s_hrNewGame = !(nw && IEq(nw, "restart"));
++	const char* pm = Setting("CEMU_SMASH4_HOTRELOAD_PARAMS");
++	s_hrParamsAtReset = !(pm && IEq(pm, "match"));
++	const char* lm = Setting("CEMU_SMASH4_HOTRELOAD_LOADED");
++	s_hrReplaceLoaded = !(lm && IEq(lm, "keep"));
++	uint32 v;
++	if (ParseEnv("CEMU_SMASH4_HOTRELOAD_POLL_MS", v))
++		s_hrPollMs = (std::max)(100u, (std::min)(v, 10000u));
++	if (ParseEnv("CEMU_SMASH4_HOTRELOAD_SETTLE_MS", v))
++		s_hrSettleMs = (std::max)(200u, (std::min)(v, 30000u));
++	if (s_hrMode == HR_OFF)
++	{
++		Log("[hr] 0244: hot reload off (CEMU_SMASH4_HOTRELOAD=off)");
++		return;
++	}
++	const char* net = Setting("CEMU_SMASH4_NET");
++	const char* rb = Setting("CEMU_SMASH4_RB");
++	if ((net && *net && !RbSettingIsOff(net)) || (rb && *rb && !RbSettingIsOff(rb)) || s_rbMode != RB_OFF)
++	{
++		s_hrMode = HR_OFF;
++		Log("[hr] 0244: hot reload off: netplay / rollback is set for this run (CEMU_SMASH4_NET / CEMU_SMASH4_RB): its hooks not placed");
++		return;
++	}
++	std::string bad;
++	if (!RbNgWordsOk(s_hrWords, std::size(s_hrWords), bad) || !HrBlTarget(HR::A::CALL_LOCK) || !HrBlTarget(HR::A::CALL_UNLOCK))
++	{
++		s_hrMode = HR_OFF;
++		Log("[hr] 0244: hot reload NOT placed (this exe's code isn't the one read: {})", bad.empty() ? std::string("the mutex calls") : bad);
++		return;
++	}
++	if (!HookExact(HR_RESET, HR_RESET_WORD, "hrReset", "the training reset (0244 R)"))
++		return;
++	if (!HookExact(HR_SETUP, HR_SETUP_WORD, "hrSetup", "a battle's set-up (0244 M)"))
++	{
++		memory_writeU32(HR_RESET, HR_RESET_WORD);
++		return;
++	}
++	{
++		std::unique_lock _l(LogMutex());
++		s_hrLog.close();
++		s_hrLog.open(ActiveSettings::GetUserDataPath("smash4_hotreload.log"), std::ios::out | std::ios::trunc);
++	}
++	s_hrPlaced = true;
++	HrLogF("0244: install: hot reload {} (local play only: never in a room, a netplay session or a rollback mode); R 0x{:08x} the training "
++		"reset, M 0x{:08x} a battle's set-up; {} words as read; new files: {} (CEMU_SMASH4_HOTRELOAD_NEW); fighter params at a reset: {} "
++		"(CEMU_SMASH4_HOTRELOAD_PARAMS); a file the game has loaded: {} (CEMU_SMASH4_HOTRELOAD_LOADED)", s_hrMode == HR_LOG ?
++		"logging only (CEMU_SMASH4_HOTRELOAD=log)" : "on", HR_RESET, HR_SETUP, std::size(s_hrWords), s_hrNewGame ?
++		"the game's own refresh (game)" : "need a restart (restart)", s_hrParamsAtReset ? "yes" : "no (match)", s_hrReplaceLoaded ?
++		"its copy replaced at a set-up (replace)" : "kept: a restart (keep)");
++	HrMaybeStart();
++}
++
++// (CafeSystem.cpp, at the title's start) the folders to watch
++void OnHotReloadRoots(const std::vector<HotReloadRoot>& roots)
++{
++	{
++		std::unique_lock _l(s_hrMu);
++		s_hrRoots.clear();
++		for (const HotReloadRoot& r : roots)
++		{
++			HR::Root x;
++			x.dir = _utf8ToPath(r.dir);
++			x.priority = r.priority;
++			x.redirect = r.redirect;
++			x.label = r.label;
++			s_hrRoots.push_back(x);
++		}
++		s_hrRootsSet = true;
++	}
++	HrMaybeStart();
++}
+diff --git a/src/Cafe/Smash4/Smash4Probe.cpp b/src/Cafe/Smash4/Smash4Probe.cpp
+index 03bfee0..6cd4c88 100644
+--- a/src/Cafe/Smash4/Smash4Probe.cpp
++++ b/src/Cafe/Smash4/Smash4Probe.cpp
+@@ -18,6 +18,7 @@
+ #include "Cafe/Smash4/Smash4NetPads.h"              // patch 0239: the controllers Cemu presents in netplay
+ #include "Cafe/Smash4/Smash4ModSync.h"              // patch 0242: the modpack sync (the room's offers: Smash4ModSync.inl)
+ #include "Cafe/Smash4/Smash4ModSyncCemu.h"
++#include "Cafe/Smash4/Smash4HotReload.h"            // patch 0244: hot reload of mod files for local testing (Smash4HotReload.inl)
+ #include "Cafe/Filesystem/fsc.h"                     // patch 0127: the hello's file hashes
+ #include "Cafe/HW/Latte/Core/LatteOverlay.h"         // patch 0127: netplay's messages on screen
+ #include "Cafe/OS/RPL/rpl_structs.h"                // patch 0007
+@@ -191,6 +192,8 @@ namespace Smash4Probe
+ 	static std::string MsRoomKeys();              // 0242: the modpack sync's 'V' keys (modsync=1, ~msd: its modpack's digest)
+ 	static void MsInstall();                      // 0242: the room's modpack sync (Smash4ModSync.inl, below)
+ 	static void MsSummary(std::ofstream& f);
++	static bool HrDirty(std::string& why);        // 0244: hot reload changed the mod files this run (Smash4HotReload.inl, below)
++	static void HrStop();
+ 	static std::string s_rbOffWhy;                // 0236: why this battle's Rb_SessionInit turned rollback off (its own words)
+ 	// patch 0216 (Smash4FriendRooms.inl, below): Friend Codes stage 2, the roles decided in the game (Friends on, no F6 role)
+ 	static std::atomic<bool> s_frOn{ false };     // the mode is on for this game (RmmRoomNetRole at the install)
+@@ -40869,11 +40872,13 @@ namespace Smash4Probe
+ #include "Cafe/Smash4/Smash4AddFriend.inl"         // patch 0214: the Online menu's Add Friend button
+ #include "Cafe/Smash4/Smash4AddFriendAuto.inl"     // patch 0221: its data made on the files the game loads
+ #include "Cafe/Smash4/Smash4WaitingPlates.inl"     // patch 0225: the waiting stage's plates: no heart, the players' names and pictures
++#include "Cafe/Smash4/Smash4HotReload.inl"         // patch 0244: hot reload of mod files for local testing
+ 
+ 	static void RegisterDeterminismHLE()
+ 	{
+ 		AfRegisterHLE();                                          // 0214: the Online menu's Add Friend button
+ 		AfaRegisterHLE();                                         // 0221: its data made on the files the game loads
++		HrRegisterHLE();                                          // 0244: hot reload's safe points
+ 		WpRegisterHLE();                                          // 0225: the waiting stage's plates
+ 		RmqRegisterHLE();                                         // 0187: the room's Quit, the waiting stage's probe
+ 		RmmRegisterHLE();                                         // 0189: the room's match on the rollback session
+@@ -41321,6 +41326,7 @@ namespace Smash4Probe
+ 			s_net.Abort("Cemu is stopping the game (0200)");
+ 		s_net.CutLinger();                            // 0231: a linger under way ends at the logic thread's next pass
+ 		s_rbMirrorThread.Join();                      // 0231: the mirror's thread (host memory only) done
++		HrStop();                                     // 0244: hot reload's watcher (files only)
+ 		Log("[rm] 0200: the title is shutting down: the probe's threads stopped touching the game's memory{}", net ?
+ 			"; the netplay session asked to end" : "");
+ 	}
+@@ -41348,6 +41354,7 @@ namespace Smash4Probe
+ 			PiInstall();                              // 0196: the profile picture (after 0184's: its position 8)
+ 			AfInstall();                              // 0214: the Online menu's Add Friend button
+ 			AfaInstall();                             // 0221: its data made on the files the game loads (after 0214's)
++			HrInstall();                              // 0244: hot reload of mod files (local play only)
+ 			return;
+ 		}
+ 		s_log.open(ActiveSettings::GetUserDataPath("smash4_probe.log"), std::ios::out | std::ios::trunc);
+@@ -41408,6 +41415,7 @@ namespace Smash4Probe
+ 			PiInstall();                              // 0196: the profile picture (after 0184's: its position 8)
+ 			AfInstall();                              // 0214: the Online menu's Add Friend button
+ 			AfaInstall();                             // 0221: its data made on the files the game loads (after 0214's)
++			HrInstall();                              // 0244: hot reload of mod files (local play only)
+ 			return;
+ 		}
+ 		s_active = true;
+@@ -41425,6 +41433,7 @@ namespace Smash4Probe
+ 		PiInstall();                              // 0196: the profile picture (after 0184's: its position 8)
+ 		AfInstall();                              // 0214: the Online menu's Add Friend button
+ 		AfaInstall();                             // 0221: its data made on the files the game loads (after 0214's)
++		HrInstall();                              // 0244: hot reload of mod files (local play only)
+ 	}
+ }
+ 
+diff --git a/src/Cafe/Smash4/Smash4Probe.h b/src/Cafe/Smash4/Smash4Probe.h
+index 17901a3..9bf5cb6 100644
+--- a/src/Cafe/Smash4/Smash4Probe.h
++++ b/src/Cafe/Smash4/Smash4Probe.h
+@@ -24,6 +24,16 @@ namespace Smash4Probe
+ 		std::string contentDir;       // its content folder (the host's path, UTF-8) when it replaces game files, else empty
+ 	};
+ 	void OnGraphicPacks(const std::vector<GraphicPackInfo>& packs);
++	// patch 0244: hot reload's folders (from CafeSystem.cpp after OnGraphicPacks): each active pack's content/patch (in Cemu's order, with
++	// its fsPriority: the redirect tree's), then the title's own content/patch folders (update, base: below every pack)
++	struct HotReloadRoot
++	{
++		std::string dir;              // the host folder (UTF-8)
++		int priority = 0;
++		bool redirect = false;        // a graphic pack's (Cemu's redirect tree)
++		std::string label;            // "pack:<name>" / "title update" / "title base" (logs: never the host path)
++	};
++	void OnHotReloadRoots(const std::vector<HotReloadRoot>& roots);
+ 	// patch 0155: one controller per PC. From CafeSystem.cpp right after OnGraphicPacks: the KPAD channel Cemu should put a Wii U Pro
+ 	// Controller with no device on for the netplay stand-in (CEMU_SMASH4_NET_PADS=remap, its channel empty in Cemu, the channels before it
+ 	// all used so the new controller lands there), -1 when none is wanted (why: the reason, empty when netplay isn't on); playerIndex: the
+diff --git a/src/Cafe/Smash4/Smash4RoomCheck.inl b/src/Cafe/Smash4/Smash4RoomCheck.inl
+index 4e16235..5db9c01 100644
+--- a/src/Cafe/Smash4/Smash4RoomCheck.inl
++++ b/src/Cafe/Smash4/Smash4RoomCheck.inl
+@@ -77,6 +77,8 @@ static bool RvCanRunHere(std::string& why)
+ 		why = "its room matches are set to the base game's (CEMU_SMASH4_ROOM_MATCH=pia)";
+ 	else if (!s_rmmOn)
+ 		why = "its room-match hooks weren't placed (an exe these patches don't know: the probe log's \"[rm] 0189: NOT placed\" line)";
++	else
++		HrDirty(why);                                 // 0244: its mod files changed by hot reload since Cemu started
+ 	return why.empty();
+ }
+ 

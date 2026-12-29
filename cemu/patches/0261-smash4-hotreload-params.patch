@@ -1,0 +1,635 @@
+diff --git a/src/Cafe/Smash4/Smash4HotReload.cpp b/src/Cafe/Smash4/Smash4HotReload.cpp
+index 07b5820..e074860 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.cpp
++++ b/src/Cafe/Smash4/Smash4HotReload.cpp
+@@ -2450,4 +2450,351 @@ namespace Smash4HotReload
+ 		const size_t s = rest.find('/');
+ 		return s == std::string::npos ? std::string() : rest.substr(s + 1);
+ 	}
++	// ---------------------------------------------------------------- patch 0261: data/param/ files read again by the game's own parse
++	bool IsParamFile(const std::string& path)
++	{
++		const std::string b = UnderRoot(path), leaf = Leaf(path);
++		return StartsWith(b, "param/") && EndsWith(leaf, ".bin") && KindOf(path) != Kind::FighterParam && leaf != "ui_button_sequence.bin";
++	}
++	std::string ParamGamePath(const std::string& path)
++	{
++		return StartsWith(path, "data/") || StartsWith(path, "data(") ? UnderRoot(path) : path;
++	}
++
++	bool ParamShapeOf(const Bytes& b, std::vector<uint64_t>& shape, size_t& end, std::string& why)
++	{
++		shape.clear();
++		why.clear();
++		end = 0;
++		const size_t n = b.size();
++		auto rd = [&](size_t at) { return RdBe(&b[at]); };
++		size_t p = 0;
++		if (n >= 8 && b[0] == 0xFF)
++		{
++			// 0x033B452C: 0xFF, three bytes, a count of names (each a NUL-ended string and a word), then the values
++			shape.push_back(0xFF00000000ull | rd(0));
++			const uint32_t names = rd(4);
++			p = 8;
++			for (uint32_t k = 0; k < names; k++)
++			{
++				size_t e = p;
++				while (e < n && b[e])
++					e++;
++				if (e + 5 > n)
++				{
++					why = "its header's names run past its end";
++					return false;
++				}
++				shape.push_back(0xFE00000000ull | (Fnv(&b[p], e + 5 - p) & 0xFFFFFFFF));
++				p = e + 5;
++			}
++		}
++		while (p < n)
++		{
++			const uint8_t t = b[p];
++			static const uint8_t sz[8] = { 0, 1, 1, 2, 2, 4, 4, 4 };
++			if (t >= 1 && t <= 7)
++			{
++				if (p + 1 + sz[t] > n)
++				{
++					why = "a value runs past its end";
++					return false;
++				}
++				shape.push_back(t);
++				p += 1 + sz[t];
++			}
++			else if (t == 8 || t == 0x20)
++			{
++				if (p + 5 > n)
++				{
++					why = "a value runs past its end";
++					return false;
++				}
++				const uint32_t c = rd(p + 1);
++				if (t == 8)
++				{
++					if (p + 5 + (uint64_t)c > n)
++					{
++						why = "a string runs past its end";
++						return false;
++					}
++					shape.push_back((8ull << 32) | (Fnv(&b[p + 5], c) & 0xFFFFFFFF));
++					shape.push_back((9ull << 32) | c);
++					p += 5 + c;
++				}
++				else
++				{
++					shape.push_back((0x20ull << 32) | c);
++					p += 5;
++				}
++			}
++			else if (t == 0 && std::all_of(b.begin() + p, b.end(), [](uint8_t c) { return c == 0; }))
++				break;                                   // (a copy served longer than the file: zeros after it)
++			else
++			{
++				char at[48];
++				snprintf(at, sizeof(at), "a byte 0x%02x at 0x%x", t, (unsigned)p);
++				why = std::string(at) + " that isn't a value's type";
++				return false;
++			}
++		}
++		end = p;
++		if (shape.empty())
++		{
++			why = "no values";
++			return false;
++		}
++		return true;
++	}
++
++	bool SameParamShape(const Bytes& running, const Bytes& now, std::string& why)
++	{
++		std::vector<uint64_t> a, b;
++		size_t ea = 0, eb = 0;
++		std::string w;
++		if (!ParamShapeOf(running, a, ea, w))
++		{
++			why = "the game's copy isn't read as values (" + w + ")";
++			return false;
++		}
++		if (!ParamShapeOf(now, b, eb, w))
++		{
++			why = "the new file isn't read as values (" + w + ")";
++			return false;
++		}
++		uint32_t group = 0;
++		for (size_t k = 0; k < a.size() && k < b.size(); k++)
++		{
++			if ((a[k] >> 32) == 0x20)
++				group++;
++			if (a[k] == b[k])
++				continue;
++			const uint64_t ta = a[k] >> 32, tb = b[k] >> 32;
++			if (ta == 0x20 && tb == 0x20)
++				why = "group " + std::to_string(group) + " has " + std::to_string((uint32_t)b[k]) + " entries, the game's " +
++					std::to_string((uint32_t)a[k]) + " (the game's parse would make that group again)";
++			else if ((ta == 8 || ta == 9) && ta == tb)
++				why = "a text value changed (its string would be made again)";
++			else if (ta >= 0xFE && ta == tb)
++				why = "its header changed";
++			else
++				why = "value " + std::to_string(k + 1) + "'s type changed (a value added or removed)";
++			return false;
++		}
++		if (a.size() != b.size())
++		{
++			why = std::to_string(b.size()) + " values, the game's " + std::to_string(a.size()) + " (values added or removed)";
++			return false;
++		}
++		if (ea != eb)
++		{
++			why = "its length changed";
++			return false;
++		}
++		return true;
++	}
++
++	bool ParamCallbackRefused(uint32_t cb, std::string& why)
++	{
++		// the callbacks of the exe's param objects (0x033B4314's 365 callers, the word stored at +0xC after each) whose reading reaches no
++		// allocation but a group's or a string's (only when its count / bytes change) and the parse's own temporaries: read for 0261 in
++		// the user's cross_f.rpx (any other reader, e.g. a code cave's, is refused); the other 11 parse other files or allocate in their reading (0x021FC0AC 0x023150A0 0x023CEB54
++		// 0x023DC924 0x024DD238 0x02528BAC 0x026B0C84 0x026B60AC 0x02818570 0x02CB14EC 0x02EB8134)
++		static const uint32_t ok[] = {
++			0x02020A24, 0x02023F84, 0x02028448, 0x0209F000, 0x020E6C8C, 0x020EECE8, 0x02156524, 0x02156528, 0x0216766C, 0x02167718,
++			0x02167764, 0x02167840, 0x021678D4, 0x021CFF98, 0x021D02F4, 0x021E02F0, 0x021E2EF8, 0x0220FD5C, 0x0222428C, 0x0223A4EC,
++			0x022473BC, 0x02290474, 0x023802DC, 0x023803A0, 0x02380434, 0x023804E4, 0x02380600, 0x0238077C, 0x023807B0, 0x023807E4,
++			0x02380818, 0x023C0ADC, 0x023C1174, 0x023C9480, 0x023CB5F0, 0x023CC888, 0x023D41D8, 0x023D420C, 0x023D6BA0, 0x023D8B18,
++			0x023D9A84, 0x023DC188, 0x023DC7C0, 0x023DE078, 0x023E0A40, 0x023E0B10, 0x023E18FC, 0x023E53EC, 0x023E7444, 0x023EB48C,
++			0x023F04F0, 0x023F17AC, 0x023F5734, 0x02402DC0, 0x0240CA3C, 0x02418F38, 0x02419720, 0x0241AEEC, 0x0243A8F4, 0x02446B20,
++			0x0245E748, 0x0248E64C, 0x0248E680, 0x024B92E8, 0x024DC884, 0x024DC8C0, 0x024DCA94, 0x024F7864, 0x024FB168, 0x0250BD98,
++			0x02514E30, 0x02528410, 0x02528A48, 0x0253FF7C, 0x0255F518, 0x02565598, 0x0256B498, 0x0257DBA4, 0x02589CB0, 0x02592A30,
++			0x025A3394, 0x025A6310, 0x025AA31C, 0x025B41F4, 0x025C5030, 0x025CB9E8, 0x025CD478, 0x025DDBC8, 0x025E3410, 0x025E7800,
++			0x025F0744, 0x025F0748, 0x025F558C, 0x0264B708, 0x0264D7C0, 0x02681F88, 0x0268228C, 0x02682350, 0x0268AF64, 0x026963DC,
++			0x02699A84, 0x026AF48C, 0x026AF6D0, 0x026AF9D4, 0x026AFB88, 0x026AFDCC, 0x026AFF80, 0x026B0284, 0x026B0588, 0x026B08BC,
++			0x026B0A70, 0x026B4CA4, 0x026B4EE8, 0x026B51EC, 0x026B53A0, 0x026B55E4, 0x026B5798, 0x026B5A9C, 0x026B5C50, 0x026B5DA4,
++			0x026B5F88, 0x026F399C, 0x027FF2A4, 0x0281A3D0, 0x0281C82C, 0x0281D548, 0x028251F0, 0x02825284, 0x02825318, 0x028253AC,
++			0x0282E0B4, 0x0283BF34, 0x0283C0F0, 0x0284FF04, 0x02862424, 0x028632DC, 0x028FDA6C, 0x028FEFCC, 0x0293A854, 0x0293A888,
++			0x0293BC7C, 0x0293C2EC, 0x0293C320, 0x0293DB60, 0x029408F8, 0x02940EFC, 0x02941258, 0x029417CC, 0x02941F94, 0x02942F34,
++			0x02943EE4, 0x02944AFC, 0x02944DA0, 0x029452F4, 0x029452F8, 0x02945334, 0x02945368, 0x02945880, 0x02945F48, 0x02946168,
++			0x02946760, 0x0294721C, 0x02948754, 0x02948788, 0x02949878, 0x02949C48, 0x0294A654, 0x02967BE4, 0x0297B11C, 0x029A383C,
++			0x029FCC78, 0x02A09444, 0x02A1BD3C, 0x02A65BD8, 0x02A6A30C, 0x02A6A340, 0x02A7D32C, 0x02A91A84, 0x02AB39E0, 0x02ABB894,
++			0x02ABBCAC, 0x02ABC1D4, 0x02ABC448, 0x02ABC6E0, 0x02ABC978, 0x02ABCBBC, 0x02ABCF08, 0x02ABD25C, 0x02ABD59C, 0x02ABD978,
++			0x02ABDDE8, 0x02BF3E60, 0x02C9453C, 0x02C9C71C, 0x02CA2F30, 0x02CA4BB4, 0x02CA9240, 0x02CAD290, 0x02CB47C8, 0x02CBD8F8,
++			0x02CCDF94, 0x02CD1E14, 0x02CD770C, 0x02CDCB24, 0x02CDCBB8, 0x02CE0A9C, 0x02CE253C, 0x02CE8A9C, 0x02CF22A0, 0x02CF2B34,
++			0x02D0AE14, 0x02D0EB64, 0x02D12C98, 0x02D1A138, 0x02D237BC, 0x02D88CCC, 0x02D9E398, 0x02DC6EDC, 0x02DC6F10, 0x02DF2754,
++			0x02DF2758, 0x02DF275C, 0x02DF2760, 0x02DF2764, 0x02DF2768, 0x02DF276C, 0x02DFADD8, 0x02DFAE0C, 0x02DFAE40, 0x02DFAE74,
++			0x02DFAE78, 0x02DFAE7C, 0x02DFAE80, 0x02DFAE84, 0x02DFAE88, 0x02DFAE8C, 0x02DFAE90, 0x02E11604, 0x02EA91C8, 0x02EA91CC,
++			0x02EA9714, 0x02EA9778, 0x02EA9864, 0x02EA9B68, 0x02EA9F5C, 0x02EAA530, 0x02EAA894, 0x02EAAB68, 0x02EAAF5C, 0x02EAB320,
++			0x02EAB680, 0x02EABA44, 0x02EABD78, 0x02EAC1CC, 0x02EAC530, 0x02EAC97C, 0x02EACC20, 0x02EACEC4, 0x02EAD168, 0x02EAD49C,
++			0x02EAD878, 0x02EADB7C, 0x02EADF10, 0x02EAE364, 0x02EAE728, 0x02EAE99C, 0x02EAECA0, 0x02EAEF14, 0x02EAF458, 0x02EAF78C,
++			0x02EAFB08, 0x02EAFFBC, 0x02EB03E0, 0x02EB07A4, 0x02EB0B68, 0x02EB0ECC, 0x02EB1268, 0x02EB15FC, 0x02EB1A68, 0x02EB1CDC,
++			0x02EB2010, 0x02EB241C, 0x02EB27B0, 0x02EB2C1C, 0x02EB2F68, 0x02EB338C, 0x02EB36F0, 0x02EB3A54, 0x02EB3CC8, 0x02EB3FCC,
++			0x02EB43C0, 0x02EB4C94, 0x02EB50E8, 0x02EB53BC, 0x02EB5750, 0x02EB5B2C, 0x02EB5E90, 0x02EB6104, 0x02EB6438, 0x02EB66DC,
++			0x02EB6A10, 0x02EB6DD4, 0x02EB70A8, 0x02EB746C, 0x02EB76E0, 0x02EB7984, 0x02EB7E60, 0x02FA5008, 0x02FA992C, 0x02FD7CA4,
++			0x02FECF98, 0x02FED02C, 0x02FFD30C, 0x02FFD348, 0x0300E8C4, 0x0300E8C8, 0x0300E904, 0x03018410, 0x03078748, 0x03078994,
++			0x03078998, 0x03078A20, 0x03081C8C, 0x03081D94, 0x03081DD8, 0x0309531C, 0x0309FA24, 0x030A0EF8, 0x030A5D94, 0x030A8858,
++			0x030A9B18, 0x030ACB6C, 0x030B9178, 0x030B917C, 0x030E97C8, 0x030E9814, 0x030E9848, 0x030E98F4, 0x03128088, 0x0314C950,
++			0x0314C9B4, 0x032C4B70, 0x032C4BF0, 0x032C4C70, 0x032C4CF0, 0x032C4E1C, 0x03339014, 0x033390A8, 0x033390AC, 0x034146A8,
++			0x0344531C, 0x034453B0, 0x034453B4, 0x034785E4
++		};
++		if (std::binary_search(std::begin(ok), std::end(ok), cb))
++			return false;
++		why = "its reader 0x" + Hex32(cb).substr(2) + " isn't one hot reload read (it may parse other files or allocate)";
++		return true;
++	}
++
++	std::vector<uint32_t> ParamObjectsOf(Guest& g, uint32_t node, uint32_t eff, uint32_t& walked, uint32_t max)
++	{
++		std::vector<uint32_t> out;
++		walked = 0;
++		if (!g.Mapped(A::PARAM_LIST_HEAD, 4))
++			return out;
++		std::set<uint32_t> seen;
++		for (uint32_t o = g.R32(A::PARAM_LIST_HEAD); o && walked < max; o = g.R32(o + A::PARAM_NEXT))
++		{
++			if (!g.Mapped(o, 0x24) || !seen.insert(o).second)
++				break;
++			walked++;
++			const uint32_t n = g.R32(o + A::PARAM_NODE);
++			if (n && (n == node || n == eff))
++				out.push_back(o);
++		}
++		return out;
++	}
++
++	ParamReload ReloadParamFile(Guest& g, uint32_t ctx, const std::string& path, const Bytes& now, bool parseObjects)
++	{
++		ParamReload r;
++		const uint32_t node = FindNode(g, ctx, path);
++		if (!node)
++		{
++			r.why = "the game has no node for it";
++			return r;
++		}
++		const NodeInfo n = ReadNode(g, node);
++		if (!n.loaded() || !n.dec || !g.Mapped(n.data, n.dec))
++		{
++			r.why = "not loaded (" + n.Text() + "): the bytes the game parsed can't be compared";
++			return r;
++		}
++		if (n.flags & 0x40)
++		{
++			r.why = "a reload of it is pending";
++			return r;
++		}
++		Bytes running(n.dec);
++		for (uint32_t k = 0; k < n.dec; k++)
++			running[k] = g.R8(n.data + k);
++		std::string why;
++		if (!SameParamShape(running, now, why))
++		{
++			r.why = why;
++			return r;
++		}
++		// what the node is to hold: the new values over the game's copy (the same length: the same layout); zeros after the file (a copy
++		// served longer) left as the game has them
++		std::vector<uint64_t> shape;
++		size_t end = 0;
++		ParamShapeOf(now, shape, end, why);
++		if (end > n.dec)
++		{
++			r.why = "longer than the game's copy";
++			return r;
++		}
++		std::vector<uint32_t> objs;
++		if (parseObjects)
++		{
++			uint32_t walked = 0;
++			objs = ParamObjectsOf(g, node, n.eff, walked);
++			r.objects = (uint32_t)objs.size();
++			for (uint32_t o : objs)
++			{
++				const uint32_t cb = g.R32(o + A::PARAM_CB), post = g.R32(o + A::PARAM_POST);
++				if (post)
++				{
++					r.why = "its param object 0x" + Hex32(o).substr(2) + " has a step the game runs after its parse (0x" + Hex32(post).substr(2) + ")";
++					return r;
++				}
++				if (ParamCallbackRefused(cb, why))
++				{
++					r.why = "its param object 0x" + Hex32(o).substr(2) + ": " + why;
++					return r;
++				}
++			}
++			r.lines.push_back(std::to_string(objs.size()) + " param object(s) of the game's " + std::to_string(walked) + " parsed from it");
++		}
++		bool same = true;
++		for (size_t k = 0; k < end && same; k++)
++			same = running[k] == now[k];
++		if (!same)
++			g.Write(n.data, now.data(), end);
++		r.lines.push_back(same ? "the game's copy has these bytes already" : "the new values written over the game's copy (" + std::to_string(end) +
++			" bytes at 0x" + Hex32(n.data).substr(2) + ", node 0x" + Hex32(node).substr(2) + ")");
++		if (objs.empty())
++		{
++			r.result = ParamReload::Written;
++			if (parseObjects)
++				r.lines.push_back("no param object of the game's is parsed from it now: the next one made reads the new values");
++			return r;
++		}
++		// the game's own three calls (the boot's loop, 0x033B4CB8 - 0x033B4CD4) for each object: a Resource on the path, the parse, the release
++		const std::string gp = ParamGamePath(path);
++		const uint32_t scratch = g.Call(A::NEW, { (uint32_t)(0x10 + gp.size() + 1) });
++		if (!scratch || !g.Mapped(scratch, (uint32_t)(0x10 + gp.size() + 1)))
++		{
++			r.why = "no room for the parse's Resource (operator new)";
++			r.result = ParamReload::Written;
++			return r;
++		}
++		g.W32(scratch, 0);
++		g.Write(scratch + 0x10, (const uint8_t*)gp.c_str(), gp.size() + 1);
++		for (uint32_t o : objs)
++		{
++			g.W32(scratch, 0);
++			g.Call(A::RES_CTOR, { scratch, scratch + 0x10, 1 });
++			const uint32_t got = g.R32(scratch);
++			if (got != node && got != n.eff)
++			{
++				r.failed++;
++				r.lines.push_back("0x" + Hex32(o).substr(2) + ": the Resource for " + gp + " is node 0x" + Hex32(got).substr(2) + ", not its own: not parsed");
++			}
++			else
++			{
++				g.Call(A::PARAM_PARSE, { o, scratch });
++				const bool ok = g.R8(o + A::PARAM_OK) != 0;
++				(ok ? r.parsed : r.failed)++;
++				if (!ok)
++					r.lines.push_back("0x" + Hex32(o).substr(2) + ": the game's parse says it failed");
++			}
++			if (got)
++				g.Call(A::RES_DTOR, { scratch, 2 });
++		}
++		g.Call(A::DEL, { scratch });
++		r.result = r.parsed ? ParamReload::Reloaded : ParamReload::Written;
++		if (!r.parsed)
++			r.why = "no param object parsed it again";
++		return r;
++	}
++
++	void ParamsAtSafePoints(Plan& plan)
++	{
++		for (Item& it : plan.items)
++		{
++			if (it.isNew || it.data.empty() || it.when == When::Restart || it.when == When::Refused)
++				continue;
++			if (IsParamFile(it.path))
++			{
++				it.when = When::Reset;
++				it.why = "read again by the game's own parse at the next training reset or match's set-up (0261), when only its values "
++					"changed (the same groups, entries and texts)";
++			}
++			else if (it.kind == Kind::FighterParam && it.when == When::NextMatch)
++			{
++				it.when = When::Reset;
++				it.why = "read and parsed again at the training reset (FighterParamManager; 0261: a packed one's new values written over "
++					"the game's copy)";
++			}
++		}
++	}
+ }
+diff --git a/src/Cafe/Smash4/Smash4HotReload.h b/src/Cafe/Smash4/Smash4HotReload.h
+index 87304bc..cdd9c89 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.h
++++ b/src/Cafe/Smash4/Smash4HotReload.h
+@@ -16,6 +16,9 @@
+ // Patch 0254: netplay ignores the hot reload folder (paused in a room, the folder's files set aside, resumed after); the tests check
+ // SMASH4_HOTRELOAD_0254.
+ #define SMASH4_HOTRELOAD_0254 1
++// Patch 0261: data/param/ files read again by the game's own parse while it runs (no restart: the training reset or the next match), when
++// their layout is unchanged; the tests check SMASH4_HOTRELOAD_0261.
++#define SMASH4_HOTRELOAD_0261 1
+ #include <cstdint>
+ #include <filesystem>
+ #include <functional>
+@@ -404,4 +407,53 @@ namespace Smash4HotReload
+ 	bool KeptForRun(const std::string& path, bool opened, std::string& why);
+ 	// the game's path of a folder copy Cemu serves (kept/<generation>/<game path>), "" when it isn't one: keptDir is smash4_hotreload_work/kept
+ 	std::string CopyGamePath(const fs::path& keptDir, const fs::path& host);
++	// ---- patch 0261: data/param/ files read again by the game's own parse (docs/hot-reload-research.md 12) ----
++	// Every parameter file of the game is parsed by one function, 0x033B4770 (param object, Resource): the bytes are read through a typed
++	// stream into the object's own fields (its callback +0xC, with +0x10), the file's node is kept at +0, and the object is in the game's
++	// list of param objects (head 0x1042935C, next +0x14; linked by the constructor 0x033B4314). The boot reads them all once (0x033B4C00:
++	// "param/", the whole packed folder, kept loaded for the run by a static Resource, then each object of the list parsed again: Resource
++	// 0x032D7220, 0x033B4770, release 0x032D4200). A group (0x20) is a dynamic array the parse resizes only when its entry count changes
++	// (0x033B3F14: same count -> kept, each entry read over in place); a string likewise (0x033B5110). So a file with the same layout (every
++	// value's type, every group's count, every string the same; only values differ) is read again in place: no allocation, no pointer moved.
++	// Hot reload writes the new bytes over the node's loaded copy (a packed file's is inside param/'s block: never freed, never moved here)
++	// and runs the game's own three calls for each object parsed from that node.
++	namespace A
++	{
++		constexpr uint32_t PARAM_LIST_HEAD = 0x1042935C;        // [this]: the first param object (0x033B42E8)
++		constexpr uint32_t PARAM_NEXT = 0x14, PARAM_NODE = 0x0, PARAM_OK = 0x8, PARAM_CB = 0xC, PARAM_POST = 0x20;
++		constexpr uint32_t RES_CTOR = 0x032D7220;               // (Resource*, path, sync): the boot's own (0x033B4CB8)
++		constexpr uint32_t PARAM_PARSE = 0x033B4770;            // (param object, Resource*)
++		constexpr uint32_t RES_DTOR = 0x032D4200;               // (Resource*, 2)
++	}
++	// a parameter file under data/param/ (data(xx_yy)/param/) other than fighter_param*.bin (0244's FighterParamManager) and 0221's
++	// ui_button_sequence.bin
++	bool IsParamFile(const std::string& path);
++	// the path the game gives its Resource constructor ("data/param/x" -> "param/x")
++	std::string ParamGamePath(const std::string& path);
++	// a parameter file's layout: one word per value (its type), a group's count, a string's length and bytes, the header's names; false when
++	// it isn't a file the game's typed stream reads (why: the first byte it doesn't know). Bytes after the last value that are all zero (a
++	// copy served longer than the file) are not part of it; end: where the values end
++	bool ParamShapeOf(const Bytes& b, std::vector<uint64_t>& shape, size_t& end, std::string& why);
++	// the running file and the new one read the same way by the game: true (only values differ); why: the first difference, in words
++	bool SameParamShape(const Bytes& running, const Bytes& now, std::string& why);
++	// a param object's callback the game's parse calls whose reading does more than read values (it parses other files, or allocates): never
++	// read again by hot reload (tools: every one of the exe's 365 param objects read for this, docs/hot-reload-research.md 12)
++	bool ParamCallbackRefused(uint32_t cb, std::string& why);
++	// the param objects of the game's list parsed from this node (or its clone's original): walked at most `max` (a loop guard)
++	std::vector<uint32_t> ParamObjectsOf(Guest& g, uint32_t node, uint32_t eff, uint32_t& walked, uint32_t max = 8192);
++	struct ParamReload
++	{
++		enum Result { Reloaded, Written, Refused } result = Refused;   // read again; written for the next parse (no object now); left
++		uint32_t objects = 0, parsed = 0, failed = 0;
++		std::string why;
++		std::vector<std::string> lines;
++	};
++	// (the game's thread, at a safe point, the context's mutex held) a changed parameter file read again: its node loaded (packed in param/
++	// or on its own), the bytes the game parsed (the node's) the same layout as the new ones, no object of it with a step after its parse
++	// (+0x20) or a refused callback -> the new bytes written over the node's copy and every object parsed again by the game's own calls; the
++	// node's sizes, flags and block untouched. parseObjects false: the bytes only (fighter_param*.bin: 0244 calls FighterParamManager)
++	ParamReload ReloadParamFile(Guest& g, uint32_t ctx, const std::string& path, const Bytes& now, bool parseObjects);
++	// (the watcher's thread) a plan's parameter files timed for the next safe point (a training reset or a match's set-up) and said so
++	void ParamsAtSafePoints(Plan& plan);
+ }
++
+diff --git a/src/Cafe/Smash4/Smash4HotReload.inl b/src/Cafe/Smash4/Smash4HotReload.inl
+index 8b8ae4b..3b48b61 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.inl
++++ b/src/Cafe/Smash4/Smash4HotReload.inl
+@@ -30,6 +30,14 @@
+ // (HrHashOriginal); the room check refuses this PC only for a file the game holds for the whole run (HR::KeptForRun) or still holds,
+ // named, and a room match's mark (M1) for a pause not done yet; out of the room for 3 s it resumes and the folder is taken again (HrRetake:
+ // the next training reset or match loads it). The log and the screen: "Hot reload paused for netplay (N file(s) set aside)" / "resumed".
++// patch 0261: (the user: "make it so the params hot reload folder doesn't require a full restart") the data/param/ files the game reads once
++// at the start (into its param objects, from param/'s packed folder it keeps loaded all run) are read again by the game's own parse at a
++// training reset or a match's set-up (HrParams2Locked, HR::ReloadParamFile): when only values changed (the same groups, entry counts and
++// texts: the parse then reads every value over in place, no allocation), the new bytes go over the node's loaded copy and each param object
++// parsed from it gets the boot's own three calls (Resource 0x032D7220, parse 0x033B4770, release 0x032D4200); fighter_param*.bin from a
++// packed folder the same way, then 0244's FighterParamManager. Anything else (a group's count, a text, a step after the parse) still needs a
++// restart, named in the log. CEMU_SMASH4_HOTRELOAD_PARAMS2=off: as before. Never in a room, a session or a rollback mode (HrAllowedNow); a
++// file read this way is held for netplay until a restart (HrAsidePlan, as HR::KeptForRun).
+ 
+ namespace HR = Smash4HotReload;
+ 
+@@ -61,9 +69,32 @@ static const RbF2Word s_hrWords[] = {
+ 	{ 0x0337460C, 0x2C030000, "cmpwi r3, 0: operator delete" },
+ };
+ 
++// 0261: the words the param reload relies on (checked apart: a difference turns only 0261 off)
++static const RbF2Word s_hrP2Words[] = {
++	{ 0x033B42E8, 0x856A935C, "lwzu r11,-0x6ca4(r10): a param object linked at the head of the list 0x1042935C (0x033B42DC)" },
++	{ 0x033B42F4, 0x91630014, "stw r11,0x14(r3): ... its next at +0x14" },
++	{ 0x033B435C, 0x4BFFFF81, "bl 0x033B42DC: the param object's constructor (0x033B4314) links it" },
++	{ 0x033B4C98, 0x83FF935C, "lwz r31,-0x6ca4(r31): the boot's walk of the list (0x033B4C00)" },
++	{ 0x033B4CB8, 0x4BF22569, "bl 0x032D7220: ... a Resource on each object's path" },
++	{ 0x033B4CC4, 0x4BFFFAAD, "bl 0x033B4770: ... the parse" },
++	{ 0x033B4CC8, 0x83FF0014, "lwz r31,0x14(r31): ... the next object" },
++	{ 0x033B4CD4, 0x4BF1F52D, "bl 0x032D4200: ... the Resource released" },
++	{ 0x033B4770, 0x7C0802A6, "mflr r0: the parse (0x033B4770)" },
++	{ 0x033B47C0, 0x911D0000, "stw r8,0(r29): the parse keeps the file's node at +0" },
++	{ 0x033B46EC, 0x811D000C, "lwz r8,0xc(r29): its reader at +0xC (0x033B452C)" },
++	{ 0x033B4510, 0x800C0020, "lwz r0,0x20(r12): the step after the parse at +0x20 (0x033B450C)" },
++	{ 0x033B3F38, 0x7C1F4840, "cmplw r31,r9: a group's storage kept when its entry count is the same (0x033B3F14)" },
++	{ 0x033B3F3C, 0x41820134, "beq: ... (nothing allocated)" },
++	{ 0x033B51CC, 0x7C005040, "cmplw r0,r10: a string kept when its length is the same (0x033B5110)" },
++	{ 0x032D7220, 0x7C0802A6, "mflr r0: the Resource constructor (0x032D7220)" },
++	{ 0x032D4200, 0x7C0802A6, "mflr r0: the Resource release (0x032D4200)" },
++};
++
+ enum HrMode : uint32 { HR_OFF = 0, HR_ON = 1, HR_LOG = 2 };
+ static uint32 s_hrMode = HR_OFF;
+ static bool s_hrNewGame = true, s_hrParamsAtReset = true, s_hrReplaceLoaded = true;
++static bool s_hrP2On = true;                      // 0261: CEMU_SMASH4_HOTRELOAD_PARAMS2 (and its words as read)
++static std::set<std::string> s_hrP2Applied;       // 0261 (s_hrMu): the game paths read again this run (held for netplay)
+ static uint32 s_hrPollMs = 500, s_hrSettleMs = 1500;
+ static std::atomic<bool> s_hrPlaced{ false }, s_hrRun{ false }, s_hrDirtyFlag{ false };
+ static std::mutex s_hrMu;                         // what follows
+@@ -777,6 +808,8 @@ static void HrBatch(HR::Watcher& w, const std::set<std::string>& changed, const
+ 			modListing[k] = f;
+ 	HrViewSetMod(modListing, s_hrRoots);             // 0254: 0147's hash: the modpack's files as they are now
+ 	HR::Plan plan = HR::MakePlan(s_hrLive, now.get(), modListing, s_hrChanged, HrReadFile, s_hrNewGame, dm.empty() ? nullptr : &dm);
++	if (s_hrP2On)
++		HR::ParamsAtSafePoints(plan);                 // 0261: the parameter files at the next training reset or match's set-up
+ 	w.Accept(listing);
+ 	plan.tableName = s_hrLiveName;
+ 	s_hrTableRaw = std::move(nowRaw);
+@@ -919,6 +952,8 @@ static void HrAsidePlan(HR::Watcher& w)
+ 		std::string kw;
+ 		if (it.when == HR::When::Restart || it.when == HR::When::Refused)
+ 			s_hrHeldRun[gp] = it.why;
++		else if (s_hrP2Applied.count(gp) || s_hrP2Applied.count(it.path))
++			s_hrHeldRun[gp] = "0261 read this parameter file into the game's own structures (its values stay until a restart)";
+ 		else if (HR::KeptForRun(gp, HrOpenedThisRun(gp), kw))
+ 			s_hrHeldRun[gp] = kw;
+ 		else
+@@ -1130,6 +1165,41 @@ struct HrCtxLock
+ 	}
+ };
+ 
++// 0261 (s_hrMu, the context's mutex held, a safe point): a changed parameter file read again by the game's own parse (HR::ReloadParamFile);
++// the node work (sizes for its next load) when its node isn't loaded; else named for a restart. One line per file in the log
++enum class HrP2 { Reloaded, NextLoad, NodeWork, Restart };
++static HrP2 HrParams2Locked(HrGuest& g, uint32 ctx, const HR::Item& it, const char* where, bool parseObjects, std::string& why)
++{
++	const double t0 = (double)NowNs() / 1e6;
++	const HR::ParamReload r = HR::ReloadParamFile(g, ctx, it.path, it.data, parseObjects);
++	const double ms = (double)NowNs() / 1e6 - t0;
++	for (const std::string& l : r.lines)
++		HrLogF("0261:   {}: {}", it.path, l);
++	why = r.why;
++	if (r.result == HR::ParamReload::Refused)
++	{
++		const bool node = r.why.rfind("not loaded", 0) == 0 || r.why.rfind("the game has no node", 0) == 0;
++		HrLogF("0261: {}: NOT read again at {}: {}{}", it.path, where, r.why, node ? " (its node brought to the new file for its next load, "
++			"as before 0261)" : "; it needs a restart (0261 reads a file again only when its values alone changed: the same groups, entry "
++			"counts and texts)");
++		return node ? HrP2::NodeWork : HrP2::Restart;
++	}
++	HrDropSwitchedLocked(it);                         // 0245's bookkeeping: the folder's copy is what the game has of it
++	HR::Plan one;
++	one.items.push_back(it);
++	HR::ApplyToLive(s_hrLive, one, { it.path });
++	s_hrP2Applied.insert(it.vpath.empty() ? it.path : it.vpath);
++	if (r.result == HR::ParamReload::Reloaded)
++		HrLogF("0261: {}: read again by the game's parse at {} ({} param object(s){}; {:.1f} ms): a value an object copied when it was made "
++			"keeps the old one until it is made again", it.path, where, r.parsed, r.failed ? fmt::format(", {} not", r.failed) : std::string(),
++			ms);
++	else
++		HrLogF("0261: {}: its new values written over the game's copy at {} ({}){}", it.path, where, parseObjects ?
++			"no param object of it now: the next one made reads them" : "FighterParamManager reads them", r.why.empty() ? std::string() :
++			" (" + r.why + ")");
++	return r.result == HR::ParamReload::Reloaded ? HrP2::Reloaded : HrP2::NextLoad;
++}
++
+ // (s_hrMu) every node-work item's node brought to its new file; lockedOk: false at a reset (a loaded file may be in use)
+ static void HrNodeWorkLocked(HrGuest& g, uint32 ctx, bool between, std::vector<std::string>& done, std::vector<std::string>& restart)
+ {
+@@ -1156,6 +1226,15 @@ static void HrNodeWorkLocked(HrGuest& g, uint32 ctx, bool between, std::vector<s
+ 			r = HR::RefreshNode(g, ctx, node, item, why);
+ 		HrLogF("0244: {}: {} ({}{})", item.path, HR::NodeResultName(r), node ? before.Text() : std::string("the game has no node for it"),
+ 			why.empty() ? std::string() : "; " + why);
++		std::string w2;
++		if (r == HR::NodeResult::Deferred && s_hrP2On && item.kind == HR::Kind::FighterParam && between && !item.data.empty() &&
++			HrParams2Locked(g, ctx, item, "a battle's set-up", false, w2) == HrP2::NextLoad)
++		{
++			s_hrDeferred.erase(item.path);            // 0261: a packed fighter_param*.bin: its values over the game's copy; the set-up reads it
++			done.push_back(item.path);
++			it = s_hrNodeWork.erase(it);
++			continue;
++		}
+ 		if (r == HR::NodeResult::Deferred)
+ 		{
+ 			if (++s_hrDeferred[item.path] >= 2)
+@@ -1323,7 +1402,7 @@ static void HrSafePoint(bool reset)
+ 		s_hrApplied++;
+ 		HrCtxLock lock(g, ctx);
+ 		std::map<std::string, const HR::Item*> acmd;
+-		std::vector<const HR::Item*> params, news;
++		std::vector<const HR::Item*> params, news, params2;
+ 		for (const HR::Item& it : plan.items)
+ 		{
+ 			if (it.when == HR::When::Restart || it.when == HR::When::Refused)
+@@ -1338,6 +1417,11 @@ static void HrSafePoint(bool reset)
+ 				news.push_back(&it);
+ 				continue;
+ 			}
++			if (s_hrP2On && HR::IsParamFile(it.path) && it.when == HR::When::Reset && !it.data.empty())
++			{
++				params2.push_back(&it);                   // 0261: the game's own parse, at this safe point (a reset or a set-up)
++				continue;
++			}
+ 			if (it.kind == HR::Kind::Acmd && reset)
+ 				acmd[it.path] = &it;
+ 			if (it.kind == HR::Kind::FighterParam && reset && s_hrParamsAtReset)
+@@ -1363,8 +1447,11 @@ static void HrSafePoint(bool reset)
+ 			{
+ 				const uint32 node = HR::FindNode(g, ctx, it->path);
+ 				std::string w;
+-				const HR::NodeResult r = node ? HR::RefreshNode(g, ctx, node, *it, w) : HR::NodeResult::NoNode;
++				HR::NodeResult r = node ? HR::RefreshNode(g, ctx, node, *it, w) : HR::NodeResult::NoNode;
+ 				HrLogF("0244: params: {}: {}{}", it->path, HR::NodeResultName(r), w.empty() ? std::string() : " (" + w + ")");
++				std::string w2;
++				if (r == HR::NodeResult::Deferred && s_hrP2On && HrParams2Locked(g, ctx, *it, where, false, w2) == HrP2::NextLoad)
++					r = HR::NodeResult::Same;                 // 0261: a packed one (param/ kept loaded): its new values over the game's copy
+ 				if (r == HR::NodeResult::Sized || r == HR::NodeResult::Replaced || r == HR::NodeResult::Same)
+ 				{
+ 					HrDropSwitchedLocked(*it);
+@@ -1390,6 +1477,17 @@ static void HrSafePoint(bool reset)
+ 				for (const HR::Item* it : params)
+ 					nextMatch.push_back(it->path);
+ 		}
++		for (const HR::Item* it : params2)
++		{
++			std::string w;
++			switch (HrParams2Locked(g, ctx, *it, where, true, w))
++			{
++			case HrP2::Reloaded: reloaded.push_back(it->path); break;
++			case HrP2::NextLoad: nextMatch.push_back(it->path); break;
++			case HrP2::NodeWork: s_hrNodeWork[it->path] = *it; break;
++			case HrP2::Restart: restart.push_back(it->path); break;
++			}
++		}
+ 		if (!news.empty())
+ 		{
+ 			if (HrNewFilesLocked(g, ctx, news, why))
+@@ -1690,6 +1788,8 @@ static void HrInstall()
+ 	s_hrNewGame = !(nw && IEq(nw, "restart"));
+ 	const char* pm = Setting("CEMU_SMASH4_HOTRELOAD_PARAMS");
+ 	s_hrParamsAtReset = !(pm && IEq(pm, "match"));
++	const char* p2 = Setting("CEMU_SMASH4_HOTRELOAD_PARAMS2");
++	s_hrP2On = !(p2 && (IEq(p2, "off") || !strcmp(p2, "0")));
+ 	const char* lm = Setting("CEMU_SMASH4_HOTRELOAD_LOADED");
+ 	s_hrReplaceLoaded = !(lm && IEq(lm, "keep"));
+ 	uint32 v;
+@@ -1769,6 +1869,21 @@ static void HrInstall()
+ 		return;
+ 	}
+ 	s_hrPlaced = true;
++	{
++		std::string p2bad;
++		if (!s_hrP2On)
++			HrLogF("0261: parameter files read again by the game's parse: off (CEMU_SMASH4_HOTRELOAD_PARAMS2={} in {}): a data/param/ file "
++				"the game read at the start needs a restart, as before", p2 ? p2 : "off", HrSettingFrom("CEMU_SMASH4_HOTRELOAD_PARAMS2"));
++		else if (!RbNgWordsOk(s_hrP2Words, std::size(s_hrP2Words), p2bad))
++		{
++			s_hrP2On = false;
++			HrLogF("0261: parameter files read again by the game's parse: off (this exe's code isn't the one read: {})", p2bad);
++		}
++		else
++			HrLogF("0261: parameter files read again by the game's parse: on ({} words as read): a data/param/ file whose values only changed "
++				"(the same groups, entry counts and texts) is read again at the next training reset or match's set-up, every param object "
++				"parsed from it (CEMU_SMASH4_HOTRELOAD_PARAMS2=off: a restart, as before)", std::size(s_hrP2Words));
++	}
+ 	HrLogF("0251: the mutex calls as loaded: OSLockMutex's {}, OSUnlockMutex's {}", HrCallText(HR::A::CALL_LOCK),
+ 		HrCallText(HR::A::CALL_UNLOCK));
+ 	HrLog("0254: netplay ignores the hot reload folder: in a With Friends room, a room match or a netplay session hot reload pauses and the "

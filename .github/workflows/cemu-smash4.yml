@@ -1,0 +1,316 @@
+# Builds Cemu for Windows with this repo's Smash 4 patches (cemu/README.md, docs/rollback-netplay.md).
+# Download the result from the run's page: Artifacts > cemu-smash4-windows-x64.
+# When the artifact storage is full (the upload refused), or a manual run asks for it, the two zips go to a
+# prerelease instead (cemu-build-<run id>; releases don't count against the artifact quota). Delete it once fetched.
+name: Cemu (Smash 4 patches)
+
+on:
+  workflow_dispatch:
+    inputs:
+      to_release:
+        description: "Also put the zips in a prerelease (cemu-build-<run id>)"
+        type: boolean
+        default: false
+  push:
+    paths:                          # the artifact carries the bats as committed at the built commit: a run's new bats go in
+      - "cemu/patches/**"           # the same push as its patch (or before it), never after
+      - ".github/workflows/cemu-smash4.yml"
+      - "tools/iroh_spike/src/**"   # 0162: the iroh connection's Rust staticlib, built here from this repo's crate (one source)
+      - "tools/iroh_spike/include/**"
+      - "tools/iroh_spike/Cargo.toml"
+      - "tools/iroh_spike/Cargo.lock"
+      - "tools/iroh_spike/third_party_notices.py"
+
+env:
+  CEMU_COMMIT: 29f2f1fae4631e2317977debd9eacd55cc28dd7d   # keep in step with cemu/README.md
+  GEKKONET_COMMIT: 5d7b05cd8cc067e890b34d3c7757c707145fd408   # HeatXD/GekkoNet (BSD-2); patch 0120's Smash4Net.h pins the same one
+  IROH_TARGET: x86_64-pc-windows-msvc                         # 0162: tools/iroh_spike (iroh =1.6.0, Cargo.lock) as a staticlib
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    permissions:
+      contents: write               # only for the prerelease fallback below
+    steps:
+      - name: Keep line endings as they are (the patches need LF)
+        run: git config --global core.autocrlf false
+
+      - name: Checkout this repo (patches)
+        uses: actions/checkout@v4
+        with:
+          path: mod
+
+      - name: "Check the bats: no unescaped bracket in an echo inside a ( ) block (run 81's join bats closed at once)"
+        shell: bash
+        run: python mod/tools/bat_paren_check.py mod/cemu
+
+      - name: Checkout Cemu
+        uses: actions/checkout@v4
+        with:
+          repository: cemu-project/Cemu
+          ref: ${{ env.CEMU_COMMIT }}
+          submodules: recursive
+          path: Cemu
+
+      - name: "Clone GekkoNet (HeatXD/GekkoNet) at the pinned commit into Cemu/dependencies/GekkoNet (patch 0120 builds it)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          d=Cemu/dependencies/GekkoNet
+          git init -q "$d"
+          git -C "$d" remote add origin https://github.com/HeatXD/GekkoNet.git
+          git -C "$d" fetch -q --depth 1 origin "$GEKKONET_COMMIT"
+          git -C "$d" checkout -q FETCH_HEAD
+          test "$(git -C "$d" rev-parse HEAD)" = "$GEKKONET_COMMIT"
+          test -f "$d/GekkoLib/CMakeLists.txt"
+          echo "GekkoNet at $(git -C "$d" rev-parse HEAD)"
+
+      - name: "Apply patches (every cemu/patches/0*.patch at the top level, in file-name order: 0101, 0102, ...; phase2-history/ is text only)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd Cemu
+          mapfile -t patches < <(ls ../mod/cemu/patches/0*.patch | LC_ALL=C sort)
+          if [ "${#patches[@]}" -eq 0 ]; then echo "no patches found"; exit 1; fi
+          for p in "${patches[@]}"; do
+            echo "applying $p"
+            git apply --whitespace=nowarn "$p"
+          done
+          git status --short
+          printf '%s\n' "${patches[@]##*/}" > ../patches-applied.txt
+
+      - name: "Check the GekkoNet pin and THIRD_PARTY_NOTICES.txt (the licences of what the build links)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -q "GEKKONET_COMMIT = \"$GEKKONET_COMMIT\"" Cemu/src/Cafe/Smash4/Smash4Net.h
+          python - <<'PY'
+          import re
+          n = open("mod/cemu/THIRD_PARTY_NOTICES.txt", encoding="utf-8").read()
+          norm = lambda t: re.sub(r"\s+", " ", t).strip()
+          g = "Cemu/dependencies/GekkoNet/GekkoLib"
+          for f in ("Cemu/dependencies/GekkoNet/LICENSE", g + "/thirdparty/zpp/LICENSE"):
+              assert norm(open(f, encoding="utf-8").read()) in norm(n), f + " isn't in THIRD_PARTY_NOTICES.txt"
+          a = open(g + "/thirdparty/asio/asio.hpp", encoding="utf-8").read()
+          c = re.search(r"Copyright \(c\) [^\n]*Christopher M\. Kohlhoff[^\n]*", a).group(0)
+          assert norm(c) in norm(n), "asio's copyright line isn't in THIRD_PARTY_NOTICES.txt: " + c
+          assert "Boost Software License - Version 1.0" in n
+          print("THIRD_PARTY_NOTICES.txt: GekkoNet, zpp_bits and asio as pinned")
+          PY
+
+      - name: "Cache cargo (the registry and tools/iroh_spike's target folder; 0162)"
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            mod/tools/iroh_spike/target
+          key: cargo-${{ env.IROH_TARGET }}-crtstatic-${{ hashFiles('mod/tools/iroh_spike/Cargo.lock') }}
+          restore-keys: cargo-${{ env.IROH_TARGET }}-crtstatic-
+
+      - name: "Build the iroh connection's staticlib (tools/iroh_spike, Rust; patch 0162): the static C runtime, as Cemu's /MT"
+        shell: bash
+        working-directory: mod/tools/iroh_spike
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+          CARGO_TERM_COLOR: never
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "$IROH_TARGET"
+          rustc -V
+          cargo rustc --release --locked --target "$IROH_TARGET" --lib --crate-type staticlib -- --print native-static-libs 2>&1 | tee ../../../rustc_iroh.log
+          ls -la "target/$IROH_TARGET/release/smash4_iroh.lib"
+          # the system libraries rustc says the library needs: all in the list patch 0162's src/Cafe/CMakeLists.txt links
+          python - <<'PY'
+          import re
+          log = open("../../../rustc_iroh.log", encoding="utf-8", errors="replace").read()
+          m = re.findall(r"native-static-libs: (.*)", log)
+          assert m, "rustc printed no native-static-libs line"
+          libs = [x for x in m[-1].split() if not x.lower().startswith("/defaultlib:")]
+          libs = [x[:-4].lower() if x.lower().endswith(".lib") else x.lower() for x in libs]
+          known = {"legacy_stdio_definitions", "bcrypt", "advapi32", "kernel32", "ntdll", "userenv", "ws2_32", "dbghelp", "synchronization",
+                   "msvcrt", "libcmt", "ucrt", "libucrt", "vcruntime", "libvcruntime"}
+          extra = sorted(set(libs) - known)
+          print("native-static-libs:", " ".join(m[-1].split()))
+          assert not extra, "the iroh library needs system libraries patch 0162 doesn't link: " + ", ".join(extra)
+          assert "msvcrt" not in libs, "the iroh library was built for the DLL C runtime (/MD); Cemu is /MT: RUSTFLAGS -C target-feature=+crt-static"
+          PY
+          python third_party_notices.py ../../../THIRD_PARTY_NOTICES_IROH.txt --target "$IROH_TARGET"
+
+      - name: Setup cmake
+        uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: "3.29.0"
+
+      - name: Cache vcpkg packages
+        uses: actions/cache@v4
+        with:
+          path: vcpkg-cache
+          key: vcpkg-win-${{ env.CEMU_COMMIT }}
+          restore-keys: vcpkg-win-
+
+      - name: Bootstrap vcpkg
+        run: ./Cemu/dependencies/vcpkg/bootstrap-vcpkg.bat
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force vcpkg-cache | Out-Null
+          $env:VCPKG_DEFAULT_BINARY_CACHE = "$env:GITHUB_WORKSPACE\vcpkg-cache"
+          # 0162: the iroh connection (CEMU_SMASH4_NET_TRANSPORT=iroh): the staticlib and its C header
+          $irohLib = "$env:GITHUB_WORKSPACE/mod/tools/iroh_spike/target/$env:IROH_TARGET/release/smash4_iroh.lib" -replace '\\', '/'
+          $irohInc = "$env:GITHUB_WORKSPACE/mod/tools/iroh_spike/include" -replace '\\', '/'
+          # 0177: the build the netplay hellos name (shown to the other player): the last patch applied and the commit built from
+          $commit = (git -C mod rev-parse HEAD).Trim()
+          $last = ((Get-Content patches-applied.txt | Select-Object -Last 1) -replace '^(\d{4}).*', '$1').Trim()
+          Write-Host "the build: patch $last, commit $commit"
+          cmake -S Cemu -B Cemu/build -DCMAKE_BUILD_TYPE=release -DVCPKG_INSTALL_OPTIONS="--clean-after-build" "-DSMASH4_IROH_LIB=$irohLib" "-DSMASH4_IROH_INCLUDE=$irohInc" "-DSMASH4_PATCH_LAST=$last" "-DSMASH4_BUILD_COMMIT=$commit"
+
+      - name: Build
+        run: cmake --build Cemu/build --config release
+
+      - name: "Check Cemu.exe carries the iroh connection (0162: its library's version, 0173's mesh mode, the room window, no build-without-iroh text; 0177: the commit it was built from)"
+        shell: bash
+        run: |
+          python - <<'PY'
+          b = open("Cemu/bin/Cemu_release.exe", "rb").read()
+          for s in (b"smash4_iroh 0.1.0 (iroh 1.6.0; mesh)", b"CEMU_SMASH4_NET_TRANSPORT", b"Netplay room (host)", b"Netplay room (join)"):
+              assert s in b, s.decode() + " isn't in Cemu_release.exe"
+          assert b"this Cemu was built without iroh" not in b, "Cemu_release.exe was built without the iroh library"
+          print("Cemu_release.exe: the iroh library (smash4_iroh 0.1.0, iroh 1.6.0, mesh mode: 0173) and the room window are in")
+          # 0177: the build the hellos name: the commit built from and the last patch applied (as the Configure step passed them)
+          import subprocess
+          commit = subprocess.check_output(["git", "-C", "mod", "rev-parse", "HEAD"], text=True).strip()
+          last = open("patches-applied.txt", encoding="ascii").read().split()[-1][:4]
+          assert commit.encode() in b, "Cemu_release.exe doesn't carry the commit it was built from (" + commit + ")"
+          assert b"[net] this build: " in b and b"~build=" in b, "Cemu_release.exe has no build line / hello key (0177)"
+          print("Cemu_release.exe: the build the hellos name: patch " + last + ", commit " + commit)
+          # 0241 - 0242: the modpack sync in Cemu (the room's 'V' key, the window) and its tool beside it
+          if int(last) >= 242:
+              for s in (b"modsync=", b"Smash 4 &modpack (update, share)", b"CEMU_SMASH4_MODSYNC_WAITPID"):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              t = open("Cemu/bin/smash4_modsync.exe", "rb").read()
+              assert b"s4modsync-update" in t, "smash4_modsync.exe isn't the modpack sync's tool"
+              print("Cemu_release.exe: the modpack sync (0242) is in; smash4_modsync.exe built")
+          # 0247: the apply's lock across Cemus and the check after an apply (the game held while it fails)
+          if int(last) >= 247:
+              for s in (b"s4modsync-verify", b"another Cemu is applying an update", b"the check after the update FAILED",
+                        b"The host's modpack update fixes it"):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              print("Cemu_release.exe: the modpack sync's apply lock and its check after an apply (0247) are in")
+          # 0248 - 0250: no fixed speed cap; the automatic restart after a room update; the boot to the Online menu and the rejoin
+          if int(last) >= 250:
+              for s in (b"0248: no speed cap", b"CEMU_SMASH4_MODSYNC_RESTART", b"Cancel the restart", b"boot_online.txt",
+                        b"CEMU_SMASH4_MODSYNC_REJOIN", b"the title skipped"):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              print("Cemu_release.exe: the uncapped pull (0248), the automatic restart (0249) and the boot to the Online menu (0250) are in")
+          # 0251: hot reload's mutex calls read as Cemu's loader leaves them (a bl or its bla to the loader's trampoline)
+          if int(last) >= 251:
+              for s in (b"0251: the mutex calls as loaded", b"or the bla Cemu's loader makes of it"):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              print("Cemu_release.exe: hot reload's mutex calls as Cemu loads them (0251) are in")
+          # 0252: the friends' connection health in the log, a removed friend's name kept, one Cemu per Friend Code key
+          if int(last) >= 252:
+              for s in (b"another Cemu on this PC is already using your Friend Code; close it", b"smash4_friend_key.lock",
+                        b"#removed ", b"can't reach them: reason ", b"the relay reached: "):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              print("Cemu_release.exe: the friends' health log, the removed names and the key's lock (0252) are in")
+          # 0253: hot reload takes a packed fighter's ACMD files (0x800 read as the game reads it), a refusal's own reason and table kept
+          if int(last) >= 253:
+              for s in (b"was marked localised (0x800): unmarked, so the game reads data/ and not data",
+                        b"not a localised file in resource", b"the folder has its data",
+                        b"file(s) refused: {} (smash4_hotreload.log)"):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              print("Cemu_release.exe: hot reload's packed ACMD files and its refusals' reasons (0253) are in")
+          # 0254: netplay ignores the hot reload folder (paused in a room, its files put back, the hashes a clean PC's, resumed after)
+          if int(last) >= 254:
+              for s in (b"Hot reload paused for netplay ({} file(s) set aside)", b"0254: netplay ignores the hot reload folder",
+                        b"can't be put back for netplay while it runs", b"aren't set aside yet"):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              print("Cemu_release.exe: netplay ignoring the hot reload folder (0254) is in")
+          # 0260: the update's automatic restart without a wait (as soon as no match runs; CEMU_SMASH4_MODSYNC_RESTART_DELAY's countdown)
+          if int(last) >= 260:
+              for s in (b"CEMU_SMASH4_MODSYNC_RESTART_DELAY", b"as soon as no match runs on this PC",
+                        b"0260: the match has ended: restarting Smash 4 now"):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              print("Cemu_release.exe: the automatic restart without a wait (0260) is in")
+          # 0261: data/param/ files read again by the game's own parse at a training reset or a match's set-up (no restart)
+          if int(last) >= 261:
+              for s in (b"CEMU_SMASH4_HOTRELOAD_PARAMS2", b"0261: parameter files read again by the game's parse: on (",
+                        b"read again by the game's parse at {} ({} param object(s)",
+                        b"0261 reads a file again only when its values alone changed"):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              print("Cemu_release.exe: the parameter files read again by the game's parse (0261) are in")
+          PY
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item Cemu/bin/Cemu_release.exe out/Cemu.exe
+          Copy-Item Cemu/bin/smash4_modsync.exe out/smash4_modsync.exe   # 0241: the modpack sync's tool (docs/modpack-sync.md)
+          Copy-Item mod/docs/modpack-sync.md out/modpack-sync.md
+          Copy-Item -Recurse Cemu/bin/gameProfiles out/gameProfiles
+          Copy-Item -Recurse Cemu/bin/resources out/resources
+          Copy-Item mod/cemu/README.md out/README-smash4.md
+          Copy-Item mod/docs/rollback-phase0.md out/rollback-phase0.md
+          Copy-Item mod/docs/rollback-phase1.md out/rollback-phase1.md
+          Copy-Item mod/docs/rollback-phase2.md out/rollback-phase2.md
+          Copy-Item mod/docs/rollback-phase3.md out/rollback-phase3.md
+          Copy-Item mod/cemu/smash4_rollback.ini.example out/smash4_rollback.ini.example
+          Copy-Item mod/cemu/phase1/*.bat out/
+          Copy-Item mod/cemu/phase2/*.bat out/
+          Copy-Item mod/cemu/phase3/*.bat out/
+          Copy-Item patches-applied.txt out/patches-applied.txt
+          Copy-Item mod/cemu/THIRD_PARTY_NOTICES.txt out/THIRD_PARTY_NOTICES.txt
+          Copy-Item THIRD_PARTY_NOTICES_IROH.txt out/THIRD_PARTY_NOTICES_IROH.txt
+          # which commit and bats this build carries (the newest session bats must be in the list)
+          git -C mod rev-parse HEAD | Out-File -Encoding ascii out/built-from-commit.txt
+          # the build's number (its newest patch), also in the zips' names
+          (Get-ChildItem mod/cemu/patches/0*.patch | Sort-Object Name | Select-Object -Last 1).Name.Substring(0, 4) | Out-File -Encoding ascii out/build-number.txt
+          Get-ChildItem out/*.bat | Sort-Object Name | ForEach-Object { $_.Name } | Out-File -Encoding ascii out/bats-included.txt
+          # 0147: the friend kit's guide next to its bats (CRLF, for Notepad)
+          (Get-Content mod/docs/friend-beta-guide.md) -join "`r`n" | Out-File -Encoding utf8 out/friend-beta-guide.txt
+          # 0147: the friend kit alone (what a friend needs: Cemu, its data folders, the two F2 bats (0148; F1 stays in the main zip), the two F3 bats (0157: the Online button), the F4 bats (0162: iroh, an invite code; 0164: F4.bat, Host or Join picked at the Online button, and the two with the role fixed), F5_probe.bat (0168: the With Friends probe, one PC), the F6 bats (0183: the With Friends room on two PCs; 0207: F6_host_steam.bat / F6_join_steam.bat, Cemu started from Steam for Steam Input), the F7 bats and M4_cost.bat (0220: 3 - 4 players; stage 0's measuring run), the guide, the notices)
+          New-Item -ItemType Directory -Force friend | Out-Null
+          Copy-Item out/Cemu.exe friend/Cemu.exe
+          Copy-Item out/smash4_modsync.exe friend/smash4_modsync.exe   # 0241
+          Copy-Item -Recurse out/gameProfiles friend/gameProfiles
+          Copy-Item -Recurse out/resources friend/resources
+          Copy-Item out/F2_host.bat, out/F2_join.bat, out/F3_host.bat, out/F3_join.bat, out/F4.bat, out/F4_host.bat, out/F4_join.bat, out/F5_probe.bat, out/F6_host.bat, out/F6_join.bat, out/F6_host_steam.bat, out/F6_join_steam.bat, out/F7_host.bat, out/F7_join.bat, out/M4_cost.bat, out/friend-beta-guide.txt, out/THIRD_PARTY_NOTICES.txt, out/THIRD_PARTY_NOTICES_IROH.txt, out/patches-applied.txt, out/built-from-commit.txt, out/build-number.txt friend/
+
+      - name: Upload
+        id: up_main
+        continue-on-error: true     # a full artifact storage: the prerelease below takes the zips
+        uses: actions/upload-artifact@v4
+        with:
+          name: cemu-smash4-windows-x64
+          path: out/
+          retention-days: 3         # old downloads expire on their own (the free 500 MB artifact storage filled up)
+
+      - name: Upload the friend kit
+        id: up_kit
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: cemu-smash4-friend-kit-windows-x64
+          path: friend/
+          retention-days: 3
+
+      - name: "Prerelease fallback (the artifact storage full, or asked for)"
+        if: steps.up_main.outcome == 'failure' || steps.up_kit.outcome == 'failure' || inputs.to_release == true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # the build's number: its newest patch's (the user: "please go back to numbering the Cemu builds")
+          $n = (Get-ChildItem mod/cemu/patches/0*.patch | Sort-Object Name | Select-Object -Last 1).Name.Substring(0, 4)
+          Compress-Archive -Path out/* -DestinationPath "cemu-smash4-$n.zip"
+          Compress-Archive -Path friend/* -DestinationPath "cemu-smash4-friend-kit-$n.zip"
+          $tag = "cemu-build-$n-${{ github.run_id }}"
+          $sha = (git -C mod rev-parse HEAD).Trim()
+          gh release create $tag "cemu-smash4-$n.zip" "cemu-smash4-friend-kit-$n.zip" --repo "${{ github.repository }}" --target $sha --prerelease --title "Cemu $n (run ${{ github.run_id }})" --notes "Built from $sha. The artifact upload was refused or a release was asked for; delete this prerelease and its tag once fetched."
+          if ($LASTEXITCODE -ne 0) { exit 1 }

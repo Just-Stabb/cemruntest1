@@ -1,0 +1,232 @@
+diff --git a/src/Cafe/CMakeLists.txt b/src/Cafe/CMakeLists.txt
+index 22dfaa0..6678e3e 100644
+--- a/src/Cafe/CMakeLists.txt
++++ b/src/Cafe/CMakeLists.txt
+@@ -40,6 +40,7 @@ add_library(CemuCafe
+   Smash4/Smash4RoomCheck.inl
+   Smash4/Smash4RoomN.inl
+   Smash4/Smash4RoomLoad.inl
++  Smash4/Smash4SmashRun.inl
+   Smash4/Smash4RoomOf3.inl
+   Smash4/Smash4NetPads.h
+   Smash4/Smash4NetPads.inl
+diff --git a/src/Cafe/Smash4/Smash4Probe.cpp b/src/Cafe/Smash4/Smash4Probe.cpp
+index 8b02cf1..a2a35e7 100644
+--- a/src/Cafe/Smash4/Smash4Probe.cpp
++++ b/src/Cafe/Smash4/Smash4Probe.cpp
+@@ -23470,6 +23470,11 @@ namespace Smash4Probe
+ 		if (sit != s_rbShadow.end() && sit->second.size() == RB_PAGE)
+ 			sit->second[a - page] = v;
+ 	}
++	// patch 0259 (Smash4SmashRun.inl, below): Smash Run's local player word (this PC's own entry for the Smash Run caves; presentation only)
++	static void SrReadSettings();
++	static void SrSlotAgreed();
++	static void SrSlotEnded(const std::string& why);
++	static void SrSummary(std::ofstream& f);
+ 
+ 	// 0177: Config::rulesTake (the agreement, on the game thread: the battle's first frame, F0 saved, before its first step). The guest,
+ 	// the other side the host, only the rules differing: the host's bytes written (once a battle session); every case returns this
+@@ -24013,6 +24018,7 @@ namespace Smash4Probe
+ 			if (hellos.size() <= 2)
+ 				return;
+ 			RbNetSetPortsAll(hellos);
++			SrSlotAgreed();                            // 0259: with the room's slots
+ 			if (s_netCfg.kind != Smash4Net::Kind::Replay)
+ 				RbNetResult(fmt::format("connected to every other player of the room ({} players): this PC is player {} on {}", hellos.size(),
+ 					s_netLocalSlot + 1, s_netLocal.Name()), true, true);
+@@ -24050,6 +24056,7 @@ namespace Smash4Probe
+ 			s_netLocalSlot = s_netCfg.kind == Smash4Net::Kind::Host ? 0 : s_netCfg.kind == Smash4Net::Kind::Join ? 1 : -1;
+ 			s_netLeftMask = 0;
+ 			RbNetSetPorts(port1Hello, port2Hello);     // 0127
++			SrSlotAgreed();                            // 0259: Smash Run's local player word (AgreedAll writes it again for 3 - 4)
+ 			if (s_netCfg.kind != Smash4Net::Kind::Replay)
+ 			{
+ 				// 0128: the window GekkoNet starts with (the one the first boundary asked for before the agreement)
+@@ -29560,6 +29567,7 @@ namespace Smash4Probe
+ 		const bool started = s_net.Started();
+ 		// 0127: a game session lingers (the other side's last inputs, its desync check) before it leaves
+ 		s_net.End(why, game ? s_netCfg.lingerMs : 0);
++		SrSlotEnded(why);                             // 0259: Smash Run's local player word none again
+ 		if (game && started)
+ 			RbRresArm(why);                           // 0147
+ 		if (game)
+@@ -29965,6 +29973,7 @@ namespace Smash4Probe
+ 	{
+ 		RmmNetReset();                                // 0189: (set again below at level 7 with the room link's role)
+ 		RbNetReadSettingsBase();
++		SrReadSettings();                             // 0259
+ 		RmmAfterNetSettings();                        // 0189: the room's matches (level 7): the F2 - F4 menu features off
+ 	}
+ 	static void RbPgReadSetting();                    // 0232 (Smash4PeerGone.inl)
+@@ -34187,6 +34196,7 @@ namespace Smash4Probe
+ 		if (s_fpLevel >= 6)
+ 			StSummary(f);                             // 0188
+ 		BmSummary(f);                                 // 0209
++		SrSummary(f);                                 // 0259
+ 		if (s_fpLevel >= 7)
+ 			DsSummary(f);                             // 0227
+ 		if (s_fpLevel >= 7)
+@@ -39080,6 +39090,7 @@ namespace Smash4Probe
+ #include "Cafe/Smash4/Smash4RoomOf3.inl"           // patch 0257: a room match of 3 - 4's keepalives through its hold, the late 'C'
+ #include "Cafe/Smash4/Smash4NetPads.inl"           // patch 0239: the controllers Cemu presents in netplay
+ #include "Cafe/Smash4/Smash4SuddenDeathNet.inl"    // patch 0240: Sudden Death in a room match a netplay session of its own
++#include "Cafe/Smash4/Smash4SmashRun.inl"         // patch 0259: Smash Run online, phase 1: this PC's own player for the Smash Run caves
+ #include "Cafe/Smash4/Smash4ModSync.inl"           // patch 0242: the room's modpack sync (the host's update offered when the files differ)
+ #include "Cafe/Smash4/Smash4BootOnline.inl"        // patch 0250: the boot to the Online menu after an update's restart, the room offered again
+ 
+diff --git a/src/Cafe/Smash4/Smash4SmashRun.inl b/src/Cafe/Smash4/Smash4SmashRun.inl
+new file mode 100644
+index 0000000..5da5f9c
+--- /dev/null
++++ b/src/Cafe/Smash4/Smash4SmashRun.inl
+@@ -0,0 +1,150 @@
++// patch 0259: Smash Run online, phase 1: this PC's own player told to the Smash Run caves (presentation only)
++// (the Smash4ModdingTests repo's docs/smashrun-online.md, docs/smash-run-port.md "Step 5: the per-PC field camera").
++//
++// Smash Run on the Wii U is one simulated match on every PC, as any netplay battle: every gameplay word is the same on
++// every PC. What each PC shows differs, as each 3DS had its own screen: on the field the camera follows this PC's own
++// runner, and with it the big HUD panel, the map's "you" marker, the notices, the off-screen bubbles (only the other
++// PCs' players' hidden) and the mini rooms' iris (the exe's smashrun_camera cave and the caves that read its
++// srf.local_mask). Until this patch the cave guessed which player was this PC's: the lowest human slot on pad index 2
++// (KPAD 0), else P1. That guess is wrong for a PC whose own controller is the GamePad (pad index 0, which every PC's P1
++// may also be on) or a KPAD channel other than 0: the guest then followed the host's player.
++//
++// Cemu knows this PC's own controller (s_netLocal, RbPadIndex: GamePad 0, KPAD n 2 + n) and the room slot
++// (s_netLocalSlot). At each netplay battle session's agreement (Agreed / AgreedAll: the game thread, the battle's first
++// frame, F0 saved, before its first step) it writes this PC's own FighterManager entry (the human PLAYERINFO slot on
++// this PC's own pad: the battle init's player loop 0x02FF1554 makes FighterManager entry r18 from PLAYERINFO slot r18)
++// into the camera cave's word: 'SRCM' (0x04D82000) v4 and later, its header +0x18 = &sc_net_entry (inside the cave's
++// region 0x04D82000 - 0x04D84000). The write goes through RbRfPoke (memory, the store's F0 copy, the shadow): every
++// restore to F0 keeps it, nothing takes it for a write of the frame. At the session's end (RbNetEnd) it is set back to
++// 0xFFFFFFFF (none: the cave's own guess, as offline). A replay writes none.
++//
++// Why it is rollback-safe: the word is written once per session before the first save and never by the game; nothing
++// the match simulates reads it (the cave reads it only for this PC's view, srf.local_mask and what reads that); it is not
++// in GekkoNet's gameplay checksum (fighters, RNG, timer). The PCs' words differ by design: a two-PC memory compare lists it
++// (as it lists the camera cave's follow state). No game code word is hooked, compared or read but the cave's header.
++// An exe without the camera cave v4 (an older build, another game version): nothing written, said once.
++//
++// CEMU_SMASH4_SR_SLOT = on (the default) / off (nothing written: the cave's guess, as before 0259).
++
++constexpr uint32 RB_SR_CAM_HEAD = 0x04D82000, RB_SR_CAM_END = 0x04D84000, RB_SR_CAM_MAGIC = 0x5352434D;   // 'SRCM'
++constexpr uint32 RB_SR_CAM_VERSION = 4, RB_SR_CAM_NET = 0x18;     // v4: +0x18 &sc_net_entry
++constexpr uint32 RB_SR_NONE = 0xFFFFFFFF;
++
++static bool s_srSlotOn = true;
++static uint32 s_srSlotWrites = 0, s_srSlotClears = 0, s_srSlotLast = RB_SR_NONE, s_srSlotAt = 0;
++static bool s_srSlotNoCaveSaid = false;
++static std::string s_srSlotHow;
++
++static void SrReadSettings()
++{
++	s_srSlotOn = true;
++	if (const char* v = Setting("CEMU_SMASH4_SR_SLOT"); v && *v)
++	{
++		if (!strcmp(v, "off"))
++			s_srSlotOn = false;
++		else if (strcmp(v, "on"))
++			Log("[sr] 0259: CEMU_SMASH4_SR_SLOT={}: not on / off; on", v);
++	}
++}
++
++// the camera cave's word (0: no camera cave v4 in this exe)
++static uint32 SrSlotWordAddr()
++{
++	if (memory_readU32(RB_SR_CAM_HEAD) != RB_SR_CAM_MAGIC || memory_readU32(RB_SR_CAM_HEAD + 4) < RB_SR_CAM_VERSION)
++		return 0;
++	const uint32 a = memory_readU32(RB_SR_CAM_HEAD + RB_SR_CAM_NET);
++	if (a < RB_SR_CAM_HEAD + 0x1C || a + 4 > RB_SR_CAM_END || (a & 3))
++		return 0;
++	return a;
++}
++
++// this PC's own FighterManager entry: the one human PLAYERINFO slot (0 - 7) on this PC's own pad; else the room slot
++// (s_netLocalSlot: the port, which is the place the host's set-up gives this PC); -1 none
++static int SrLocalEntry(std::string& how)
++{
++	const int own = RbPadIndex(s_netLocal);
++	int found = -1, n = 0;
++	for (uint32 slot = 0; slot < 8; slot++)
++	{
++		const uint32 e = RB_PLAYERINFO + slot * RB_PLAYERINFO_STRIDE;
++		if (memory_readU8(e + 2) != 0 || own < 0 || (sint8)memory_readU8(e + 9) != own)
++			continue;
++		if (found < 0)
++			found = (int)slot;
++		n++;
++	}
++	if (n == 1)
++	{
++		how = fmt::format("the human slot on this PC's own controller ({}, pad index {})", s_netLocal.Name(), own);
++		return found;
++	}
++	if (s_netLocalSlot >= 0 && s_netLocalSlot < 8)
++	{
++		how = fmt::format("the room slot ({} human slots on this PC's own controller{})", n, own < 0 ? ": none set" : "");
++		return s_netLocalSlot;
++	}
++	how = fmt::format("none ({} human slots on this PC's own controller, no room slot)", n);
++	return -1;
++}
++
++static void SrPokeWord(uint32 a, uint32 v)
++{
++	for (uint32 b = 0; b < 4; b++)
++		RbRfPoke(a + b, (uint8)(v >> (24 - 8 * b)));
++}
++
++// the agreement (Agreed, and AgreedAll for 3 - 4 with the room's slots): this PC's own entry written
++static void SrSlotAgreed()
++{
++	if (!s_srSlotOn)
++		return;
++	const uint32 a = SrSlotWordAddr();
++	if (!a)
++	{
++		if (!s_srSlotNoCaveSaid)
++			Log("[sr] 0259: this exe has no Smash Run camera cave v4 ('SRCM' at 0x{:08x}: 0x{:08x} v{}): Smash Run's local player word not "
++				"written (the cave, if any, guesses this PC's player)", RB_SR_CAM_HEAD, memory_readU32(RB_SR_CAM_HEAD), memory_readU32(RB_SR_CAM_HEAD + 4));
++		s_srSlotNoCaveSaid = true;
++		return;
++	}
++	uint32 v = RB_SR_NONE;
++	std::string how = "a replay: none (the cave's own guess)";
++	if (s_netCfg.kind != Smash4Net::Kind::Replay)
++	{
++		const int e = SrLocalEntry(how);
++		if (e >= 0)
++			v = (uint32)e;
++	}
++	const bool same = v == s_srSlotLast && a == s_srSlotAt && how == s_srSlotHow && s_srSlotWrites;   // (AgreedAll's second write: said once)
++	SrPokeWord(a, v);
++	s_srSlotLast = v;
++	s_srSlotAt = a;
++	s_srSlotHow = how;
++	s_srSlotWrites++;
++	if (!same)
++		Log("[sr] 0259: Smash Run's local player word 0x{:08x} = {} at the agreement ({}); presentation only: the field camera, the HUD's "
++			"panel, the map, the notices, the bubbles and the iris follow it, the match never reads it", a,
++			v == RB_SR_NONE ? std::string("none") : fmt::format("entry {} (P{})", v, v + 1), how);
++}
++
++// the session's end (RbNetEnd): none again, so a later offline battle guesses as before
++static void SrSlotEnded(const std::string& why)
++{
++	if (!s_srSlotOn || s_srSlotLast == RB_SR_NONE)
++		return;
++	const uint32 a = SrSlotWordAddr();
++	if (a)
++		SrPokeWord(a, RB_SR_NONE);
++	s_srSlotLast = RB_SR_NONE;
++	s_srSlotClears++;
++	Log("[sr] 0259: Smash Run's local player word {} (the netplay session ended: {})", a ? fmt::format("0x{:08x} = none again", a) :
++		std::string("not found again (the camera cave gone)"), why);
++}
++
++static void SrSummary(std::ofstream& f)
++{
++	f << "0259 (Smash Run's local player word): " << (!s_srSlotOn ? std::string("off (CEMU_SMASH4_SR_SLOT=off)") :
++		s_srSlotWrites ? fmt::format("written {} time(s), cleared {}; the last {} ({})", s_srSlotWrites, s_srSlotClears,
++			s_srSlotLast == RB_SR_NONE ? std::string("none") : fmt::format("entry {}", s_srSlotLast), s_srSlotHow) :
++		s_srSlotNoCaveSaid ? std::string("no camera cave v4 in this exe") : std::string("no netplay session yet")) << "\n";
++}

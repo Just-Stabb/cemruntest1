@@ -1,0 +1,591 @@
+diff --git a/src/Cafe/CMakeLists.txt b/src/Cafe/CMakeLists.txt
+index d69c2df8..26897a02 100644
+--- a/src/Cafe/CMakeLists.txt
++++ b/src/Cafe/CMakeLists.txt
+@@ -41,6 +41,7 @@ add_library(CemuCafe
+   Smash4/Smash4RoomN.inl
+   Smash4/Smash4NetPads.h
+   Smash4/Smash4NetPads.inl
++  Smash4/Smash4SuddenDeathNet.inl
+   Smash4/Smash4CpuMode.h
+   Smash4/Smash4Net.cpp
+   Smash4/Smash4Net.h
+diff --git a/src/Cafe/Smash4/Smash4Probe.cpp b/src/Cafe/Smash4/Smash4Probe.cpp
+index 1b7ecb66..4ec117ec 100644
+--- a/src/Cafe/Smash4/Smash4Probe.cpp
++++ b/src/Cafe/Smash4/Smash4Probe.cpp
+@@ -162,6 +162,17 @@ namespace Smash4Probe
+ 	static void PeFrame(const uint8* recs);       // 0206: a frame's records' end applied to the start sync (each pass, the same on both PCs)
+ 	static uint8 PeInputMask();                   // 0206: the bits of a record's flags byte that are input (the end's with them)
+ 	static bool RfrWillError();                   // 0200: the refusal's notice says the room closes
++	// patch 0240 (Smash4SuddenDeathNet.inl, below): Sudden Death in a room match a netplay session of its own
++	static bool RbSdReseed(uint32 caller, uint32 seed, uint32& forced);   // the battle sequence's state 2 re-seed: the det session kept
++	static void RbSdEnterNote(uint32 seq, int how);                       // state 3's enter: what 0158 did with it
++	static void RbSdStartNote();                                          // Sudden Death's det session started
++	static void RbSdSessionCfg(Smash4Net::Config& cfg);                   // its GekkoNet config: the agreement's wait bounded
++	static void RbSdNotStarted(const std::string& why);                   // its GekkoNet session couldn't start: the notice, R1
++	static void RbSdNetEnded(bool started, const std::string& why);       // its GekkoNet session ended
++	static void RbSdFrame();                                              // each frame of a det session: the re-seed's enter not seen
++	static void RbSdAtRoomEnd(const std::string& why);                    // the room match's end (RmmEndMatch)
++	static void RbSdBeat();                                               // each main-loop pass: the watchdog's heartbeat
++	static void RbSdDog();                                                // the watchdog thread: no main-loop pass since Sudden Death
+ 	// patch 0236 (Smash4RoomCheck.inl, below): the room's check ('V'), a match whose rollback can't run on one PC ended on both ('v')
+ 	static void RvPumpLocked(uint64 nowMs);
+ 	static bool RvCpuOk(std::string& why);
+@@ -356,7 +367,10 @@ namespace Smash4Probe
+ 	{
+ 		RbSdnOnSeed(hCPU->spr.LR, hCPU->gpr[30]);     // 0230: who seeds (the battle's set-up, or its own sequence going into Sudden Death)
+ 		uint32 roomSeed;
+-		if (RmmSeed(hCPU->spr.LR, hCPU->gpr[4], roomSeed))
++		const bool sdKeep = RbSdReseed(hCPU->spr.LR, hCPU->gpr[4], roomSeed);   // 0240: a room match's re-seed into Sudden Death
++		if (sdKeep)
++			hCPU->gpr[4] = roomSeed;                  // 0240: the match's own seed (the same on every PC); its det session goes on
++		else if (RmmSeed(hCPU->spr.LR, hCPU->gpr[4], roomSeed))
+ 			hCPU->gpr[4] = roomSeed;                  // 0189: the room match's seed ('S'), at its arming seed call only
+ 		{
+ 			std::unique_lock _l(s_mutex);
+@@ -370,7 +384,8 @@ namespace Smash4Probe
+ 			P2_BattleStart();
+ 		}
+ 		s_msSeedWritten = false;
+-		Det_OnBattleSeed(hCPU->gpr[4]);
++		if (!sdKeep)
++			Det_OnBattleSeed(hCPU->gpr[4]);           // (0240: not for the kept re-seed: the battle goes on, 0158's enter next)
+ 		if (s_msSeedWritten)
+ 			hCPU->gpr[4] = s_msSeedValue;             // 0188: this netplay match's shared seed (RbMsOnBattleSeed)
+ 		hCPU->gpr[3] = 0x10570000;
+@@ -7613,6 +7628,7 @@ namespace Smash4Probe
+ 				continue;                             // 0200: the title is shutting down
+ 			RbGsDog();                                // 0146: the GPU stopped and the logic thread didn't end the session
+ 			RbPgDog();                                // 0232: a room leave's game call that doesn't come back
++			RbSdDog();                                // 0240: no main-loop pass since a room match's Sudden Death
+ 			if (!s_rbSession || !s_rbEverRolled)
+ 			{
+ 				dumps = 0;
+@@ -27988,6 +28004,14 @@ namespace Smash4Probe
+ 	static uint32 s_sdRbFrom0 = 0;
+ 	static RbF2Ctl s_sdCtl[8];                        // the exchanged controls the match's session had armed (0150)
+ 	static bool s_sdCtlSaved = false;
++	// 0240's state (Smash4SuddenDeathNet.inl)
++	enum { RB_SDE_OFF = 0, RB_SDE_GOES_ON = 1, RB_SDE_LOCAL = 2, RB_SDE_REPLAY = 3, RB_SDE_NEW = 4 };
++	static bool s_sdKept = false;                     // a room match's re-seed (state 2's enter) kept its det session: 0158's enter next
++	static uint64 s_sdKeptFrame = 0;                  // (its session frame)
++	static uint32 s_sdKeptSession = 0;                // (its det session)
++	static bool s_sdKeptWarned = false;
++	static uint64 s_sdSessionFrom = 0;                // Sudden Death's GekkoNet session started (its det session): for the end's line
++	static uint32 s_sdWaitMs = 20000;                 // CEMU_SMASH4_NET_SD_WAIT: Sudden Death's agreement at most (2 - 600 s, 20)
+ 	constexpr uint32 RB_SD_ENTER = 0x02FB8C30;        // "mflr r0": the battle sequence's state 3 enter (Sudden Death)
+ 	constexpr uint32 RB_SD_BIT = 0x00100000;          // SETTINGS +0x14: Sudden Death
+ 	static const RbF2Word s_sdWords[] = {
+@@ -28041,6 +28065,7 @@ namespace Smash4Probe
+ 		{
+ 			Log("[net] 0158: Sudden Death (0x02FB8C30, the sequence 0x{:08x}; {}): CEMU_SMASH4_NET_SUDDEN_DEATH=off: no session (each PC plays it "
+ 				"alone, as before 0158)", seq, rules);
++			RbSdEnterNote(seq, RB_SDE_OFF);           // 0240
+ 			return;
+ 		}
+ 		if (s_net.Active() && !s_matchOver)
+@@ -28049,17 +28074,20 @@ namespace Smash4Probe
+ 			s_sdA8Clear = !GameSetNow();
+ 			Log("[net] 0158: Sudden Death (0x02FB8C30, the sequence 0x{:08x}; {}) with the netplay session still running (no game set before "
+ 				"it): the session goes on through it", seq, rules);
++			RbSdEnterNote(seq, RB_SDE_GOES_ON);       // 0240
+ 			return;
+ 		}
+ 		if (!s_sdAfterMatch && !(s_net.Active() && s_matchOver && s_net.Started()))   // (the match's end seen, its session ending at this step)
+ 		{
+ 			Log("[net] 0158: Sudden Death (0x02FB8C30, the sequence 0x{:08x}; {}) in a battle that wasn't a netplay match (or its session didn't "
+ 				"end at its end): played locally", seq, rules);
++			RbSdEnterNote(seq, RB_SDE_LOCAL);         // 0240: in a room match a WARNING with the state that said so
+ 			return;
+ 		}
+ 		if (s_netCfg.kind == Smash4Net::Kind::Replay)
+ 		{
+ 			Log("[net] 0158: Sudden Death (0x02FB8C30; {}) in a replay: the recording is the match's; not replayed", rules);
++			RbSdEnterNote(seq, RB_SDE_REPLAY);        // 0240
+ 			return;
+ 		}
+ 		s_sdAfterMatch = false;
+@@ -28075,6 +28103,7 @@ namespace Smash4Probe
+ 			s_detArmed = true;
+ 			s_sdRestarts++;
+ 		}
++		RbSdEnterNote(seq, RB_SDE_NEW);               // 0240
+ 	}
+ 
+ 	static void HLE_SdEnter(PPCInterpreter_t* hCPU)
+@@ -28087,6 +28116,8 @@ namespace Smash4Probe
+ 	// the scene step's close of the frame the enter came in: the det session ended, the next armed (Det_OnLogicStep starts it)
+ 	static bool RbSdAtFrameEnd()
+ 	{
++		if (s_sdKept)
++			RbSdFrame();                              // 0240: a kept re-seed whose enter doesn't come (a WARNING once)
+ 		if (!s_sdPending)
+ 			return false;
+ 		s_sdPending = false;
+@@ -28124,6 +28155,7 @@ namespace Smash4Probe
+ 		}
+ 		Log("[net] 0158: Sudden Death's session: no free countdown (CEMU_SMASH4_NET_COUNTDOWN's records before the control frame would be the "
+ 			"filler), rollbacks from its frame {} (CEMU_SMASH4_NET_SD_FROM; lockstep until then), {}; its end a game set of its own", s_rbFrom, ctl);
++		RbSdStartNote();                              // 0240
+ 	}
+ 
+ 	// a battle seed: Sudden Death's overrides put back, its state cleared
+@@ -28136,6 +28168,7 @@ namespace Smash4Probe
+ 			s_sdSaved = false;
+ 		}
+ 		s_sdSession = s_sdAfterMatch = s_sdPending = s_sdNext = s_sdCtlSaved = false;
++		s_sdKept = false;                             // 0240
+ 	}
+ 
+ 	// at the probe's install, after 0157's: host / join / replay
+@@ -29449,6 +29482,8 @@ namespace Smash4Probe
+ 		s_net.End(why, game ? s_netCfg.lingerMs : 0);
+ 		if (game && started)
+ 			RbRresArm(why);                           // 0147
++		if (game)
++			RbSdNetEnded(started, s_net.EndReason()); // 0240
+ 		if (game)
+ 		{
+ 			s_netGameOver = true;
+@@ -29502,10 +29537,11 @@ namespace Smash4Probe
+ 		for (size_t i = 0; i < w.size(); i++)
+ 			t += (i == 0 ? "" : i + 1 == w.size() ? " and " : ", ") + w[i];
+ 		if (t.empty())
+-			t = "the two games' matches differ";
++			t = s_sdSession ? "its netplay session didn't start on every PC" : "the two games' matches differ";
++		const std::string what = s_sdSession ? "Sudden Death isn't synced: " : "This match isn't synced: ";   // 0240: Sudden Death's session
+ 		if (RfrWillError())
+-			return "This match isn't synced: " + t + ". The room closes (the game's communication error): make the room again.";   // 0200
+-		return "This match isn't synced: " + t + ". Leave the match (pause, then press L + R + A + Start together) and start again from the "
++			return what + t + ". The room closes (the game's communication error): make the room again.";   // 0200
++		return what + t + ". Leave the match (pause, then press L + R + A + Start together) and start again from the "
+ 			"character select.";
+ 	}
+ 	static void RbRfNoticeSet(const std::string& why)
+@@ -29623,6 +29659,7 @@ namespace Smash4Probe
+ 					cfg.holdMs = s_cdHoldMs;
+ 				}
+ 				RmmSessionCfg(cfg);                   // 0189: the room match: the room's round trip, no hold when it is stable
++				RbSdSessionCfg(cfg);                  // 0240: Sudden Death's agreement waits CEMU_SMASH4_NET_SD_WAIT at most
+ 				s_netLastLog.clear();
+ 				if (cfg.kind != Smash4Net::Kind::Replay)
+ 					RbNetResult(fmt::format("waiting for the other side ({}) at battle frame {}", cfg.peer, K + 1), false);
+@@ -29648,6 +29685,7 @@ namespace Smash4Probe
+ 					s_netGameOver = true;
+ 					Log("[net] 0220: session {}: no netplay this battle: {}", s_sessionIndex, why);
+ 					RbNetResult("not started: " + why, true);
++					RbSdNotStarted(why);              // 0240: Sudden Death's: said on screen, ended the same way on every PC
+ 					return;
+ 				}
+ 				cfg.hello += fmt::format("mesh={}\nslot={}\n", cfg.players, cfg.localSlot);
+@@ -29667,6 +29705,7 @@ namespace Smash4Probe
+ 					s_netGameOver = true;
+ 					Log("[net] 0237: session {}: no netplay this battle: {}", s_sessionIndex, why);
+ 					RbNetResult("not started: " + why, true);
++					RbSdNotStarted(why);              // 0240
+ 					return;
+ 				}
+ 			}
+@@ -29678,6 +29717,7 @@ namespace Smash4Probe
+ 				{
+ 					s_netGameOver = true;
+ 					RbNetResult("not started: " + (s_netLastLog.empty() ? std::string("(the probe log says why)") : s_netLastLog), true);
++					RbSdNotStarted(s_netLastLog.empty() ? std::string("GekkoNet's session didn't start (the probe log says why)") : s_netLastLog);   // 0240
+ 				}
+ 				return;
+ 			}
+@@ -29791,6 +29831,7 @@ namespace Smash4Probe
+ 						"; recorded to " + fs::path(s_net.RecordingPath()).filename().string(), RbNetLetThroughNote()), true,
+ 						RbNetEndQuiet(s_net.Started(), s_net.EndReason()));
+ 				RbNetLog("the session ended:");
++				RbSdNetEnded(s_net.Started(), s_net.EndReason());   // 0240
+ 			}
+ 		}
+ 	}
+@@ -30250,6 +30291,16 @@ namespace Smash4Probe
+ 				else
+ 					Log("[net] CEMU_SMASH4_NET_SD_FROM={}: not a frame 0 - 600; 60", v);
+ 			}
++			// 0240: CEMU_SMASH4_NET_SD_WAIT: how long Sudden Death's session waits for every PC at its start (seconds, 2 - 600, 20): both
++			// PCs come to it from the same game set, so a PC that isn't there by then won't come (the session isn't started: said on screen)
++			s_sdWaitMs = 20000;
++			if (ParseEnv("CEMU_SMASH4_NET_SD_WAIT", v))
++			{
++				if (v >= 2 && v <= 600)
++					s_sdWaitMs = v * 1000;
++				else
++					Log("[net] CEMU_SMASH4_NET_SD_WAIT={}: not 2 - 600 seconds; 20", v);
++			}
+ 			// 0157: with ENTRY=online the placeholder is on by default: the select's start needs two entrants (0x0290CDFC: D +0x6BC, 0 from the
+ 			// D init at MeleeLocal's start 0x02176908; the 1on1 scene doesn't write it), one human per PC
+ 			s_f2PanelMode = s_olEntry == RB_OL_ONLINE ? RB_F2_PANEL_CPU : RB_F2_PANEL_OFF;
+@@ -38858,6 +38909,7 @@ namespace Smash4Probe
+ 	static void HLE_DetSceneStep(PPCInterpreter_t* hCPU)
+ 	{
+ 		SpOnPass();                                   // 0231: the slow-pass diagnostic
++		RbSdBeat();                                   // 0240: the watchdog's heartbeat (only while it watches: a clock read)
+ 		if (s_net.Lingering())                        // (the main loop's thread: the one that ended the session)
+ 		{
+ 			SpScope _sp(SPW_NET);
+@@ -38927,6 +38979,7 @@ namespace Smash4Probe
+ #include "Cafe/Smash4/Smash4RoomCheck.inl"         // patch 0236: the room's check before any match; a match rollback can't run on ended on both
+ #include "Cafe/Smash4/Smash4RoomN.inl"             // patch 0237: the With Friends room for 3 - 4 players
+ #include "Cafe/Smash4/Smash4NetPads.inl"           // patch 0239: the controllers Cemu presents in netplay
++#include "Cafe/Smash4/Smash4SuddenDeathNet.inl"    // patch 0240: Sudden Death in a room match a netplay session of its own
+ 
+ 	// ---- 0184: the Profile screen's name editor (Online > Internet Options > Profile; docs/with-friends-piggyback.md 19) ----
+ 	// OptionViewProfileScene (its vtable 0x10029568 at +0x54, stored by the ctor at 0x021BEA4C) shows the own Mii's name in its purple oval:
+diff --git a/src/Cafe/Smash4/Smash4RoomMatch.inl b/src/Cafe/Smash4/Smash4RoomMatch.inl
+index aa7af7f6..c05e56b9 100644
+--- a/src/Cafe/Smash4/Smash4RoomMatch.inl
++++ b/src/Cafe/Smash4/Smash4RoomMatch.inl
+@@ -1376,6 +1376,7 @@ static void RmmEndMatch(const std::string& why, uint8 result, bool battleOver)
+ 	using namespace Smash4RoomMatch;
+ 	if (!s_rmmMark.exchange(false))
+ 		return;
++	RbSdAtRoomEnd(why);                            // 0240: the match's Sudden Death said (before its session ends here)
+ 	const uint64 frames = s_frame;
+ 	const bool had = s_session && battleOver;
+ 	if (had)
+@@ -1751,8 +1752,11 @@ static void RmmSessionCfg(Smash4Net::Config& cfg)
+ 	}
+ 	else
+ 		s_rmmHolds++;
+-	s_rmmFirstCs = RbNetChecksum(nullptr);
+-	s_rmmFirstKnown = true;
++	if (!s_sdSession)
++	{
++		s_rmmFirstCs = RbNetChecksum(nullptr);     // (0240: Sudden Death's session keeps the match's first frame for 'E')
++		s_rmmFirstKnown = true;
++	}
+ 	Log("[rm] 0189 +{:.1f}: the room match {}'s session: {}; the delay {} ({}); the first frame's checksum 0x{:08x} (in 'E', compared with the "
+ 		"other PC's)", RbFpSecs(), s_rmmAg.k, cfg.presetRttMs > 0.f ? fmt::format("NO hold (0145's {} ms skipped): the room's round trip {} "
+ 		"(least {}) is the hold's, the start agreed in one round trip", s_cdHoldMs, RmmMs(s_rmmAg.rttUs), RmmMs(s_rmmAg.rttMinUs)) :
+diff --git a/src/Cafe/Smash4/Smash4SuddenDeathNet.inl b/src/Cafe/Smash4/Smash4SuddenDeathNet.inl
+new file mode 100644
+index 00000000..7eb230ca
+--- /dev/null
++++ b/src/Cafe/Smash4/Smash4SuddenDeathNet.inl
+@@ -0,0 +1,321 @@
++// ============================================================================================================================================
++// patch 0240: Sudden Death in a room match is a netplay session of its own (docs: cemu/README.md "0240")
++// The user (a With Friends room, two PCs, the 0215 preset: ROOM_MATCH=rollback, NET_SUDDEN_DEATH=session): "Sudden Death silently desyncs
++// players and then causes a crash/freeze once the match is ended, even if each player manually leaves the room."
++// What happened at a timed room match's tie (read in the code; the tests' TestSuddenDeath0240 shows it before and after):
++//  - the match's GekkoNet session ends at its game set (0006 / 0136: the FighterManager's +0xA8), RbNetEnd -> RbSdOnNetEnd: "a netplay
++//    match's session ended at its end" (s_sdAfterMatch), the det session going on: 0158's enter of state 3 (0x02FB8C30) would start
++//    Sudden Death's session from it
++//  - before that enter the battle sequence's state 2 enter (0x02FB8290) re-seeds the battle (0x02FB82E4 bl 0x02D87E00, the caller
++//    0x02FB82E8: 0230's reading; about 128 frames after the game set). HLE_BattleSeed: 0189's RmmSeed leaves it ("not the room battle's
++//    arming seed ... left as it is": its seed the sequence's +0x24, the game's own); Det_OnBattleSeed then ends the det session ("a new
++//    battle seed"), clears 0158's state (RbSdBattleSeed: s_sdAfterMatch false) and asks RbNgNetplayBattle, which in the room is 0189's
++//    RmmNetplayBattle: only the room battle's arming seed arms, so "a battle ... while marked, not from the room battle's arming seed:
++//    played locally (no session)"
++//  - state 3's enter then finds no session and no match that ended: "[net] 0158: Sudden Death ... in a battle that wasn't a netplay match
++//    ... played locally". Every PC plays Sudden Death alone: its own player on its pad, the other players' stand-ins idle (each PC sees its
++//    opponent stand still), no checksum compared, nothing on screen: the silent desync. The same on the host and the guests, two PCs or a
++//    room of 3 - 4 (0237's), since 0189 (0158 came before the room's matches; its two-Cemu test never had the re-seed, 0230 found it)
++// The fix: in a marked, armed room match (0189) whose det session is still running and whose netplay session ended at the match's end
++// (or still runs), the re-seed from 0x02FB82E8 keeps the det session (Det_OnBattleSeed isn't called: the battle goes on, as 0230 says) and
++// gets the match's own seed (s_battleSeed: the room's 'S' seed, the same on every PC; the game's +0x24 may not be); 0158's enter then
++// starts Sudden Death's netplay session as it was made to (the det session ended at that frame's end, the next armed: no free countdown,
++// the window from CEMU_SMASH4_NET_SD_FROM, the exchanged controls armed again, 0230's scenes carried). Its start waits for every PC at most
++// CEMU_SMASH4_NET_SD_WAIT seconds (20; not the match's 600 s barrier: every PC comes to it from the same game set); a session that can't
++// start (no agreement in time, a PC gone, the mesh's links) says so on screen ("Sudden Death isn't synced: ...") and ends the same way on
++// every PC (0200's R1: the game's communication error, the room left); a desync in it is reported as any match's. Anything that still
++// keeps Sudden Death local in a room match (the match's session refused or ended mid-match, CEMU_SMASH4_NET_SUDDEN_DEATH=off, 0158's
++// hook not placed) is a WARNING line with the state that decided it and a line on screen. Nothing else changes: the non-room netplay
++// paths (0153 / 0157 / 0158 / 0230) and local play as before; no game word is newly hooked (SEED_SITE and 0158's enter already are).
++// The freeze after such a match (not reproduced: the user's log is Cemu's only, its last line the results' re-make at 02:52:47) is watched
++// from the re-seed until 180 s after the room match's end: no main-loop pass for 10 s writes one "[net] 0240: WATCHDOG" line with the
++// state and every game thread (RbDogDump), and a line when the loop runs again. The heartbeat is a clock read at the scene step's hook,
++// only while watching.
++// ============================================================================================================================================
++static uint32 s_sdReseeds = 0, s_sdKeeps = 0, s_sdLocal = 0, s_sdStarts = 0, s_sdNotStarted = 0, s_sdNetEnds = 0;
++static uint32 s_sdMatchReseeds = 0, s_sdMatchEnters = 0, s_sdMatchStarts = 0, s_sdMatchNotStarted = 0, s_sdMatchLocal = 0;
++static std::string s_sdMatchLast;                    // what this room match's Sudden Death came to (its end's line)
++constexpr uint64 RB_SD_ENTER_WAIT = 600;             // frames from the kept re-seed to the enter before a WARNING
++constexpr sint64 RB_SD_DOG_NS = 10000000000ll;       // the watchdog: no main-loop pass for 10 s
++constexpr sint64 RB_SD_WATCH_AFTER_NS = 180000000000ll;   // ... watched until 180 s after the room match's end
++static std::atomic<bool> s_sdWatch{ false }, s_sdStalled{ false };
++static std::atomic<sint64> s_sdBeatNs{ 0 }, s_sdWatchUntilNs{ 0 }, s_sdStallBeatNs{ 0 };
++static std::atomic<uint32> s_sdDogReports{ 0 };
++static std::mutex s_sdDogMutex;
++static std::string s_sdDogText;                      // the state the watchdog says (s_sdDogMutex)
++
++// where this PC is: the room match, its PCs, this PC's role
++static std::string RbSdWhere()
++{
++	const bool host = s_netCfg.kind == Smash4Net::Kind::Host;
++	const bool mesh = RrSessionWanted();
++	const uint32 n = mesh ? s_rmmAg.roomN : 2;
++	const int port = mesh ? RrLocalPort() + 1 : host ? 1 : 2;
++	return fmt::format("the room match {} of {} PCs, this PC the {} (port {})", s_rmmAg.k, n, host ? "host" : "guest", port);
++}
++
++static std::string RbSdStateText()
++{
++	return fmt::format("det session {} {} frame {}, its netplay session {} (started {}, over {}), the match over {}, 0158's after-the-match {}, "
++		"Sudden Death's session {}, seed 0x{:08x}", s_sessionIndex, s_session ? "running" : "not running", s_frame, s_net.Active() ? "active" :
++		"not active", s_net.Started() ? 1 : 0, s_netGameOver ? 1 : 0, s_matchOver ? 1 : 0, s_sdAfterMatch ? 1 : 0, s_sdSession ? 1 : 0,
++		s_battleSeed);
++}
++
++// (the game thread) what the watchdog says if the main loop stops
++static void RbSdDogNote(const std::string& what)
++{
++	const std::string t = fmt::format("{} at +{:.1f} s; {}; the room {}", what, RbFpSecs(), RbSdStateText(), s_rmmMark.load() ?
++		"match marked" : "match over");
++	std::unique_lock _l(s_sdDogMutex);
++	s_sdDogText = t;
++}
++
++// watched from now (untilNs 0: until the room match's end says)
++static void RbSdWatch(sint64 forNs, const std::string& what)
++{
++	RbSdDogNote(what);
++	s_sdBeatNs = NowNs();
++	s_sdWatchUntilNs = forNs ? NowNs() + forNs : 0;
++	s_sdStalled = false;
++	s_sdWatch = true;
++}
++
++static void RbSdBeat()
++{
++	if (s_sdWatch.load(std::memory_order_relaxed))
++		s_sdBeatNs.store(NowNs(), std::memory_order_relaxed);
++}
++
++// the watchdog thread (RbDogLoop, every 250 ms)
++static void RbSdDog()
++{
++	if (!s_sdWatch.load())
++		return;
++	const sint64 now = NowNs(), beat = s_sdBeatNs.load(), until = s_sdWatchUntilNs.load();
++	const sint64 idle = now - beat;
++	if (s_sdStalled.load())
++	{
++		if (idle < 1000000000ll)
++		{
++			s_sdStalled = false;
++			Log("[net] 0240: the main loop runs again after {:.1f} s without a pass (the WATCHDOG line above)", (beat - s_sdStallBeatNs.load()) / 1e9);
++		}
++		return;
++	}
++	if (idle < RB_SD_DOG_NS)
++	{
++		if (until && now > until)
++			s_sdWatch = false;                     // (the watch's end: the room match over 180 s ago, the loop running)
++		return;
++	}
++	s_sdStalled = true;
++	s_sdStallBeatNs = beat;
++	s_sdDogReports++;
++	std::string text;
++	{
++		std::unique_lock _l(s_sdDogMutex);
++		text = s_sdDogText;
++	}
++	Log("[net] 0240: WATCHDOG: no main-loop pass for {:.1f} s since this room match's Sudden Death (the game stopped, or a load this long): "
++		"the last: {}; every game thread below", idle / 1e9, text);
++	RbDogDump(idle);
++}
++
++// HLE_BattleSeed, before 0189's RmmSeed: true when the re-seed keeps the det session (forced: the match's seed)
++static bool RbSdReseed(uint32 caller, uint32 seed, uint32& forced)
++{
++	if (caller != RB_SDN_SEED_RET || !RbNetOn() || !RbNetGameKind())
++		return false;                              // (a battle's own seed, or a run without netplay: as before)
++	if (s_rbRerun)
++	{
++		if (!s_sdKept)
++			return false;
++		forced = s_battleSeed;                     // (a re-run of the kept re-seed's frame: the same)
++		return true;
++	}
++	if (!s_rmmOn || !s_rmmMark.load() || s_rmmArms == 0)
++	{
++		Log("[net] 0240: the battle sequence's state 2 enter re-seeds (0x02FB82E4, 0x{:08x}; Sudden Death next) at session {} frame {}, not in a "
++			"room match: as before (this seed ends the det session; a netplay match's arms the next: 0153 / 0158 / 0230)", seed, s_sessionIndex,
++			s_frame);
++		return false;
++	}
++	s_sdReseeds++;
++	s_sdMatchReseeds++;
++	std::string why;
++	if (s_sdMode == RB_SD_OFF)
++		why = "CEMU_SMASH4_NET_SUDDEN_DEATH=off";
++	else if (!s_sdHooked)
++		why = "0158's hook at state 3's enter isn't placed (its install line says why)";
++	else if (s_netCfg.kind == Smash4Net::Kind::Replay)
++		why = "a replay";
++	else if (!s_session)
++		why = "no det session is running";
++	else if (!s_sdAfterMatch && !(s_net.Active() && !s_matchOver))
++		why = !s_net.Started() && s_netGameOver ? "the match's netplay session never started (refused at its first frame)" :
++			"the match's netplay session didn't run to the match's end (it ended mid-match: the other PC left, or it was stopped)";
++	if (!why.empty())
++	{
++		s_sdLocal++;
++		s_sdMatchLocal++;
++		Log("[net] 0240: WARNING: {}: the battle sequence's state 2 enter re-seeds (0x02FB82E4, 0x{:08x}; Sudden Death next) at session {} frame "
++			"{}, but {}: Sudden Death is played on each PC alone (the seed and the det session as before 0240); {}", RbSdWhere(), seed,
++			s_sessionIndex, s_frame, why, RbSdStateText());
++		RbSdWatch(0, "Sudden Death played locally (" + why + ")");
++		return false;
++	}
++	forced = s_battleSeed;
++	s_sdKept = true;
++	s_sdKeptFrame = s_frame;
++	s_sdKeptSession = s_sessionIndex;
++	s_sdKeptWarned = false;
++	s_sdKeeps++;
++	Log("[net] 0240: {}: the battle sequence's state 2 enter re-seeds (0x02FB82E4; Sudden Death next) at session {} frame {}: the det session "
++		"KEPT (before 0240 it ended here and nothing armed: Sudden Death on each PC alone), the seed 0x{:08x} -> 0x{:08x} (the match's, the "
++		"same on every PC); 0158's enter of state 3 starts its netplay session; {}", RbSdWhere(), s_sessionIndex, s_frame, seed, forced,
++		RbSdStateText());
++	RbSdWatch(0, "the re-seed kept for Sudden Death");
++	return true;
++}
++
++// 0158's RbSdOnEnter: what it did (the room match's lines)
++static void RbSdEnterNote(uint32 seq, int how)
++{
++	const bool kept = s_sdKept;
++	const uint64 after = kept && s_frame >= s_sdKeptFrame ? s_frame - s_sdKeptFrame : 0;
++	s_sdKept = false;
++	const bool room = s_rmmOn && s_rmmMark.load();
++	if (!room && !kept)
++		return;                                    // (outside a room match 0158's line says it all)
++	s_sdMatchEnters++;
++	const std::string where = room ? RbSdWhere() : std::string("not a room match");
++	const std::string since = kept ? fmt::format("{} frames after the kept re-seed", after) : std::string("no re-seed kept before it");
++	switch (how)
++	{
++	case RB_SDE_NEW:
++		s_sdMatchLast = "its netplay session armed at the enter";
++		Log("[net] 0240: {}: Sudden Death's enter (the sequence 0x{:08x}) at session {} frame {}, {}: its netplay session from the next frame "
++			"(the agreement waits at most {} s for every PC: CEMU_SMASH4_NET_SD_WAIT)", where, seq, s_sessionIndex, s_frame, since, s_sdWaitMs / 1000);
++		RbSdDogNote("Sudden Death's session armed");
++		break;
++	case RB_SDE_GOES_ON:
++		s_sdMatchLast = "the match's netplay session went on through it";
++		Log("[net] 0240: {}: Sudden Death's enter at session {} frame {}, {}: the match's netplay session goes on through it", where, s_sessionIndex,
++			s_frame, since);
++		RbSdDogNote("Sudden Death in the match's session");
++		break;
++	case RB_SDE_LOCAL:
++		s_sdMatchLocal++;
++		s_sdMatchLast = "played on each PC alone";
++		Log("[net] 0240: WARNING: {}: Sudden Death (the sequence 0x{:08x}) at frame {} is played on each PC ALONE: no netplay session (each PC's "
++			"own player against the others' idle stand-ins: the games part here); {}; re-seeds in this match {}, kept {}", where, seq, s_frame,
++			RbSdStateText(), s_sdMatchReseeds, kept ? "yes" : "no");
++		if (room)
++			RbOsd("Netplay: Sudden Death isn't synced (the match's netplay session had ended): it plays on each PC alone. Leave the match "
++				"(pause, then press L + R + A + Start together).", 10500, false);
++		RbSdDogNote("Sudden Death played locally");
++		break;
++	case RB_SDE_OFF:
++	case RB_SDE_REPLAY:
++	default:
++		s_sdMatchLocal++;
++		s_sdMatchLast = how == RB_SDE_OFF ? "CEMU_SMASH4_NET_SUDDEN_DEATH=off: each PC alone" : "a replay";
++		Log("[net] 0240: {}: Sudden Death's enter at frame {}: {}", where, s_frame, s_sdMatchLast);
++		break;
++	}
++}
++
++// 0158's RbSdSessionStart (Det_StartSession, before the new det session's number)
++static void RbSdStartNote()
++{
++	s_sdStarts++;
++	s_sdMatchStarts++;
++	s_sdSessionFrom = s_sessionIndex + 1;
++	if (!s_rmmOn || !s_rmmMark.load())
++		return;
++	Log("[net] 0240: {}: Sudden Death's det session {} starts (the session {} ended at the enter's frame): its GekkoNet session at its first "
++		"frame's end, as the match's (its rollbacks from frame {})", RbSdWhere(), s_sessionIndex + 1, s_sessionIndex, s_sdFrom);
++	RbSdDogNote("Sudden Death's det session started");
++}
++
++// RbNetBoundary's config, after 0189's: Sudden Death's start waits CEMU_SMASH4_NET_SD_WAIT at most
++static void RbSdSessionCfg(Smash4Net::Config& cfg)
++{
++	if (!s_sdSession)
++		return;
++	const uint32 was = cfg.barrierTimeoutMs;
++	cfg.barrierTimeoutMs = (std::min)(was, s_sdWaitMs);
++	Log("[net] 0240: {}: Sudden Death's netplay session (det session {}): the agreement and GekkoNet's start wait at most {} s for every PC "
++		"(CEMU_SMASH4_NET_SD_WAIT; the match's {} s), a PC heard and then silent {} s is gone sooner (0232); not started: said on screen and "
++		"ended on every PC", s_rmmOn && s_rmmMark.load() ? RbSdWhere() : std::string("not a room match"), s_sessionIndex,
++		cfg.barrierTimeoutMs / 1000, was / 1000, cfg.peerGoneMs / 1000);
++	RbSdDogNote("Sudden Death's session waiting for every PC");
++}
++
++// RbNetBoundary: Sudden Death's session couldn't start (its config: the mesh, a link; GekkoNet's Start)
++static void RbSdNotStarted(const std::string& why)
++{
++	if (!s_sdSession)
++		return;
++	s_sdNotStarted++;
++	s_sdMatchNotStarted++;
++	s_sdMatchLast = "its netplay session didn't start: " + why;
++	const bool room = s_rmmOn && s_rmmMark.load();
++	Log("[net] 0240: {}: Sudden Death's netplay session (det session {}) did NOT start ({}): said on screen; {}", room ? RbSdWhere() :
++		std::string("not a room match"), s_sessionIndex, why, RfrWillError() ? "the room closes on every PC (0200's R1: the game's "
++		"communication error; the other PCs' sessions don't start either: their agreement ends in CEMU_SMASH4_NET_SD_WAIT)" :
++		"each PC plays it alone");
++	RbRfNoticeSet(why);                            // 0177's notice ("Sudden Death isn't synced: ...")
++	RfrNote(why);                                  // 0200: a room battle's: the game's own network error next (R1)
++	RbRresArm("Sudden Death's session not started: " + why);   // 0147: the other players' results panels
++	RbSdDogNote("Sudden Death's session not started");
++}
++
++// RbNetEnd / RbNetBoundary's end: a GekkoNet session ended (Sudden Death's: its line)
++static void RbSdNetEnded(bool started, const std::string& why)
++{
++	if (!s_sdSession)
++		return;
++	s_sdNetEnds++;
++	s_sdMatchLast = fmt::format("its netplay session {} ({}{})", started ? "ended" : "never started", why, s_netSt.desyncs ?
++		fmt::format(", {} desyncs", s_netSt.desyncs) : std::string());
++	Log("[net] 0240: {}: Sudden Death's netplay session (det session {}, from {}) {} at frame {}: {}; desyncs {}; {}", s_rmmOn && s_rmmMark.load() ?
++		RbSdWhere() : std::string("not a room match"), s_sessionIndex, s_sdSessionFrom, started ? "ended" : "NEVER STARTED", s_frame, why,
++		s_netSt.desyncs, started ? "the results next (0147's armed), the room match's end after them" : "its notice on screen (0177) and the "
++		"room's end (0200's R1) on every PC");
++	RbSdDogNote(started ? "Sudden Death's session ended" : "Sudden Death's session never started");
++}
++
++// each frame of a det session while a kept re-seed waits for its enter (RbSdAtFrameEnd)
++static void RbSdFrame()
++{
++	if (s_rbRerun || s_sdKeptWarned)
++		return;
++	if (!s_session || s_sessionIndex != s_sdKeptSession)
++	{
++		s_sdKept = false;
++		return;
++	}
++	if (s_frame < s_sdKeptFrame + RB_SD_ENTER_WAIT)
++		return;
++	s_sdKeptWarned = true;
++	Log("[net] 0240: WARNING: {}: {} frames since the kept re-seed (session {} frame {}) and no Sudden Death enter (0x02FB8C30): the det "
++		"session goes on with no netplay session (the match's ended at its game set); {}", RbSdWhere(), s_frame - s_sdKeptFrame, s_sdKeptSession,
++		s_sdKeptFrame, RbSdStateText());
++	RbSdDogNote("no Sudden Death enter after the kept re-seed");
++}
++
++// RmmEndMatch (the mark cleared): the match's Sudden Death in one line; the watchdog 180 s more
++static void RbSdAtRoomEnd(const std::string& why)
++{
++	s_sdKept = false;
++	if (!s_sdMatchReseeds && !s_sdMatchEnters)
++		return;
++	Log("[net] 0240: the room match {} ends ({}) after a Sudden Death: re-seeds {}, enters {}, its sessions started {}, not started {}, played "
++		"locally {}; the last: {}; {}; the main loop watched 180 s more (0240's WATCHDOG)", s_rmmAg.k, why, s_sdMatchReseeds, s_sdMatchEnters,
++		s_sdMatchStarts, s_sdMatchNotStarted, s_sdMatchLocal, s_sdMatchLast.empty() ? std::string("-") : s_sdMatchLast, RbSdStateText());
++	s_sdMatchReseeds = s_sdMatchEnters = s_sdMatchStarts = s_sdMatchNotStarted = s_sdMatchLocal = 0;
++	s_sdMatchLast.clear();
++	RbSdWatch(RB_SD_WATCH_AFTER_NS, "the room match's end after Sudden Death (" + why + ")");
++}

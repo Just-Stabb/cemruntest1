@@ -1,0 +1,1800 @@
+diff --git a/src/Cafe/CafeSystem.cpp b/src/Cafe/CafeSystem.cpp
+index ea98728..5b4e2a6 100644
+--- a/src/Cafe/CafeSystem.cpp
++++ b/src/Cafe/CafeSystem.cpp
+@@ -433,6 +433,21 @@ void cemu_initForGame()
+ 	cemuLog_log(LogType::Force, "------- Activate graphic packs -------");
+ 	GraphicPack2::ActivateForCurrentTitle();
+ 	{
++		// patch 0244: hot reload's folders: each active pack's content/patch, then the title's own (update, base); patch 0245: before the
++		// packs' hellos, so the hot reload folder's files are in Cemu's redirect tree when 0147 hashes the game's files
++		std::vector<Smash4Probe::HotReloadRoot> roots;
++		for (const auto& gp : GraphicPack2::GetActiveGraphicPacks())
++		{
++			std::error_code ec;
++			fs::path dir = gp->GetRulesPath();
++			dir = dir.remove_filename();
++			dir.append("content");
++			dir.append("patch");
++			if (fs::is_directory(dir, ec))
++				roots.push_back({ _pathToUtf8(dir), gp->GetFsPriority(), true, "pack:" + gp->GetVirtualPath() });
++		}
++		CafeSystem::Smash4HotReloadTitleRoots(roots);
++		Smash4Probe::OnHotReloadRoots(roots);
+ 		// patch 0151: the Smash 4 probe's netplay hellos: the active packs (those that change the game's memory or code compared; all of
+ 		// them, with their presets, named in a refusal; a pack's content folder: the game files it replaces)
+ 		std::vector<Smash4Probe::GraphicPackInfo> packs;
+@@ -454,20 +469,6 @@ void cemu_initForGame()
+ 			packs.push_back(std::move(info));
+ 		}
+ 		Smash4Probe::OnGraphicPacks(packs);
+-		// patch 0244: hot reload's folders: each active pack's content/patch, then the title's own (update, base)
+-		std::vector<Smash4Probe::HotReloadRoot> roots;
+-		for (const auto& gp : GraphicPack2::GetActiveGraphicPacks())
+-		{
+-			std::error_code ec;
+-			fs::path dir = gp->GetRulesPath();
+-			dir = dir.remove_filename();
+-			dir.append("content");
+-			dir.append("patch");
+-			if (fs::is_directory(dir, ec))
+-				roots.push_back({ _pathToUtf8(dir), gp->GetFsPriority(), true, "pack:" + gp->GetVirtualPath() });
+-		}
+-		CafeSystem::Smash4HotReloadTitleRoots(roots);
+-		Smash4Probe::OnHotReloadRoots(roots);
+ 	}
+ 	{
+ 		// patch 0242: the modpack sync's view of this title: the packs that change the game's memory, code or files, and the exe's file
+diff --git a/src/Cafe/Filesystem/fsc.h b/src/Cafe/Filesystem/fsc.h
+index 245df57..879f27e 100644
+--- a/src/Cafe/Filesystem/fsc.h
++++ b/src/Cafe/Filesystem/fsc.h
+@@ -214,3 +214,4 @@ bool FSCDeviceHostFS_Mount(std::string_view mountPath, std::string_view hostTarg
+ void fscDeviceRedirect_map();
+ void fscDeviceRedirect_add(std::string_view virtualSourcePath, size_t fileSize, const fs::path& targetFilePath, sint32 priority);
+ void fscDeviceRedirect_replace(std::string_view virtualSourcePath, size_t fileSize, const fs::path& targetFilePath, sint32 priority);   // patch 0244
++void fscDeviceRedirect_remove(std::string_view virtualSourcePath);   // patch 0245
+diff --git a/src/Cafe/Filesystem/fscDeviceRedirect.cpp b/src/Cafe/Filesystem/fscDeviceRedirect.cpp
+index f8f1177..dbbf5f9 100644
+--- a/src/Cafe/Filesystem/fscDeviceRedirect.cpp
++++ b/src/Cafe/Filesystem/fscDeviceRedirect.cpp
+@@ -42,6 +42,18 @@ void fscDeviceRedirect_replace(std::string_view virtualSourcePath, size_t fileSi
+ 	redirectTree.addFile(virtualSourcePath, fileSize, new RedirectEntry(targetFilePath, priority));
+ }
+ 
++// patch 0245: an entry taken out (hot reload: a file deleted from its folder, the title's own file read again)
++void fscDeviceRedirect_remove(std::string_view virtualSourcePath)
++{
++	std::unique_lock _l(redirectTreeMutex);
++	RedirectEntry* existingEntry;
++	if (redirectTree.getFile(virtualSourcePath, existingEntry))
++	{
++		redirectTree.removeFile(virtualSourcePath);
++		delete existingEntry;
++	}
++}
++
+ class fscDeviceTypeRedirect : public fscDeviceC
+ {
+ 	FSCVirtualFile* fscDeviceOpenByPath(std::string_view path, FSC_ACCESS_FLAG accessFlags, void* ctx, sint32* fscStatus) override
+diff --git a/src/Cafe/Smash4/Smash4HotReload.cpp b/src/Cafe/Smash4/Smash4HotReload.cpp
+index 75b77a6..a6afeb0 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.cpp
++++ b/src/Cafe/Smash4/Smash4HotReload.cpp
+@@ -153,6 +153,20 @@ namespace Smash4HotReload
+ 				en.path += parts[k];
+ 			out.e.push_back(std::move(en));
+ 		}
++		// 0245: Sm4shExplorer's tables (and the game's) have no "data/" entry: their paths are below it. Made the folder's paths
++		bool below = !out.e.empty();
++		for (const Entry& en : out.e)
++			if (StartsWith(en.path, "data/") || StartsWith(en.path, "data("))
++			{
++				below = false;
++				break;
++			}
++		if (below)
++		{
++			for (Entry& en : out.e)
++				en.path = "data/" + en.path;
++			out.prefixed = true;
++		}
+ 		out.Index();
+ 		return true;
+ 	}
+@@ -442,8 +456,110 @@ namespace Smash4HotReload
+ 		return t;
+ 	}
+ 
++	namespace
++	{
++		// (MakePlan) a file from the hot reload folder (or back to the modpack's): its item, or false with a refusal
++		bool DropItem(const Table& t, const Table& live, const DropEntry& d, const Listing& disk, const ReadFn& read, bool newFilesAllowed,
++			Item& it, std::string& refusal)
++		{
++			const Entry* e = t.Find(d.key);
++			const Entry* l = live.Find(d.key);
++			if (d.kind == DropKind::Refused)
++			{
++				refusal = d.path + " (hot reload folder): " + d.why;
++				return false;
++			}
++			if (!e)
++			{
++				refusal = d.path + " (hot reload folder): not in the merged table";
++				return false;
++			}
++			it.path = d.key;
++			it.vpath = d.path;
++			it.kind = KindOf(d.key);
++			it.now = *e;
++			it.isNew = !l;
++			if (l)
++				it.live = *l;
++			it.sizeChanged = l && (l->cmp != e->cmp || l->dec != e->dec);
++			it.fromDrop = true;
++			it.inPack = !d.package.empty();
++			it.package = d.package;
++			it.nodeSet = d.nodeSet;
++			it.nodeClear = d.nodeClear;
++			it.disk = d.disk;
++			it.why = std::string(DropKindName(d.kind)) + ": " + d.why;
++			if (d.kind == DropKind::Restore)
++			{
++				if (d.disk.host.empty())
++					it.redirectRemove = true;
++				else
++				{
++					it.redirectHost = d.disk.host;
++					it.redirectSize = d.disk.size;
++					it.redirectPriority = d.disk.priority;
++					it.redirectRemove = !d.disk.redirect;      // the title's own folder serves it once the folder's redirect is gone
++				}
++				// the modpack's own loose file: its bytes (a loaded copy replaced); a packed folder's or the game's own: sizes only
++				if (!it.inPack && !d.disk.host.empty() && e->Loose() && d.disk.size == e->cmp)
++				{
++					Bytes raw;
++					std::string why;
++					if (read(d.disk, raw, why) && raw.size() == e->cmp)
++					{
++						if (e->cmp == e->dec)
++							it.data = std::move(raw);
++						else if (!Inflate(raw.data(), raw.size(), e->dec, it.data))
++							it.data.clear();
++					}
++				}
++				it.noData = it.data.empty();
++			}
++			else
++			{
++				it.redirectHost = d.disk.host;
++				it.redirectSize = d.disk.size;
++				it.redirectPriority = d.disk.priority;
++				Bytes raw;
++				std::string why;
++				if (!read(d.disk, raw, why) || raw.size() != e->cmp)
++				{
++					refusal = d.path + " (hot reload folder): its copy can't be read (" + (why.empty() ? std::string("its size") : why) + ")";
++					return false;
++				}
++				it.data = std::move(raw);
++			}
++			(void)disk;
++			const std::string leaf = Leaf(d.key);
++			if (leaf == "wifi.lm" || leaf == "menu.msbt" || leaf == "ui_button_sequence.bin")
++			{
++				it.when = When::Restart;
++				it.why = "0221 edits this file as it loads (the Add Friend button): needs a restart";
++			}
++			else if (it.isNew && (d.kind == DropKind::NewInPack || !newFilesAllowed))
++			{
++				it.when = When::Restart;
++				it.why = d.kind == DropKind::NewInPack ? "a new file in the packed folder " + d.package + ": the next Cemu start adds it "
++					"(the hot reload folder's table)" : "a new file: needs a restart (CEMU_SMASH4_HOTRELOAD_NEW=restart)";
++			}
++			else if (it.isNew)
++				it.when = When::NextLoad;
++			else if (it.kind == Kind::Acmd && !it.data.empty())
++				it.when = When::Reset;
++			else if (it.kind == Kind::FighterParam && !it.data.empty() && !it.inPack)
++				it.when = When::Reset;
++			else if (it.kind == Kind::Msc || it.kind == Kind::Vl || it.kind == Kind::Motion || it.kind == Kind::Model ||
++				it.kind == Kind::Effect || it.kind == Kind::Sound || it.kind == Kind::Stage || it.kind == Kind::Acmd ||
++				it.kind == Kind::FighterParam)
++				it.when = When::NextMatch;
++			else
++				it.when = When::NextLoad;
++			return true;
++		}
++	}
++
+ 	Plan MakePlan(const Table& live, const Table* now, const Listing& disk, const std::set<std::string>& changed, const ReadFn& read,
+-		bool newFilesAllowed)
++		bool newFilesAllowed, const std::map<std::string, DropEntry>* drop)
+ 	{
+ 		Plan plan;
+ 		plan.tableChanged = now != nullptr;
+@@ -474,10 +590,31 @@ namespace Smash4HotReload
+ 				if (!o || o->off != e.off || o->cmp != e.cmp || o->dec != e.dec)
+ 					cand.insert(e.path);
+ 			}
++		if (drop)
++			for (const auto& [k, d] : *drop)
++				cand.insert(k);
+ 		for (const std::string& p : cand)
+ 		{
+ 			if (KindOf(p) == Kind::Table)
+ 				continue;
++			if (drop)
++				if (auto dk = drop->find(p); dk != drop->end())
++				{
++					// 0245: the hot reload folder's (only when it changed it: an entry the same as the live one and the same copy is left)
++					const DropEntry& d = dk->second;
++					const Entry* e = t.Find(p);
++					const Entry* l = live.Find(p);
++					if (d.kind != DropKind::Refused && e && l && e->off == l->off && e->cmp == l->cmp && e->dec == l->dec &&
++						e->flags == l->flags && !changed.count(DROP_KEY + d.path))
++						continue;
++					Item it;
++					std::string refusal;
++					if (DropItem(t, live, d, disk, read, newFilesAllowed, it, refusal))
++						plan.items.push_back(std::move(it));
++					else if (d.kind != DropKind::Refused || changed.count(DROP_KEY + d.path))
++						plan.refused.push_back(refusal);
++					continue;
++				}
+ 			const Entry* e = t.Find(p);
+ 			const Entry* l = live.Find(p);
+ 			auto d = disk.find(p);
+@@ -642,12 +779,21 @@ namespace Smash4HotReload
+ 				if (u8.size() <= base)
+ 					continue;
+ 				std::string rel((const char*)u8.data() + base, u8.size() - base);
++				if (r.drop)
++				{
++					// 0245: the hot reload folder: data/'s tree (its own key: never mixed with the modpack's file of the same path)
++					const std::string gp = DropPathOf(rel);
++					if (gp.empty())
++						continue;
++					rel = DROP_KEY + gp;
++				}
+ 				DiskFile f;
+ 				f.size = it->file_size(ec);
+ 				f.mtime = (int64_t)it->last_write_time(ec).time_since_epoch().count();
+ 				f.host = it->path();
+ 				f.priority = r.priority;
+ 				f.redirect = r.redirect;
++				f.drop = r.drop;
+ 				auto old = out.find(rel);
+ 				if (old == out.end() || old->second.priority < r.priority)
+ 					out[rel] = f;
+@@ -768,7 +914,9 @@ namespace Smash4HotReload
+ 		for (auto& [p, f] : m_base)
+ 			if (!now.count(p) && !IsTable(p))
+ 				changed.insert(p);
+-		if (!changed.empty() && !tableChanged && !m_tableSeen && t - m_lastChangeMs < (int64_t)(m_o.settleMs + m_o.tableGraceMs))
++		// (0245: the hot reload folder's files have no table to wait for)
++		const bool modpack = std::any_of(changed.begin(), changed.end(), [](const std::string& p) { return !StartsWith(p, DROP_KEY); });
++		if (modpack && !tableChanged && !m_tableSeen && t - m_lastChangeMs < (int64_t)(m_o.settleMs + m_o.tableGraceMs))
+ 		{
+ 			note = "waiting for the table";             // Sm4shExplorer writes it last; a same-size edit by hand never changes it
+ 			changed.clear();
+@@ -902,6 +1050,7 @@ namespace Smash4HotReload
+ 				break;
+ 			n = parent;
+ 		}
++		bool rootNamed = false;
+ 		for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+ 		{
+ 			std::string name;
+@@ -911,8 +1060,13 @@ namespace Smash4HotReload
+ 					continue;                          // a root with no name
+ 				return false;
+ 			}
++			if (it == chain.rbegin())
++				rootNamed = !name.empty();
+ 			out += name;
+ 		}
++		// 0245: the game's root is unnamed (the table's first entry, 0x032DEAA4): its paths start below data/, the folder's with it
++		if (!rootNamed && chain.size() > 1 && !StartsWith(out, "data/") && !StartsWith(out, "data("))
++			out = "data/" + out;
+ 		return true;
+ 	}
+ 	uint32_t FindNode(Guest& g, uint32_t ctx, const std::string& path)
+@@ -925,6 +1079,8 @@ namespace Smash4HotReload
+ 			std::string rootName;
+ 			if (n && NodeName(g, ctx, n, rootName) && !rootName.empty() && path.compare(0, rootName.size(), rootName) == 0)
+ 				at = rootName.size();
++			else if (n && rootName.empty() && StartsWith(path, "data/"))
++				at = 5;                                // 0245: the game's unnamed root: the table's paths are below data/
+ 		}
+ 		while (n && at < path.size())
+ 		{
+@@ -996,7 +1152,30 @@ namespace Smash4HotReload
+ 			g.W32(n.eff + 0x20, it.now.off);
+ 			g.W32(n.eff + 0x24, it.now.cmp);
+ 			g.W32(n.eff + 0x28, it.now.dec);
++			if (it.nodeSet || it.nodeClear)       // 0245: read through content/patch (0x2000 / 0x4000), on its own (0x8000), or no more
++				g.W16(node + 0x10, (uint16_t)((g.R16(node + 0x10) | it.nodeSet) & ~it.nodeClear));
+ 		};
++		if ((it.nodeSet || it.nodeClear) && n.eff != node)
++		{
++			why = "a clone of another node (its flags are its original's)";
++			return NodeResult::Failed;
++		}
++		if (it.inPack || it.noData)
++		{
++			// 0245: a packed folder's file (its loaded copy is part of the package's block) or no bytes to give: only while not loaded, and
++			// its package not being read
++			if (n.loaded())
++			{
++				why = "loaded (" + n.Text() + "): its sizes change once the game lets go of it";
++				return NodeResult::Deferred;
++			}
++			if (it.inPack)
++				if (const uint32_t pk = FindNode(g, ctx, it.package); pk && (g.R16(pk + 0x10) & 0x42))
++				{
++					why = "its packed folder is being read";
++					return NodeResult::Deferred;
++				}
++		}
+ 		if (n.flags & 0x40)
+ 		{
+ 			why = "a reload of it is pending";
+@@ -1287,3 +1466,722 @@ namespace Smash4HotReload
+ 		return r;
+ 	}
+ }
++
++// ================================================================ patch 0245: the hot reload folder
++namespace Smash4HotReload
++{
++	namespace
++	{
++		bool IsRegionDir(const std::string& c)
++		{
++			// "data(us_en)": the game's localised root (0x032E0450 takes "data(" + the region)
++			return c.size() >= 7 && StartsWith(c, "data(") && c.back() == ')' && c.find('/') == std::string::npos;
++		}
++		uint32_t DepthOf(const std::string& tablePath)       // "a/" 1, "a/b.bin" 2
++		{
++			uint32_t d = 0;
++			for (size_t k = 0; k + 1 < tablePath.size(); k++)
++				d += tablePath[k] == '/';
++			return d + 1;
++		}
++		std::string Parent(const std::string& p)             // "data/a/b/c.bin" -> "data/a/b/"; "data/a/" -> "data/"
++		{
++			std::string q = p;
++			if (!q.empty() && q.back() == '/')
++				q.pop_back();
++			const size_t k = q.find_last_of('/');
++			return k == std::string::npos ? std::string() : q.substr(0, k + 1);
++		}
++		// Sm4shExplorer's CustomStringComparer (the patchlist's order): '/' and '\\' before every other character, then the length
++		int CustomCompare(const std::string& a, const std::string& b)
++		{
++			const size_t n = (std::min)(a.size(), b.size());
++			for (size_t k = 0; k < n; k++)
++			{
++				const int ca = a[k] == '/' || a[k] == '\\' ? 0 : (unsigned char)a[k], cb = b[k] == '/' || b[k] == '\\' ? 0 : (unsigned char)b[k];
++				if (ca != cb)
++					return ca < cb ? -1 : 1;
++			}
++			return a.size() == b.size() ? 0 : a.size() < b.size() ? -1 : 1;
++		}
++	}
++
++	std::string TableKey(const std::string& path, std::string* region)
++	{
++		if (region)
++			region->clear();
++		const size_t s = path.find('/');
++		if (s == std::string::npos)
++			return path;
++		const std::string top = path.substr(0, s);
++		if (IsRegionDir(top))
++		{
++			if (region)
++				*region = top.substr(4);
++			return "data" + path.substr(s);
++		}
++		return path;
++	}
++
++	int ExtIndex(const std::string& leaf)
++	{
++		const size_t dot = leaf.find_last_of('.');
++		if (dot == std::string::npos)
++			return 0;
++		const std::string ext = leaf.substr(dot);
++		for (size_t k = EXT_N; k-- > 1;)                       // Sm4shExplorer: LastOrDefault by the whole extension
++			if (ext == EXT[k])
++				return (int)k;
++		return -1;
++	}
++
++	Bytes BuildGameTable(const std::vector<Entry>& entries, uint32_t ts, bool stripData)
++	{
++		// RFManager.CreateNamesTable: names from 4 + 0x11, a name moved to the next 0x2000 chunk when it (and 4 bytes after it) would cross
++		// one; an extension's string written where it is first used; the names shared; padded to 0x2000; the extension table after
++		constexpr uint32_t NAME_START = 0x11;
++		Bytes names(4 + NAME_START, 0);
++		uint32_t cur = NAME_START;
++		std::vector<uint32_t> extOff(EXT_N, 0);
++		std::map<std::string, uint32_t> shared;
++		std::vector<uint32_t> info(entries.size());
++		for (size_t i = 0; i < entries.size(); i++)
++		{
++			const Entry& en = entries[i];
++			std::string name = en.Folder() ? Leaf(en.path) + "/" : Leaf(en.path);
++			uint32_t extFlag = 0;
++			if (!en.Folder())
++			{
++				const int x = ExtIndex(name);
++				if (x > 0)
++				{
++					name.resize(name.size() - strlen(EXT[x]));
++					if (!extOff[x])
++					{
++						names.insert(names.end(), EXT[x], EXT[x] + strlen(EXT[x]));
++						names.push_back(0);
++						extOff[x] = cur;
++						cur += (uint32_t)strlen(EXT[x]) + 1;
++					}
++					extFlag = (uint32_t)x << 24;
++				}
++			}
++			if (auto s = shared.find(name); s != shared.end())
++			{
++				info[i] = s->second | extFlag;
++				continue;
++			}
++			for (uint32_t k = 0; k < name.size() + 4; k++)
++				if ((cur + k) % 0x2000 == 0)
++				{
++					names.insert(names.end(), k, 0);
++					cur += k;
++				}
++			names.insert(names.end(), name.begin(), name.end());
++			names.push_back(0);
++			shared[name] = cur;
++			info[i] = cur | extFlag;
++			cur += (uint32_t)name.size() + 1;
++		}
++		uint32_t padded = cur;
++		while (padded % 0x2000)
++			padded++;
++		names.resize(4 + padded, 0);
++		const size_t at = names.size();
++		names.resize(at + 4 + 4 * EXT_N, 0);
++		WrLe(names, at, (uint32_t)EXT_N);
++		for (size_t k = 0; k < EXT_N; k++)
++			WrLe(names, at + 4 + 4 * k, extOff[k]);
++		names[0] = (uint8_t)(padded / 0x2000);
++		// CreateResourcesTable: the unnamed root (name 0x10, flags 0x200), then 24 bytes an entry; 0xBB to 0x10 with 0x20 at least
++		Bytes res(0x18, 0);
++		res[4] = 0x10;
++		res[0x15] = 0x02;
++		for (size_t i = 0; i < entries.size(); i++)
++		{
++			const Entry& en = entries[i];
++			const std::string tp = stripData && StartsWith(en.path, "data/") ? en.path.substr(5) : en.path;
++			const size_t o = res.size();
++			res.resize(o + 24);
++			WrLe(res, o, en.off);
++			WrLe(res, o + 4, info[i]);
++			WrLe(res, o + 8, en.cmp);
++			WrLe(res, o + 12, en.dec);
++			WrLe(res, o + 16, 0);
++			WrLe(res, o + 20, (en.flags & ~0xFFu) | DepthOf(tp));
++		}
++		const uint32_t resSize = (uint32_t)res.size();
++		size_t rp = res.size();
++		while (rp % 0x10 || rp < resSize + 0x20)
++			rp++;
++		res.resize(rp, 0xBB);
++		Bytes fin = res;
++		fin.insert(fin.end(), names.begin(), names.end());
++		size_t fp = fin.size();
++		const size_t real = fin.size();
++		while (fp % 0x10 || fp < real + 0x60)
++			fp++;
++		fin.resize(fp, 0xBB);
++		uLongf cl = compressBound((uLong)fin.size());
++		Bytes comp(cl);
++		compress2(comp.data(), &cl, fin.data(), (uLong)fin.size(), 6);
++		comp.resize(cl);
++		// CreateNewHeader
++		Bytes out(0x80, 0xAA);
++		const uint32_t head[] = { 0x00064652, 0x80, 0, 0x80, resSize, ts, (uint32_t)comp.size(), (uint32_t)fin.size(), (uint32_t)res.size() + 0x80,
++			(uint32_t)names.size(), (uint32_t)entries.size() + 1 };
++		for (size_t k = 0; k < std::size(head); k++)
++			WrLe(out, 4 * k, head[k]);
++		out.insert(out.end(), comp.begin(), comp.end());
++		return out;
++	}
++
++	bool ParsePatchList(const Bytes& raw, PatchList& out, std::string& why)
++	{
++		out = PatchList();
++		if (raw.size() < 0x80)
++		{
++			why = "shorter than its header";
++			return false;
++		}
++		out.header.assign(raw.begin(), raw.begin() + 0x80);
++		const uint32_t n = RdLe(&raw[4]);
++		if (0x80 + (uint64_t)n * 0x80 > raw.size())
++		{
++			why = "its count is past its end";
++			return false;
++		}
++		for (uint32_t i = 0; i < n; i++)
++		{
++			const uint8_t* p = &raw[0x80 + 0x80 * i];
++			size_t len = 0;
++			while (len < 0x80 && p[len])
++				len++;
++			out.paths.emplace_back((const char*)p, len);
++		}
++		return true;
++	}
++
++	Bytes BuildPatchList(const PatchList& p)
++	{
++		Bytes out = p.header;
++		out.resize(0x80, 0);
++		WrLe(out, 4, (uint32_t)p.paths.size());
++		for (const std::string& s : p.paths)
++		{
++			const size_t at = out.size();
++			out.resize(at + 0x80, 0);
++			memcpy(&out[at], s.data(), (std::min)(s.size(), (size_t)0x7F));
++		}
++		return out;
++	}
++
++	std::string DropPathOf(const std::string& relIn)
++	{
++		std::string rel = relIn;
++		std::replace(rel.begin(), rel.end(), '\\', '/');
++		// a copy of a whole content/patch (or patch) folder: its data below
++		for (const char* pre : { "content/patch/", "patch/" })
++			if (StartsWith(rel, pre))
++				rel = rel.substr(strlen(pre));
++		if (rel.empty() || rel.find('/') == std::string::npos || rel.back() == '/')
++			return std::string();                          // a file at the top (a table, a note): not one of data/'s
++		size_t s = 0;
++		while (s < rel.size())
++		{
++			const size_t e = rel.find('/', s);
++			const std::string c = rel.substr(s, e == std::string::npos ? std::string::npos : e - s);
++			if (c.empty() || c[0] == '.' || c == "__MACOSX")
++				return std::string();                      // hidden (.DS_Store, .git), a zip's leftovers
++			if (e == std::string::npos)
++			{
++				std::string low = c;
++				for (char& ch : low)
++					ch = (char)tolower((unsigned char)ch);
++				if (low == "desktop.ini" || low == "thumbs.db" || c.back() == '~' || EndsWith(low, ".tmp") || EndsWith(low, ".bak"))
++					return std::string();
++				break;
++			}
++			s = e + 1;
++		}
++		const std::string top = rel.substr(0, rel.find('/'));
++		if (top == "data" || IsRegionDir(top))
++			return rel;
++		return "data/" + rel;
++	}
++
++	bool DropBytes(const Bytes& raw, Bytes& out)
++	{
++		// a file still compressed (as Sm4shExplorer stores some): given to the game inflated (cmp = dec: it reads it raw)
++		if (raw.size() >= 6 && raw[0] == 0x78 && (raw[1] == 0x9C || raw[1] == 0x01 || raw[1] == 0xDA))
++		{
++			z_stream zs{};
++			if (inflateInit(&zs) == Z_OK)
++			{
++				Bytes o;
++				o.resize((std::max)(raw.size() * 4, (size_t)0x1000));
++				zs.next_in = (Bytef*)raw.data();
++				zs.avail_in = (uInt)raw.size();
++				int r = Z_OK;
++				while (r == Z_OK)
++				{
++					if (zs.total_out >= o.size())
++						o.resize(o.size() * 2);
++					zs.next_out = o.data() + zs.total_out;
++					zs.avail_out = (uInt)(o.size() - zs.total_out);
++					r = inflate(&zs, Z_NO_FLUSH);
++					if (o.size() > (512u << 20))
++						break;
++				}
++				const bool ok = r == Z_STREAM_END && zs.avail_in == 0;
++				const size_t n = zs.total_out;
++				inflateEnd(&zs);
++				if (ok)
++				{
++					o.resize(n);
++					out = std::move(o);
++					return true;
++				}
++			}
++		}
++		out = raw;
++		return false;
++	}
++
++	const char* DropKindName(DropKind k)
++	{
++		switch (k)
++		{
++		case DropKind::Loose: return "override";
++		case DropKind::InPack: return "override in a packed folder";
++		case DropKind::New: return "new";
++		case DropKind::NewInPack: return "new in a packed folder";
++		case DropKind::Restore: return "back to the modpack's";
++		default: return "refused";
++		}
++	}
++
++	size_t Overlay::Count(DropKind k) const
++	{
++		return (size_t)std::count_if(files.begin(), files.end(), [k](const auto& f) { return f.second.kind == k; });
++	}
++	std::string Overlay::Line() const
++	{
++		const size_t lo = Count(DropKind::Loose) + Count(DropKind::InPack), nw = Count(DropKind::New) + Count(DropKind::NewInPack),
++			re = Count(DropKind::Refused), rs = Count(DropKind::Restore);
++		std::string t = std::to_string(lo) + " override(s), " + std::to_string(nw) + " new";
++		if (rs)
++			t += ", " + std::to_string(rs) + " back to the modpack's";
++		if (re)
++			t += ", " + std::to_string(re) + " refused";
++		return t;
++	}
++
++	Overlay MergeDrop(const Table& base, const std::set<std::string>& listed, const std::map<std::string, uint64_t>& drop,
++		const std::string& region, const std::map<std::string, uint32_t>* minServed, const std::set<std::string>* previous)
++	{
++		Overlay ov;
++		std::vector<Entry> e = base.e;
++		std::set<std::string> want(listed.begin(), listed.end());
++		std::map<std::string, size_t> idx;
++		auto reindex = [&] {
++			idx.clear();
++			for (size_t k = 0; k < e.size(); k++)
++				idx[e[k].path] = k;
++		};
++		reindex();
++		auto find = [&](const std::string& p) -> Entry* {
++			auto it = idx.find(p);
++			return it == idx.end() ? nullptr : &e[it->second];
++		};
++		auto indexOf = [&](const std::string& p) -> long {
++			auto it = idx.find(p);
++			return it == idx.end() ? -1 : (long)it->second;
++		};
++		// a packed folder's extent: its last byte (its files' off + cmp), its last file, its bytes as the span maker counts them (0x032DCA88:
++		// a file's dec + its alignment + 0x80, a folder's 0x80; the alignment taken at its largest, 0x4000)
++		struct PackInfo
++		{
++			uint32_t end = 0, lastOff = 0, files = 0;
++			uint64_t slot = 0;
++			std::string last;
++		};
++		auto packInfo = [&](const std::string& pkg) {
++			PackInfo pi;
++			for (const Entry& x : base.e)
++				if (StartsWith(x.path, pkg.c_str()))
++				{
++					if (x.Folder())
++					{
++						pi.slot += 0x80;
++						continue;
++					}
++					pi.files++;
++					pi.slot += (uint64_t)x.dec + 0x4000 + 0x80;
++					if (x.off + x.cmp > pi.end)
++						pi.end = x.off + x.cmp;
++					if (x.off >= pi.lastOff)
++						pi.lastOff = x.off, pi.last = x.path;
++				}
++			return pi;
++		};
++		auto gameRoot = [](const DropEntry& d) { return d.region.empty() ? std::string("data") : "data" + d.region; };
++		for (const auto& [path, size] : drop)
++		{
++			DropEntry d;
++			d.path = path;
++			d.key = TableKey(path, &d.region);
++			d.size = size;
++			if (!d.region.empty() && d.region != region)
++				continue;                                  // another region's table
++			const std::string leaf = Leaf(d.key);
++			Entry* x = find(d.key);
++			d.hadEntry = x != nullptr;
++			if (x)
++				d.before = *x;
++			d.listPath = gameRoot(d) + d.key.substr(4);
++			d.listedBefore = listed.count(d.listPath) != 0;
++			auto refuse = [&](const std::string& why) {
++				d.kind = DropKind::Refused;
++				d.why = why;
++				ov.files[path] = d;
++			};
++			if (leaf == "packed")
++			{
++				refuse("a packed folder's own file (put the files it holds in the folder instead, each at its own path)");
++				continue;
++			}
++			if (ExtIndex(leaf) < 0)
++			{
++				refuse("its extension isn't one the game's table knows");
++				continue;
++			}
++			if (size == 0)
++			{
++				refuse("an empty file");
++				continue;
++			}
++			if (size > 0x7FFFFFFF)
++			{
++				refuse("too big");
++				continue;
++			}
++			if (find(d.key + "/"))
++			{
++				refuse("the game has a folder by this name");
++				continue;
++			}
++			const std::string pkg = PackageOf(base, d.key);
++			d.package = pkg;
++			if (x)
++			{
++				const bool loc = (x->flags & RF_LOCALISED) != 0;
++				if (loc && d.region.empty())
++				{
++					refuse("a localised file: put it under data" + (region.empty() ? std::string("(us_en)") : region) +
++						"/ (the game reads it from there)");
++					continue;
++				}
++				if (!loc && !d.region.empty())
++				{
++					refuse("not a localised file: put it under data/");
++					continue;
++				}
++				Entry a = *x;
++				if (pkg.empty())
++				{
++					if (!(x->flags & (RF_PACKAGE | RF_OVERRIDE)))
++					{
++						refuse("the table's entry isn't a file the game reads on its own (flags " + Hex32(x->flags) + ")");
++						continue;
++					}
++					d.kind = DropKind::Loose;
++					d.served = (uint32_t)size;
++					a.off = 0;
++					a.cmp = a.dec = d.served;
++					d.nodeSet = d.region.empty() ? NODE_PATCH : NODE_PATCH_REGION;
++					d.why = "read from the hot reload folder";
++				}
++				else
++				{
++					// a file in a packed folder: its node read on its own (entry 0x4000 -> node 0x8000, Sm4shExplorer's OverridePackedFile),
++					// from offset 0 of its own file, while the files around it are read from the package as before. Never shorter than the
++					// packed copy (a span the node ends reads to its offset + cmp in the package): zeros after the file
++					// (and never less than its dec: the span's buffer is counted from the dec of its files, its read from their offsets)
++					uint32_t served = (std::max)((uint32_t)size, (std::max)(x->cmp, x->dec));
++					if (minServed)
++						if (auto m = minServed->find(path); m != minServed->end())
++							served = (std::max)(served, m->second);
++					const PackInfo pi = packInfo(pkg);
++					if ((uint64_t)served + 0x4080 > PACK_SPAN_CAP)
++					{
++						refuse("in the packed folder " + pkg + " and " + std::to_string(served) + " bytes: too big to be read on its own there (" +
++							std::to_string(PACK_SPAN_CAP - 0x4080) + " at most; export it with Sm4shExplorer)");
++						continue;
++					}
++					if ((uint64_t)x->off + served > pi.end)
++					{
++						refuse("longer than its packed copy (" + std::to_string(x->cmp) + " bytes) and near the end of the packed folder " + pkg +
++							": the game would read past the package (export it with Sm4shExplorer)");
++						continue;
++					}
++					if (pi.files < 2 || (pi.last == d.key && pi.slot > PACK_SPAN_CAP))
++					{
++						refuse(std::string(pi.files < 2 ? "the only file" : "the last file") + " of the packed folder " + pkg +
++							": the game could read it as a span of its own from the package (export it with Sm4shExplorer)");
++						continue;
++					}
++					d.kind = DropKind::InPack;
++					d.served = served;
++					a.flags |= RF_OVERRIDE;
++					a.cmp = a.dec = served;
++					d.nodeSet = (uint16_t)(NODE_OVERRIDE | (d.region.empty() ? NODE_PATCH : NODE_PATCH_REGION));
++					d.why = "read on its own from the hot reload folder (the rest of " + pkg + " from the package)";
++					if (served > size)
++						d.why += "; " + std::to_string(served - size) + " zero bytes after it (the packed copy's length)";
++				}
++				*x = a;
++				d.after = a;
++				if (!d.listedBefore)
++					want.insert(d.listPath);
++				ov.files[path] = d;
++				continue;
++			}
++			// a new file: its folders that the table hasn't got, then it
++			std::string anc = Parent(d.key);
++			std::vector<std::string> missing;
++			while (!anc.empty() && anc != "data/" && !find(anc))
++			{
++				missing.push_back(anc);
++				anc = Parent(anc);
++			}
++			const uint32_t loc = d.region.empty() ? 0 : RF_LOCALISED;
++			if (!pkg.empty())
++			{
++				if (!missing.empty())
++				{
++					refuse("a new folder (" + missing.back() + ") inside the packed folder " + pkg + ": export it with Sm4shExplorer");
++					continue;
++				}
++				if ((uint64_t)size + 0x4080 > PACK_SPAN_CAP)
++				{
++					refuse("a new file in the packed folder " + pkg + " and too big to be read on its own there");
++					continue;
++				}
++				const Entry* folder = find(anc);
++				Entry a;
++				a.path = d.key;
++				a.off = folder ? folder->off : 0;
++				a.cmp = a.dec = (uint32_t)size;
++				a.flags = RF_OVERRIDE | loc | DepthOf(d.key.substr(5));
++				// right after its folder: the first of its files, at the folder's own offset (a span it starts begins there: no byte of the
++				// package skipped or read past)
++				const long at = indexOf(anc);
++				e.insert(e.begin() + (at < 0 ? (long)e.size() : at + 1), a);
++				reindex();
++				d.kind = DropKind::NewInPack;
++				d.served = (uint32_t)size;
++				d.after = a;
++				d.why = "a new file in the packed folder " + pkg + ", read on its own from the hot reload folder";
++			}
++			else
++			{
++				// at the end of its deepest existing folder's subtree (the table's tree is depth-first: a folder's entries follow it)
++				long at;
++				if (anc == "data/" || anc.empty())
++					at = (long)e.size();
++				else
++				{
++					at = indexOf(anc) + 1;
++					while (at < (long)e.size() && StartsWith(e[at].path, anc.c_str()))
++						at++;
++				}
++				for (auto it = missing.rbegin(); it != missing.rend(); ++it)
++				{
++					Entry f;
++					f.path = *it;
++					f.flags = RF_FOLDER | loc | DepthOf(it->substr(5));
++					e.insert(e.begin() + at, f);
++					at++;
++				}
++				Entry a;
++				a.path = d.key;
++				a.cmp = a.dec = (uint32_t)size;
++				a.flags = RF_PACKAGE | loc | DepthOf(d.key.substr(5));
++				e.insert(e.begin() + at, a);
++				reindex();
++				d.kind = DropKind::New;
++				d.served = (uint32_t)size;
++				d.after = a;
++				d.why = missing.empty() ? "a new file" : "a new file (and " + std::to_string(missing.size()) + " new folder(s))";
++			}
++			if (!d.listedBefore)
++				want.insert(d.listPath);
++			ov.files[path] = d;
++		}
++		// files the running game had from the folder that are gone from it: the modpack's again
++		if (previous)
++			for (const std::string& p : *previous)
++			{
++				if (drop.count(p))
++					continue;
++				DropEntry d;
++				d.path = p;
++				d.key = TableKey(p, &d.region);
++				if (!d.region.empty() && d.region != region)
++					continue;
++				const Entry* x = base.Find(d.key);
++				if (!x)
++					continue;                              // (a file only the folder had: the caller keeps it, a ghost)
++				d.kind = DropKind::Restore;
++				d.hadEntry = true;
++				d.before = d.after = *x;
++				d.package = PackageOf(base, d.key);
++				d.listPath = gameRoot(d) + d.key.substr(4);
++				d.listedBefore = listed.count(d.listPath) != 0;
++				if (!d.listedBefore)
++					d.nodeClear |= d.region.empty() ? NODE_PATCH : NODE_PATCH_REGION;
++				if (!(x->flags & RF_OVERRIDE))
++					d.nodeClear |= NODE_OVERRIDE;
++				d.why = d.listedBefore ? "deleted from the hot reload folder: the modpack's file again" :
++					"deleted from the hot reload folder: the game's own file again";
++				ov.files[p] = d;
++			}
++		ov.table.ts = base.ts;
++		ov.table.prefixed = base.prefixed;
++		ov.table.e = std::move(e);
++		ov.table.Index();
++		for (const std::string& w : want)
++			if (!listed.count(w))
++				ov.patchAdd.push_back(w);
++		std::sort(ov.patchAdd.begin(), ov.patchAdd.end(), [](const std::string& a, const std::string& b) { return CustomCompare(a, b) < 0; });
++		return ov;
++	}
++}
++
++namespace Smash4HotReload
++{
++	std::string RegionOfTable(const std::string& name)
++	{
++		const size_t k = name.find('(');
++		return k == std::string::npos ? std::string() : name.substr(k);
++	}
++	size_t BootOverlay::Refused() const
++	{
++		return (size_t)std::count_if(files.begin(), files.end(), [](const auto& f) { return f.second.kind == DropKind::Refused; });
++	}
++
++	bool BuildBootOverlay(const BootInput& in, BootOverlay& out, std::string& why)
++	{
++		out = BootOverlay();
++		PatchList pl;
++		if (!in.patchlist.empty())
++		{
++			if (!ParsePatchList(in.patchlist, pl, why))
++			{
++				why = "the modpack's patchlist can't be read (" + why + ")";
++				return false;
++			}
++		}
++		else
++		{
++			pl.header.assign(0x80, 0);
++			pl.header[0] = 1, pl.header[2] = 'P', pl.header[3] = 'L';
++		}
++		out.listed.insert(pl.paths.begin(), pl.paths.end());
++		for (auto& [name, raw] : in.tables)
++		{
++			Table t;
++			std::string w;
++			if (!ParseTable(raw, t, w))
++			{
++				why = name + " can't be read (" + w + ")";
++				return false;
++			}
++			out.modpack[name] = std::move(t);
++		}
++		std::map<std::string, uint64_t> sizes;
++		for (auto& [p, b] : in.drop)
++			sizes[p] = b.size();
++		// pass 1: what each table makes of each file (a file refused by one table is left out of every one: the tables agree); pass 2 with
++		// the longest copy any table needs (a packed folder's file is served at its packed copy's length at least)
++		std::map<std::string, uint32_t> minServed;
++		std::set<std::string> refused;
++		const std::vector<std::string> listedPaths = pl.paths;
++		for (int pass = 0; pass < 4; pass++)
++		{
++			const size_t refusedBefore = refused.size();
++			out.files.clear();
++			out.merged.clear();
++			pl.paths = listedPaths;
++			std::map<std::string, uint32_t> served;
++			for (auto& [name, t] : out.modpack)
++			{
++				std::map<std::string, uint64_t> use;
++				for (auto& [p, n] : sizes)
++					if (!refused.count(p))
++						use[p] = n;
++				Overlay ov = MergeDrop(t, out.listed, use, RegionOfTable(name), pass ? &minServed : nullptr);
++				for (auto& [p, d] : ov.files)
++				{
++					if (d.kind == DropKind::Refused)
++					{
++						refused.insert(p);
++						out.files[p] = d;
++						continue;
++					}
++					served[p] = (std::max)(served[p], d.served);
++					if (!out.files.count(p))
++						out.files[p] = d;
++				}
++				out.merged[name] = std::move(ov.table);
++				for (const std::string& a : ov.patchAdd)
++					if (std::find(pl.paths.begin(), pl.paths.end(), a) == pl.paths.end())
++						pl.paths.push_back(a);
++			}
++			for (const std::string& r : refused)
++			{
++				served.erase(r);
++				if (!out.files.count(r) || out.files[r].kind != DropKind::Refused)
++				{
++					DropEntry d;
++					d.path = r;
++					d.key = TableKey(r, &d.region);
++					d.kind = DropKind::Refused;
++					d.why = "refused by another of the game's tables";
++					out.files[r] = d;
++				}
++			}
++			const bool stable = pass > 0 && refused.size() == refusedBefore && served == minServed;
++			minServed = served;
++			out.served = served;
++			if (stable)
++				break;
++		}
++		for (auto& [p, n] : sizes)
++			if (!out.files.count(p))
++			{
++				DropEntry d;
++				d.path = p;
++				d.key = TableKey(p, &d.region);
++				d.kind = DropKind::Refused;
++				d.why = "for a region none of the game's tables is (" + d.region + ")";
++				out.files[p] = d;
++			}
++		for (auto& [name, t] : out.merged)
++		{
++			const Table& m = out.modpack[name];
++			bool same = m.e.size() == t.e.size();
++			for (size_t k = 0; same && k < t.e.size(); k++)
++				same = t.e[k].path == m.e[k].path && t.e[k].off == m.e[k].off && t.e[k].cmp == m.e[k].cmp && t.e[k].dec == m.e[k].dec &&
++					t.e[k].flags == m.e[k].flags;
++			if (!same)
++				out.tables[name] = BuildGameTable(t.e, t.ts, t.prefixed);
++		}
++		if (pl.paths.size() != out.listed.size())
++			out.patchlist = BuildPatchList(pl);
++		for (auto& [p, d] : out.files)
++			out.notes.push_back(p + ": " + DropKindName(d.kind) + (d.why.empty() ? std::string() : " (" + d.why + ")"));
++		return true;
++	}
++}
+diff --git a/src/Cafe/Smash4/Smash4HotReload.h b/src/Cafe/Smash4/Smash4HotReload.h
+index d3ad343..3009811 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.h
++++ b/src/Cafe/Smash4/Smash4HotReload.h
+@@ -27,11 +27,16 @@ namespace Smash4HotReload
+ 		std::string path;            // "data/fighter/mario/script/animcmd/body/game.bin"; a folder ends in '/'
+ 		uint32_t off = 0, cmp = 0, dec = 0, ts = 0, flags = 0, nameInfo = 0;
+ 		bool Folder() const { return !path.empty() && path.back() == '/'; }
+-		bool Loose() const { return (flags & RF_OVERRIDE) != 0 && !Folder(); }
++		// a file the game reads on its own (0245: Sm4shExplorer's loose files are 0x400, "a package of its own" at offset 0; Nintendo's
++		// overrides inside a packed folder 0x4000; 0243 took only 0x4000)
++		bool Loose() const { return (flags & (RF_OVERRIDE | RF_PACKAGE)) != 0 && !Folder(); }
+ 	};
+ 	struct Table
+ 	{
+ 		uint32_t ts = 0;             // header +0x14 (0 in Sm4shExplorer's tables)
++		// 0245: the table's own paths start below data/ ("fighter/", depth 1: the game's root node is the body's first, unnamed entry,
++		// 0x032DEAA4); ParseTable puts "data/" in front of them so they are the folder's paths (content/patch/data/...); true then
++		bool prefixed = false;
+ 		std::vector<Entry> e;
+ 		std::unordered_map<std::string, size_t> idx;
+ 		const Entry* Find(const std::string& p) const;
+@@ -75,6 +80,7 @@ namespace Smash4HotReload
+ 		fs::path host;
+ 		int priority = 0;            // the source's (a graphic pack's fsPriority; the title's own folder lowest)
+ 		bool redirect = false;       // from a graphic pack (Cemu's redirect tree), else the title's own folder
++		bool drop = false;           // 0245: from the hot reload folder (host: the file there, or the copy the game is served)
+ 	};
+ 	using Listing = std::map<std::string, DiskFile>;
+ 
+@@ -90,6 +96,17 @@ namespace Smash4HotReload
+ 		Entry live, now;             // the running game's entry; the new one (sizes as the new table says)
+ 		DiskFile disk;
+ 		Bytes data;                  // the file's bytes as the game uses them (inflated when the table says cmp != dec)
++		// 0245: from the hot reload folder (or back to the modpack's file once it was deleted there)
++		bool fromDrop = false;
++		bool inPack = false;         // inside a packed folder: its node is only brought to it while not loaded (never a block replaced)
++		bool noData = false;         // no bytes on the PC (the game's own file, or a packed folder's): sizes and flags only, while not loaded
++		std::string package;         // (inPack) the packed folder
++		uint16_t nodeSet = 0, nodeClear = 0;   // the node's flags set / cleared with its sizes (0x2000: read through content/patch, 0x8000: override)
++		fs::path redirectHost;       // what /vol/content/patch/<path> serves from then on (the probe)
++		uint64_t redirectSize = 0;
++		int redirectPriority = 0;
++		bool redirectRemove = false; // ... or no redirect (the title's own folder has the file)
++		std::string vpath;           // (fromDrop) its path below content/patch ("data/x", "data(us_en)/x")
+ 	};
+ 	struct Plan
+ 	{
+@@ -106,18 +123,22 @@ namespace Smash4HotReload
+ 	using ReadFn = std::function<bool(const DiskFile& f, Bytes& out, std::string& why)>;
+ 	// live: what the running game's nodes say; now: the table on disk (null: unchanged); disk: every file found; changed: the paths whose
+ 	// bytes changed since the last apply (and new ones)
++	struct DropEntry;
++	// drop (0245): the hot reload folder's files in `now` (MergeDrop's), by path (and a regional file's table path too)
+ 	Plan MakePlan(const Table& live, const Table* now, const Listing& disk, const std::set<std::string>& changed, const ReadFn& read,
+-		bool newFilesAllowed);
++		bool newFilesAllowed, const std::map<std::string, DropEntry>* drop = nullptr);
+ 	// what the live table says after the plan's items in `applied` reached the game (their new entries; new ones added)
+ 	void ApplyToLive(Table& live, const Plan& plan, const std::set<std::string>& applied);
+ 
+ 	// ---- the watcher (its own thread polls it; the tests drive it with a fake clock and listing) ----
++	constexpr const char* DROP_KEY = "drop:";      // 0245: a Listing's key for a file of the hot reload folder ("drop:data/fighter/...")
+ 	struct Root
+ 	{
+ 		fs::path dir;                // a host folder that is the game's content/patch (a pack's content/patch, the title's content/patch)
+ 		int priority = 0;
+ 		bool redirect = false;
+ 		std::string label;           // "pack:<name>" / "title" (logs: never a user's folder)
++		bool drop = false;           // 0245: the hot reload folder (its tree is data/'s: DropPathOf)
+ 	};
+ 	// the files under the roots, the highest priority's per path (the first Root wins a tie, as Cemu's redirect keeps the first added)
+ 	bool ListRoots(const std::vector<Root>& roots, Listing& out, std::string& why);
+@@ -235,4 +256,86 @@ namespace Smash4HotReload
+ 	};
+ 	DevRefreshResult DevRefresh(Guest& g, uint32_t ctx, uint32_t newTs, uint32_t lockFn, uint32_t unlockFn, const std::function<double()>& nowMs);
+ 	bool ReadFixedString(Guest& g, uint32_t at, std::string& out);   // a {len, char[]} string object
++
++	// ---- patch 0245: the hot reload folder (loose files dropped in a folder: no Sm4shExplorer export) ----
++	constexpr uint32_t RF_LOCALISED = 0x800, RF_PACKED_FOLDER = 0x1000;
++	constexpr uint16_t NODE_PATCH = 0x2000, NODE_PATCH_REGION = 0x4000, NODE_OVERRIDE = 0x8000;
++	constexpr uint32_t PACK_SPAN_CAP = 0x80000;      // 0x032DDBBC: a packed folder is read in spans of about this many bytes (0x032DCA88)
++	// a path of the game's ("data/x", "data(us_en)/x") -> the table's ("data/x"); region: "" or "(us_en)"
++	std::string TableKey(const std::string& path, std::string* region = nullptr);
++	int ExtIndex(const std::string& leaf);             // the table's extension index of a file name (0 none, -1 not in the table)
++	// a table as Sm4shExplorer's RFManager writes it, for the game (0x032DEAA4): the unnamed root entry, the names in 0x2000-byte chunks
++	// (no name across a chunk), shared, the extension table after them; stripData: the entries' paths have ParseTable's "data/" in front
++	Bytes BuildGameTable(const std::vector<Entry>& entries, uint32_t ts, bool stripData);
++	// content/patch/patchlist (0x032E0450: each 0x80-byte path's node read through content/patch: "data/x" 0x2000, "data(us_en)/x" 0x4000;
++	// "<folder>/packed" its folder)
++	struct PatchList
++	{
++		Bytes header;                // its 0x80 bytes (+4: the count)
++		std::vector<std::string> paths;
++	};
++	bool ParsePatchList(const Bytes& raw, PatchList& out, std::string& why);
++	Bytes BuildPatchList(const PatchList& p);
++	// a file below the hot reload folder -> the game's path: "fighter/x" -> "data/fighter/x" ("data/..." and "data(xx_yy)/..." as they
++	// are); "" when it isn't a game file (a file at the folder's top, hidden, desktop.ini...)
++	std::string DropPathOf(const std::string& rel);
++	// a file's bytes as the game is given them: a zlib file (Sm4shExplorer's compressed files) inflated
++	bool DropBytes(const Bytes& raw, Bytes& out);
++	enum class DropKind { Loose, InPack, New, NewInPack, Restore, Refused };
++	const char* DropKindName(DropKind k);
++	struct DropEntry
++	{
++		std::string path, key;       // the game's path ("data/x", "data(us_en)/x"); the table's ("data/x", the game's spelling)
++		std::string region;          // "" or "(us_en)"
++		DropKind kind = DropKind::Refused;
++		std::string package;         // the packed folder holding it
++		uint64_t size = 0;           // its bytes (inflated)
++		uint32_t served = 0;         // the bytes the game reads (in a packed folder at least the packed copy's: zeros after the file's)
++		bool hadEntry = false;       // the modpack's table has it
++		Entry before, after;         // its entry in the modpack's table; in the merged one
++		std::string listPath;        // its patchlist path
++		bool listedBefore = false;   // the modpack's patchlist has it
++		uint16_t nodeSet = 0, nodeClear = 0;
++		std::string why;             // what happens (a refusal's reason)
++		// (the caller's, for MakePlan) the file the game is to read: the folder's copy (the served bytes), or for Restore the modpack's
++		// file (host empty: the title's own folder or the game's own file: no redirect)
++		DiskFile disk;
++	};
++	struct Overlay
++	{
++		Table table;                 // the modpack's table with the folder's files in it
++		std::vector<std::string> patchAdd;       // the patchlist paths it needs that the modpack's doesn't have
++		std::map<std::string, DropEntry> files;  // by the game's path
++		size_t Count(DropKind k) const;
++		std::string Line() const;
++	};
++	// base: the modpack's table (ParseTable's); listed: its patchlist's paths; drop: the folder's files (the game's path -> bytes, inflated)
++	// for this table (its region "(us_en)": data(xx_yy)/ files of another region are left out); minServed: a packed folder's file served
++	// at least this long (two regions' tables agree on one copy); previous: the paths the running game has from the folder (one gone now
++	// that the modpack has: Restore)
++	Overlay MergeDrop(const Table& base, const std::set<std::string>& listed, const std::map<std::string, uint64_t>& drop,
++		const std::string& region, const std::map<std::string, uint32_t>* minServed = nullptr, const std::set<std::string>* previous = nullptr);
++
++	// the boot overlay: the modpack's tables and patchlist (the highest-priority source's) with the hot reload folder's files in them, given
++	// to the game in their place before it starts (Cemu's redirect tree), so a restart keeps the files and nothing is exported
++	struct BootInput
++	{
++		std::map<std::string, Bytes> tables;     // "resource(us_en)" -> its bytes as the modpack has it
++		Bytes patchlist;                         // empty: none (a header is made)
++		std::map<std::string, Bytes> drop;       // the game's path -> the folder's file (DropBytes'd)
++	};
++	struct BootOverlay
++	{
++		std::map<std::string, Bytes> tables;     // the merged tables (only the ones the folder changed)
++		std::map<std::string, Table> merged, modpack;
++		Bytes patchlist;                         // the merged patchlist (empty: unchanged)
++		std::set<std::string> listed;            // the modpack's patchlist paths
++		std::map<std::string, DropEntry> files;  // by the game's path (a file of several tables: the first's; refusals)
++		std::map<std::string, uint32_t> served;  // the bytes the game reads of each file used (its copy padded to this)
++		std::vector<std::string> notes;
++		size_t Used() const { return served.size(); }
++		size_t Refused() const;
++	};
++	bool BuildBootOverlay(const BootInput& in, BootOverlay& out, std::string& why);
++	std::string RegionOfTable(const std::string& name);   // "resource(us_en)" -> "(us_en)"
+ }
+diff --git a/src/Cafe/Smash4/Smash4HotReload.inl b/src/Cafe/Smash4/Smash4HotReload.inl
+index cc00739..d6f2dff 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.inl
++++ b/src/Cafe/Smash4/Smash4HotReload.inl
+@@ -9,6 +9,12 @@
+ // Off under netplay and rollback: never placed when CEMU_SMASH4_NET / CEMU_SMASH4_RB is set at the install, and each safe point does
+ // nothing (the displaced word only) in a room, a session or any rollback mode. Once anything was applied, a room's rollback refuses this PC
+ // (RvCanRunHere: the files differ from the ones Cemu started with and hashed) until Cemu restarts.
++// patch 0245: the hot reload folder (CEMU_SMASH4_HOTRELOAD_DIR, default smash4_hotreload in Cemu's folder): loose files in data/'s tree, no
++// Sm4shExplorer export. At the title's start (OnHotReloadRoots, before 0147 hashes the files) the modpack's tables and patchlist are given
++// to the game with the folder's files in them (BuildBootOverlay; Cemu's redirect tree), each file served from a copy kept in
++// smash4_hotreload_work (so a file deleted or rewritten while the game runs never changes what a read gets); while it runs the watcher takes
++// the folder too (MergeDrop), each file's node and its redirect switched together at a safe point. Off under netplay; a non-empty folder
++// makes the room check refuse this PC (HrDirty) and 0242's sync not ask the host.
+ 
+ namespace HR = Smash4HotReload;
+ 
+@@ -64,6 +70,22 @@ static std::vector<uint32> s_hrOurs;              // our ACMD buffers (freed at
+ static std::thread s_hrThread;
+ static std::ofstream s_hrLog;
+ static uint32 s_hrApplied = 0;
++// 0245: the hot reload folder
++static bool s_hrDropOn = true;                    // CEMU_SMASH4_HOTRELOAD_DROP (off: neither the boot overlay nor the watching)
++static bool s_hrDropAllowed = false;              // ... and no netplay / rollback set for this run
++static fs::path s_hrDropDir;                      // CEMU_SMASH4_HOTRELOAD_DIR
++static std::atomic<uint32> s_hrDropBootFiles{ 0 };     // files the boot overlay gave the game (the room check)
++struct HrDropCopy
++{
++	fs::path host;                                // the kept copy the game is served
++	uint32 served = 0;                            // its bytes (the table's cmp = dec)
++	uint64 size = 0;                              // the folder file's own bytes (inflated)
++};
++static std::map<std::string, HrDropCopy> s_hrDropCopy;  // (s_hrMu) the game's path -> what the running game reads of it
++static std::map<std::string, HR::Table> s_hrDropBase;   // (s_hrMu) the modpack's tables (the merge's base), by name
++static std::set<std::string> s_hrListed;               // (s_hrMu) the modpack's patchlist paths
++static uint32 s_hrDropGen = 0;
++static fs::path HrWorkDir() { return ActiveSettings::GetUserDataPath("smash4_hotreload_work"); }
+ 
+ static void HrLog(const std::string& t)
+ {
+@@ -108,6 +130,12 @@ static bool HrAllowedNow(std::string& why)
+ // (RvCanRunHere) the files differ from the ones this Cemu run started with
+ static bool HrDirty(std::string& why)
+ {
++	if (const uint32 n = s_hrDropBootFiles.load(); n)
++	{
++		why = fmt::format("the hot reload folder has {} file(s) the game reads ({}): empty it or restart Cemu without it "
++			"(CEMU_SMASH4_HOTRELOAD_DROP=off) before netplay", n, _pathToUtf8(s_hrDropDir.filename()));
++		return true;
++	}
+ 	if (!s_hrDirtyFlag)
+ 		return false;
+ 	why = "hot reload changed this game's mod files since Cemu started (smash4_hotreload.log): restart Cemu before netplay";
+@@ -201,6 +229,155 @@ static bool HrPickLiveLocked()
+ 	return true;
+ }
+ 
++// ---- 0245: the hot reload folder ----
++// a folder file's copy as the game is served it: its bytes, then zeros to `served` (a packed folder's file: its packed copy's length)
++static bool HrWriteCopy(const fs::path& file, const HR::Bytes& b, uint32 served, std::string& why)
++{
++	std::error_code ec;
++	fs::create_directories(file.parent_path(), ec);
++	std::ofstream out(file, std::ios::binary | std::ios::trunc);
++	out.write((const char*)b.data(), (std::streamsize)(std::min)((size_t)served, b.size()));
++	if (served > b.size())
++	{
++		const std::vector<char> z(served - b.size(), 0);
++		out.write(z.data(), (std::streamsize)z.size());
++	}
++	out.close();
++	if (!out)
++	{
++		why = "its copy couldn't be written in smash4_hotreload_work (the disk full?)";
++		return false;
++	}
++	return true;
++}
++static bool HrReadAll(const fs::path& f, HR::Bytes& out)
++{
++	std::ifstream in(f, std::ios::binary);
++	if (!in)
++		return false;
++	out.assign(std::istreambuf_iterator<char>(in), {});
++	return true;
++}
++// (s_hrMu) a folder item's node was brought to it: the game's path now served from its copy (or the modpack's / the title's file again)
++static void HrDropSwitchedLocked(const HR::Item& it)
++{
++	if (!it.fromDrop)
++		return;
++	const std::string vp = "vol/content/patch/" + (it.vpath.empty() ? it.path : it.vpath);
++	if (it.redirectRemove)
++		fscDeviceRedirect_remove(vp);                 // the title's own folder (or the game's own file) read again
++	else if (!it.redirectHost.empty())
++		fscDeviceRedirect_replace(vp, it.redirectSize, it.redirectHost, it.redirectPriority);   // the folder's copy, or the pack's file
++	const std::string gp = it.vpath.empty() ? it.path : it.vpath;
++	if (it.disk.drop)
++		s_hrDropCopy[gp] = { it.redirectHost, it.now.cmp, (uint64)it.now.cmp };
++	else
++		s_hrDropCopy.erase(gp);
++	HrLogF("0245: {}: now read from {}", gp, it.disk.drop ? "the hot reload folder's copy" : it.redirectRemove && it.redirectHost.empty() ?
++		"the game's own files" : "the modpack");
++}
++
++// (the watcher's thread, s_hrMu) the hot reload folder merged into the modpack's table `mod`: the table the game should have now and the
++// folder's entries for MakePlan; false: nothing to merge (no folder file now or before)
++static bool HrDropMergeLocked(const HR::Table& mod, const HR::Listing& listing, const std::set<std::string>& changed, HR::Table& now,
++	std::map<std::string, HR::DropEntry>& dm)
++{
++	std::map<std::string, uint64> sizes;
++	std::map<std::string, HR::Bytes> fresh;
++	std::map<std::string, fs::path> src;
++	for (auto& [k, f] : listing)
++	{
++		if (!f.drop || k.rfind(HR::DROP_KEY, 0) != 0)
++			continue;
++		const std::string gp = k.substr(strlen(HR::DROP_KEY));
++		src[gp] = f.host;
++		auto c = s_hrDropCopy.find(gp);
++		if (c != s_hrDropCopy.end() && !changed.count(k))
++		{
++			sizes[gp] = c->second.size;
++			continue;
++		}
++		HR::Bytes raw, b;
++		std::string why;
++		if (!HrReadFile(f, raw, why))
++		{
++			HrLogF("0245: {}: can't be read ({}): left as the game has it", gp, why);
++			if (c != s_hrDropCopy.end())
++				sizes[gp] = c->second.size;
++			continue;
++		}
++		if (HR::DropBytes(raw, b))
++			HrLogF("0245: {}: a zlib file: given to the game inflated ({} -> {} bytes)", gp, raw.size(), b.size());
++		sizes[gp] = b.size();
++		fresh[gp] = std::move(b);
++	}
++	if (sizes.empty() && s_hrDropCopy.empty())
++		return false;
++	// a file only the folder had, deleted: kept (its copy) until Cemu restarts: the running game may ask for it again
++	std::set<std::string> previous;
++	for (auto& [gp, c] : s_hrDropCopy)
++	{
++		previous.insert(gp);
++		if (!sizes.count(gp) && !mod.Find(HR::TableKey(gp)))
++		{
++			sizes[gp] = c.size;
++			if (changed.count(HR::DROP_KEY + gp))
++				HrLogF("0245: {}: deleted from the hot reload folder, but the modpack hasn't got it: the game keeps reading its copy until Cemu "
++				"restarts (a file it was told of can't be taken away)", gp);
++		}
++	}
++	const std::string region = HR::RegionOfTable(s_hrLiveName);
++	HR::Overlay ov = HR::MergeDrop(mod, s_hrListed, sizes, region, nullptr, &previous);
++	const fs::path gen = HrWorkDir() / "kept" / fmt::format("{}", ++s_hrDropGen);
++	for (auto& [gp, d] : ov.files)
++	{
++		if (d.kind == HR::DropKind::Refused)
++		{
++			dm[d.key] = d;
++			continue;
++		}
++		if (d.kind == HR::DropKind::Restore)
++		{
++			auto f = listing.find(gp);                // the modpack's own file (a pack's, the title's)
++			if (f != listing.end())
++				d.disk = f->second;
++			dm[d.key] = d;
++			continue;
++		}
++		auto c = s_hrDropCopy.find(gp);
++		std::string why;
++		if (c != s_hrDropCopy.end() && !fresh.count(gp) && c->second.served == d.served)
++			d.disk.host = c->second.host;
++		else
++		{
++			HR::Bytes b = fresh.count(gp) ? fresh[gp] : HR::Bytes();
++			HR::Bytes raw;
++			if (b.empty() && src.count(gp) && HrReadAll(src[gp], raw))
++				HR::DropBytes(raw, b);                  // (served at another length now: the folder's file again)
++			else if (b.empty() && c != s_hrDropCopy.end())
++				HrReadAll(c->second.host, b);          // (a ghost: its old copy)
++			if (b.size() > d.served)
++				b.resize(d.served);
++			const fs::path host = gen / _utf8ToPath(gp);
++			if (b.size() != (std::min)((uint64)d.served, d.size) || !HrWriteCopy(host, b, d.served, why))
++			{
++				d.kind = HR::DropKind::Refused;
++				d.why = why.empty() ? "its bytes changed while read" : why;
++				dm[d.key] = d;
++				continue;
++			}
++			d.disk.host = host;
++		}
++		d.disk.size = d.served;
++		d.disk.priority = 0x7FFFFFFF;
++		d.disk.redirect = d.disk.drop = true;
++		dm[d.key] = d;
++	}
++	now = std::move(ov.table);
++	HrLogF("0245: the hot reload folder: {} file(s) now: {}", sizes.size(), ov.Line());
++	return true;
++}
++
+ // ---- the watcher's thread ----
+ static void HrThreadMain()
+ {
+@@ -226,12 +403,23 @@ static void HrThreadMain()
+ 				HR::Table t;
+ 				if (HrReadFile(f, raw, why) && HR::ParseTable(raw, t, why))
+ 				{
+-					s_hrBoot[p] = std::move(t);
++					if (!s_hrDropBase.count(p))
++						s_hrDropBase[p] = t;              // (0245: the boot overlay's merge base, when it ran: already there)
++					if (!s_hrBoot.count(p))
++						s_hrBoot[p] = std::move(t);       // (0245: the boot overlay's merged table: what the game was given)
+ 					s_hrBootRaw[p] = std::move(raw);
+ 				}
+ 				else
+ 					HrLogF("0244: the table {} couldn't be read at the start ({}): files it lists can't be checked", p, why);
+ 			}
++			else if (p == "patchlist" && s_hrListed.empty())
++			{
++				// 0245: the modpack's patchlist (a file the hot reload folder overrides is read through content/patch: its node's 0x2000)
++				HR::Bytes raw;
++				HR::PatchList pl;
++				if (HrReadFile(f, raw, why) && HR::ParsePatchList(raw, pl, why))
++					s_hrListed.insert(pl.paths.begin(), pl.paths.end());
++			}
+ 	}
+ 	size_t files = w.Baseline().size();
+ 	HrLogF("0244: watching {} file(s) in {} folder(s) ({}; a poll every {} ms, a batch {} ms after its last change; the tables: {})", files,
+@@ -302,7 +490,24 @@ static void HrThreadMain()
+ 			HrLogF("0244: the table {} is gone from the mod folder: nothing applied (the game would hang loading files it lists)", s_hrLiveName);
+ 			continue;
+ 		}
+-		HR::Plan plan = HR::MakePlan(s_hrLive, now.get(), listing, s_hrChanged, HrReadFile, s_hrNewGame);
++		// 0245: the hot reload folder merged in (into the modpack's table now, or the one the game started with)
++		std::map<std::string, HR::DropEntry> dm;
++		{
++			HR::Table merged;
++			const HR::Table* mod = now ? now.get() : s_hrDropBase.count(s_hrLiveName) ? &s_hrDropBase[s_hrLiveName] : nullptr;
++			if (mod && HrDropMergeLocked(*mod, listing, s_hrChanged, merged, dm))
++			{
++				if (now)
++					s_hrDropBase[s_hrLiveName] = *now;
++				now = std::make_unique<HR::Table>(std::move(merged));
++				nowRaw = HR::BuildGameTable(now->e, now->ts, now->prefixed);
++			}
++		}
++		HR::Listing modListing;
++		for (auto& [k, f] : listing)
++			if (!f.drop)
++				modListing[k] = f;
++		HR::Plan plan = HR::MakePlan(s_hrLive, now.get(), modListing, s_hrChanged, HrReadFile, s_hrNewGame, dm.empty() ? nullptr : &dm);
+ 		w.Accept(listing);
+ 		plan.tableName = s_hrLiveName;
+ 		s_hrTableRaw = std::move(nowRaw);
+@@ -314,7 +519,8 @@ static void HrThreadMain()
+ 				HrLogF("0244:   table: {} {} ({})", c.type == HR::TableChange::Added ? "added  " : c.type == HR::TableChange::Removed ? "removed" :
+ 					c.type == HR::TableChange::Flags ? "flags  " : "changed", c.path, c.note);
+ 		for (const HR::Item& it : plan.items)
+-			HrLogF("0244:   {} [{}] {}{}: {}", HR::WhenName(it.when), HR::KindName(it.kind), it.path, it.isNew ? " (new)" : it.sizeChanged ?
++			HrLogF("0244:   {} [{}] {}{}{}: {}", HR::WhenName(it.when), HR::KindName(it.kind), it.path, it.fromDrop ? " (hot reload folder)" : "",
++				it.isNew ? " (new)" : it.sizeChanged ?
+ 				fmt::format(" ({} -> {} bytes)", it.live.dec, it.now.dec) : std::string(), it.why);
+ 		for (const std::string& r : plan.refused)
+ 			HrLogF("0244:   refused: {}", r);
+@@ -445,6 +651,7 @@ static void HrNodeWorkLocked(HrGuest& g, uint32 ctx, bool between, std::vector<s
+ 			it = s_hrNodeWork.erase(it);
+ 			continue;
+ 		}
++		HrDropSwitchedLocked(item);                   // 0245: its redirect with its node
+ 		HR::Plan one;
+ 		one.items.push_back(item);
+ 		HR::ApplyToLive(s_hrLive, one, { item.path });
+@@ -465,8 +672,10 @@ static bool HrNewFilesLocked(HrGuest& g, uint32 ctx, const std::vector<const HR:
+ 	// 1. every new file reachable at its game path (a graphic pack's: added to Cemu's redirect tree)
+ 	for (const HR::Item* it : news)
+ 	{
+-		const std::string vpath = "vol/content/patch/" + it->path;
+-		if (it->disk.redirect)
++		const std::string vpath = "vol/content/patch/" + (it->vpath.empty() ? it->path : it->vpath);
++		if (it->fromDrop)
++			fscDeviceRedirect_replace(vpath, it->disk.size, it->disk.host, it->disk.priority);   // 0245: the folder's copy
++		else if (it->disk.redirect)
+ 			fscDeviceRedirect_add(vpath, it->disk.size, it->disk.host, it->disk.priority);
+ 		if (!fsc_doesFileExist(("/" + vpath).c_str()))
+ 		{
+@@ -480,7 +689,7 @@ static bool HrNewFilesLocked(HrGuest& g, uint32 ctx, const std::vector<const HR:
+ 	const uint32 ts = s_hrLive.ts + 0x100 + s_hrApplied;
+ 	if (!HR::CraftTable(s_hrTableRaw, s_hrLive, ts, crafted, added, why))
+ 		return false;
+-	const fs::path dir = ActiveSettings::GetUserDataPath("smash4_hotreload");
++	const fs::path dir = HrWorkDir() / "refresh";      // (0245: no longer in smash4_hotreload: that is the hot reload folder now)
+ 	std::error_code ec;
+ 	fs::create_directories(dir, ec);
+ 	const fs::path file = dir / s_hrLiveName;
+@@ -521,6 +730,8 @@ static bool HrNewFilesLocked(HrGuest& g, uint32 ctx, const std::vector<const HR:
+ 	{
+ 		const uint32 node = HR::FindNode(g, ctx, it->path);
+ 		HrLogF("0244:   {}: {}", it->path, node ? HR::ReadNode(g, node).Text() : std::string("NO node after the refresh"));
++		if (it->fromDrop)
++			s_hrDropCopy[it->vpath.empty() ? it->path : it->vpath] = { it->disk.host, it->now.cmp, (uint64)it->now.cmp };
+ 	}
+ 	return true;
+ }
+@@ -578,7 +789,7 @@ static void HrSafePoint(bool reset)
+ 				restart.push_back(it.path);
+ 				continue;
+ 			}
+-			if (it.disk.redirect)                     // a pack's file Cemu's redirect tree didn't have (added to a pack since): the game reads it
++			if (it.disk.redirect && !it.fromDrop)     // a pack's file Cemu's redirect tree didn't have (added to a pack since): the game reads it
+ 				fscDeviceRedirect_add("vol/content/patch/" + it.path, it.disk.size, it.disk.host, it.disk.priority);
+ 			if (it.isNew)
+ 			{
+@@ -614,6 +825,7 @@ static void HrSafePoint(bool reset)
+ 				HrLogF("0244: params: {}: {}{}", it->path, HR::NodeResultName(r), w.empty() ? std::string() : " (" + w + ")");
+ 				if (r == HR::NodeResult::Sized || r == HR::NodeResult::Replaced || r == HR::NodeResult::Same)
+ 				{
++					HrDropSwitchedLocked(*it);
+ 					s_hrNodeWork.erase(it->path);
+ 					HR::Plan one;
+ 					one.items.push_back(*it);
+@@ -730,8 +942,10 @@ static void HrInstall()
+ 		s_hrLiveSet = s_hrPlanReady = false;
+ 		s_hrTableRaw.clear();
+ 		s_hrApplied = 0;
++		s_hrDropCopy.clear(), s_hrDropBase.clear(), s_hrListed.clear();
+ 	}
+ 	s_hrDirtyFlag = false;
++	s_hrDropBootFiles = 0;
+ 	const char* m = Setting("CEMU_SMASH4_HOTRELOAD");
+ 	s_hrMode = !m || !*m || IEq(m, "on") || IEq(m, "auto") || !strcmp(m, "1") ? HR_ON : IEq(m, "log") ? HR_LOG : HR_OFF;
+ 	const char* nw = Setting("CEMU_SMASH4_HOTRELOAD_NEW");
+@@ -745,14 +959,32 @@ static void HrInstall()
+ 		s_hrPollMs = (std::max)(100u, (std::min)(v, 10000u));
+ 	if (ParseEnv("CEMU_SMASH4_HOTRELOAD_SETTLE_MS", v))
+ 		s_hrSettleMs = (std::max)(200u, (std::min)(v, 30000u));
++	// 0245: the hot reload folder (its boot overlay works with hot reload off too: a testing overlay; never with netplay set)
++	const char* dd = Setting("CEMU_SMASH4_HOTRELOAD_DIR");
++	s_hrDropDir = dd && *dd ? _utf8ToPath(dd) : ActiveSettings::GetUserDataPath("smash4_hotreload");
++	const char* dp = Setting("CEMU_SMASH4_HOTRELOAD_DROP");
++	s_hrDropOn = !(dp && (IEq(dp, "off") || !strcmp(dp, "0")));
++	const char* net = Setting("CEMU_SMASH4_NET");
++	const char* rb = Setting("CEMU_SMASH4_RB");
++	const bool netSet = (net && *net && !RbSettingIsOff(net)) || (rb && *rb && !RbSettingIsOff(rb)) || s_rbMode != RB_OFF;
++	s_hrDropAllowed = s_hrDropOn && !netSet;
++	if (s_hrDropAllowed || s_hrMode != HR_OFF)
++	{
++		std::unique_lock _l(LogMutex());
++		s_hrLog.close();
++		s_hrLog.open(ActiveSettings::GetUserDataPath("smash4_hotreload.log"), std::ios::out | std::ios::trunc);
++	}
++	if (s_hrDropOn && netSet)
++		Log("[hr] 0245: the hot reload folder not used: netplay / rollback is set for this run");
++	else if (s_hrDropAllowed)
++		HrLogF("0245: the hot reload folder: {} (CEMU_SMASH4_HOTRELOAD_DIR; CEMU_SMASH4_HOTRELOAD_DROP=off turns it off): given to the game "
++			"at the start{}", _pathToUtf8(s_hrDropDir.filename()), s_hrMode == HR_OFF ? " only (hot reload off: not watched)" : ", then watched");
+ 	if (s_hrMode == HR_OFF)
+ 	{
+ 		Log("[hr] 0244: hot reload off (CEMU_SMASH4_HOTRELOAD=off)");
+ 		return;
+ 	}
+-	const char* net = Setting("CEMU_SMASH4_NET");
+-	const char* rb = Setting("CEMU_SMASH4_RB");
+-	if ((net && *net && !RbSettingIsOff(net)) || (rb && *rb && !RbSettingIsOff(rb)) || s_rbMode != RB_OFF)
++	if (netSet)
+ 	{
+ 		s_hrMode = HR_OFF;
+ 		Log("[hr] 0244: hot reload off: netplay / rollback is set for this run (CEMU_SMASH4_NET / CEMU_SMASH4_RB): its hooks not placed");
+@@ -772,11 +1004,6 @@ static void HrInstall()
+ 		memory_writeU32(HR_RESET, HR_RESET_WORD);
+ 		return;
+ 	}
+-	{
+-		std::unique_lock _l(LogMutex());
+-		s_hrLog.close();
+-		s_hrLog.open(ActiveSettings::GetUserDataPath("smash4_hotreload.log"), std::ios::out | std::ios::trunc);
+-	}
+ 	s_hrPlaced = true;
+ 	HrLogF("0244: install: hot reload {} (local play only: never in a room, a netplay session or a rollback mode); R 0x{:08x} the training "
+ 		"reset, M 0x{:08x} a battle's set-up; {} words as read; new files: {} (CEMU_SMASH4_HOTRELOAD_NEW); fighter params at a reset: {} "
+@@ -787,9 +1014,154 @@ static void HrInstall()
+ 	HrMaybeStart();
+ }
+ 
++// 0245: (the title's start, before the game reads anything) the modpack's tables and patchlist given to the game with the hot reload
++// folder's files in them; each file served from its copy. Works with hot reload off (a testing overlay); never under netplay
++static void HrBootOverlay(const std::vector<HR::Root>& roots)
++{
++	std::error_code ec;
++	const fs::path work = HrWorkDir();
++	fs::remove_all(work / "kept", ec);                 // (the last run's copies)
++	fs::remove_all(work / "boot", ec);
++	fs::remove_all(work / "refresh", ec);
++	s_hrDropBootFiles = 0;
++	if (!s_hrDropAllowed)
++		return;
++	if (!fs::is_directory(s_hrDropDir, ec))
++	{
++		fs::create_directories(s_hrDropDir, ec);        // (made for the user to drop files in)
++		HrLogF("0245: the hot reload folder {} made (empty)", _pathToUtf8(s_hrDropDir.filename()));
++		return;
++	}
++	HR::Root dr;
++	dr.dir = s_hrDropDir;
++	dr.drop = true;
++	dr.priority = 0x7FFFFFFF;
++	dr.redirect = true;
++	dr.label = "hot reload folder";
++	HR::Listing dl, ml;
++	std::string why;
++	if (!HR::ListRoots({ dr }, dl, why) || dl.empty())
++	{
++		HrLogF("0245: the hot reload folder: {}", why.empty() ? std::string("empty: nothing given to the game") : why);
++		return;
++	}
++	if (!HR::ListRoots(roots, ml, why))
++	{
++		HrLogF("0245: the modpack's folders can't be listed ({}): the hot reload folder NOT given to the game", why);
++		return;
++	}
++	HR::BootInput in;
++	for (auto& [k, f] : ml)
++		if (k.find('/') == std::string::npos && (k.rfind("resource", 0) == 0 || k == "patchlist"))
++		{
++			HR::Bytes b;
++			if (!HrReadFile(f, b, why))
++			{
++				HrLogF("0245: the modpack's {} can't be read ({}): the hot reload folder NOT given to the game", k, why);
++				return;
++			}
++			(k == "patchlist" ? in.patchlist : in.tables[k]) = std::move(b);
++		}
++	if (in.tables.empty())
++	{
++		HrLog("0245: no resource table in the modpack's folders or the title's: the hot reload folder NOT given to the game");
++		return;
++	}
++	for (auto& [k, f] : dl)
++	{
++		HR::Bytes raw;
++		if (!HrReadFile(f, raw, why))
++		{
++			HrLogF("0245: {}: can't be read ({}): left out", k, why);
++			continue;
++		}
++		HR::DropBytes(raw, in.drop[k.substr(strlen(HR::DROP_KEY))]);
++	}
++	HR::BootOverlay bo;
++	if (!HR::BuildBootOverlay(in, bo, why))
++	{
++		HrLogF("0245: the hot reload folder NOT given to the game: {}", why);
++		return;
++	}
++	for (const std::string& n : bo.notes)
++		HrLogF("0245:   {}", n);
++	if (!bo.Used())
++	{
++		HrLogF("0245: the hot reload folder: {} file(s), none the game can take (above): nothing given to it", bo.files.size());
++		HrOsd(fmt::format("hot reload folder: {} file(s) refused (smash4_hotreload.log)", bo.files.size()), 12000);
++		return;
++	}
++	// the copies, then the tables: every file the tables name is readable before the game sees them
++	fscDeviceRedirect_map();
++	std::vector<std::pair<std::string, HrDropCopy>> copies;
++	for (auto& [gp, served] : bo.served)
++	{
++		const fs::path host = work / "kept" / "boot" / _utf8ToPath(gp);
++		if (!HrWriteCopy(host, in.drop[gp], served, why))
++		{
++			HrLogF("0245: {}: {}: the hot reload folder NOT given to the game", gp, why);
++			return;
++		}
++		copies.push_back({ gp, { host, served, (uint64)in.drop[gp].size() } });
++	}
++	auto give = [&](const std::string& name, const HR::Bytes& b) {
++		const fs::path f = work / "boot" / name;
++		fs::create_directories(f.parent_path(), ec);
++		std::ofstream out(f, std::ios::binary | std::ios::trunc);
++		out.write((const char*)b.data(), (std::streamsize)b.size());
++		out.close();
++		if (!out)
++			return false;
++		fscDeviceRedirect_replace("vol/content/patch/" + name, b.size(), f, 0x7FFFFFFF);
++		return true;
++	};
++	for (auto& [gp, c] : copies)
++		fscDeviceRedirect_replace("vol/content/patch/" + gp, c.served, c.host, 0x7FFFFFFF);
++	bool ok = bo.patchlist.empty() || give("patchlist", bo.patchlist);
++	for (auto& [name, b] : bo.tables)
++		ok = ok && give(name, b);
++	if (!ok)
++		HrLog("0245: WARNING: a table couldn't be written in smash4_hotreload_work: the game reads the modpack's (the folder's files only "
++			"where the modpack names them)");
++	{
++		std::unique_lock _l(s_hrMu);
++		for (auto& [gp, c] : copies)
++			s_hrDropCopy[gp] = c;
++		for (auto& [name, t] : bo.merged)
++			if (bo.tables.count(name))
++				s_hrBoot[name] = t;
++		s_hrDropBase = bo.modpack;
++		s_hrListed = bo.listed;
++	}
++	s_hrDropBootFiles = (uint32)bo.Used();
++	HrLogF("0245: the hot reload folder given to the game: {} file(s) ({} refused){}; tables {}; each served from its copy in "
++		"smash4_hotreload_work; the room check refuses this PC until the folder is empty and Cemu restarted", bo.Used(), bo.Refused(),
++		bo.patchlist.empty() ? std::string() : ", the patchlist", [&] {
++			std::string t;
++			for (auto& [n, b] : bo.tables)
++				t += (t.empty() ? "" : ", ") + n;
++			return t.empty() ? std::string("unchanged") : t;
++		}());
++	HrOsd(fmt::format("hot reload folder: {} file(s) loaded{} (offline only: empty it before netplay)", bo.Used(), bo.Refused() ?
++		fmt::format(", {} refused (smash4_hotreload.log)", bo.Refused()) : std::string()), 12000);
++}
++
+ // (CafeSystem.cpp, at the title's start) the folders to watch
+ void OnHotReloadRoots(const std::vector<HotReloadRoot>& roots)
+ {
++	{
++		std::vector<HR::Root> mod;
++		for (const HotReloadRoot& r : roots)
++		{
++			HR::Root x;
++			x.dir = _utf8ToPath(r.dir);
++			x.priority = r.priority;
++			x.redirect = r.redirect;
++			x.label = r.label;
++			mod.push_back(x);
++		}
++		HrBootOverlay(mod);
++	}
+ 	{
+ 		std::unique_lock _l(s_hrMu);
+ 		s_hrRoots.clear();
+@@ -802,6 +1174,16 @@ void OnHotReloadRoots(const std::vector<HotReloadRoot>& roots)
+ 			x.label = r.label;
+ 			s_hrRoots.push_back(x);
+ 		}
++		if (s_hrDropAllowed)
++		{
++			HR::Root d;                               // 0245: the hot reload folder (above every pack)
++			d.dir = s_hrDropDir;
++			d.drop = true;
++			d.priority = 0x7FFFFFFF;
++			d.redirect = true;
++			d.label = "hot reload folder";
++			s_hrRoots.push_back(d);
++		}
+ 		s_hrRootsSet = true;
+ 	}
+ 	HrMaybeStart();
+diff --git a/src/Cafe/Smash4/Smash4ModSync.inl b/src/Cafe/Smash4/Smash4ModSync.inl
+index 647eb0f..9f9c31d 100644
+--- a/src/Cafe/Smash4/Smash4ModSync.inl
++++ b/src/Cafe/Smash4/Smash4ModSync.inl
+@@ -202,6 +202,13 @@ static void MsTick(uint64 nowMs)
+ 			const OfferView v = p.ep->View();
+ 			const bool settled = v.stage == OfferView::Stage::Downloading || v.stage == OfferView::Stage::Verifying ||
+ 				v.stage == OfferView::Stage::Staged || v.stage == OfferView::Stage::Offered;
++			std::string hrWhy;
++			if (s.differs && !settled && p.askedFor != s.keys && HrDirty(hrWhy))
++			{
++				// 0245: the difference is hot reload's (its folder, or files it changed): the host's update would be no answer
++				p.askedFor = s.keys;
++				Log("[sync] 0242 +{:.1f}: the files differ from the host's, but not asking for its update: {}", RbFpSecs(), hrWhy);
++			}
+ 			if (s.differs && !settled && p.askedFor != s.keys && !Smash4ModSync::HavePending(Smash4ModSyncCemu::Ws()))
+ 			{
+ 				p.askedFor = s.keys;

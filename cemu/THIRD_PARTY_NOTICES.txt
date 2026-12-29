@@ -1,0 +1,111 @@
+Third-party notices: Cemu with the Smash 4 patches (cemu/README.md in the Smash4ModdingTests repository)
+
+Cemu is under the Mozilla Public License 2.0 (https://github.com/cemu-project/Cemu); the Smash 4 patches are under it too.
+Patch 0120 links GekkoNet (https://github.com/HeatXD/GekkoNet), built from source at commit
+5d7b05cd8cc067e890b34d3c7757c707145fd408, with the two libraries GekkoNet vendors: asio 1.38.1 and zpp_bits. Their notices
+follow as those sources give them: GekkoNet's LICENSE and zpp_bits' LICENSE file from that commit; asio's copyright notice
+from its header there (GekkoLib/thirdparty/asio/asio.hpp), and the Boost Software License text it refers to, LICENSE_1_0.txt
+from asio's own repository at its tag asio-1-38-1.
+
+Patch 0162 links the iroh connection (CEMU_SMASH4_NET_TRANSPORT=iroh): tools/iroh_spike from the Smash4ModdingTests repository
+(smash4_iroh, MIT OR Apache-2.0), a Rust library over iroh 1.6.0 (https://github.com/n0-computer/iroh, MIT OR Apache-2.0) built
+with cargo from the crate's Cargo.lock. The Rust crates in it, each one's licence and the licence and notice files from its
+source are in THIRD_PARTY_NOTICES_IROH.txt next to this file (written by tools/iroh_spike/third_party_notices.py at each build).
+
+Patches 0228 and 0229 port code and techniques from Cemu-Poyo (https://github.com/AlephZeroChill/Cemu-Poyo), a Cemu fork
+by AlephZeroChill under the Mozilla Public License 2.0, like Cemu: 0228 the re-run passes' render-function skips (its "Level 1"
+resim skips, src/Cafe/Rollback/RollbackGameOpt.cpp, commit d60bd20), 0229 the main loop's loop-top order and early swap
+(ApplySmash4LoopTopPatch in src/Cafe/Rollback/RollbackGameOpt.cpp and the swap token in src/Cafe/OS/libs/gx2/GX2.cpp /
+GX2_Event.cpp, commit b5db241). The ported code is in Cemu's own files (src/Cafe/Smash4/Smash4Probe.cpp, src/Cafe/OS/libs/gx2/
+GX2.cpp, GX2_Event.cpp / .h), each part marked as Cemu-Poyo's, and stays under the MPL 2.0 (https://mozilla.org/MPL/2.0/), as
+the rest of Cemu and these patches. Their source: the patches in cemu/patches/ of the Smash4ModdingTests repository.
+
+Patch 0234 ports a technique from Cemu-Poyo (MPL 2.0, as above): its SKIP_DSP stall breaker (src/Cafe/Rollback/Rollback.cpp,
+commit a5ace5d), which lets the audio ticks a re-simulated frame holds back through once that frame has run longer than a vsync
+and an audio period. 0234 applies it to the AX hold of our re-run passes (CEMU_SMASH4_RB_HOLD_AUDIO=1) in
+src/Cafe/Smash4/Smash4Probe.cpp, marked as Cemu-Poyo's, under the MPL 2.0 like the rest of Cemu and these patches.
+
+
+==== GekkoNet: BSD 2-Clause License ====
+
+BSD 2-Clause License
+
+Copyright (c) 2024-2026, Jamie Meyer
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+==== asio 1.38.1 (in GekkoNet's GekkoLib/thirdparty/asio): Boost Software License 1.0 ====
+
+Copyright (c) 2003-2026 Christopher M. Kohlhoff (chris at kohlhoff dot com)
+
+Distributed under the Boost Software License, Version 1.0. (See accompanying
+file LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
+
+Boost Software License - Version 1.0 - August 17th, 2003
+
+Permission is hereby granted, free of charge, to any person or organization
+obtaining a copy of the software and accompanying documentation covered by
+this license (the "Software") to use, reproduce, display, distribute,
+execute, and transmit the Software, and to prepare derivative works of the
+Software, and to permit third-parties to whom the Software is furnished to
+do so, all subject to the following:
+
+The copyright notices in the Software and this entire statement, including
+the above license grant, this restriction and the following disclaimer,
+must be included in all copies of the Software, in whole or in part, and
+all derivative works of the Software, unless such copies or derivative
+works are solely in the form of machine-executable object code generated by
+a source language processor.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, TITLE AND NON-INFRINGEMENT. IN NO EVENT
+SHALL THE COPYRIGHT HOLDERS OR ANYONE DISTRIBUTING THE SOFTWARE BE LIABLE
+FOR ANY DAMAGES OR OTHER LIABILITY, WHETHER IN CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+==== zpp_bits (in GekkoNet's GekkoLib/thirdparty/zpp): MIT License ====
+
+MIT License
+
+Copyright (c) 2021 Eyal Z
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

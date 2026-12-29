@@ -1,0 +1,1606 @@
+diff --git a/src/Cafe/Smash4/Smash4ModSync.cpp b/src/Cafe/Smash4/Smash4ModSync.cpp
+index 366c96f..1f7af5a 100644
+--- a/src/Cafe/Smash4/Smash4ModSync.cpp
++++ b/src/Cafe/Smash4/Smash4ModSync.cpp
+@@ -1842,6 +1842,8 @@ namespace Smash4ModSync
+ 						h.sum.packOps = std::stoull(w[5]);
+ 						h.sum.payload = std::stoull(w[6]);
+ 					}
++					else if (w[0] == "where" && w.size() >= 2)
++						h.sum.where = Unesc(w[1]);
+ 					else if (w[0] == "base-exe" && w.size() >= 2 && w[1] != "-")
+ 						ParseHex(w[1], h.sum.baseExe);
+ 				}
+@@ -1920,11 +1922,59 @@ namespace Smash4ModSync
+ 		return true;
+ 	}
+ 
++	std::string PartOf(const std::string& packPath)
++	{
++		std::string t = packPath;
++		std::replace(t.begin(), t.end(), '\\', '/');
++		for (const char* pre : { "content/patch/", "content/" })
++			if (Lower(t).compare(0, strlen(pre), pre) == 0)
++			{
++				t = t.substr(strlen(pre));
++				break;
++			}
++		const size_t last = t.rfind('/');
++		if (last == std::string::npos)
++			return "(top)";
++		t = t.substr(0, last);
++		size_t at = 0;
++		for (int n = 0; n < 4 && at != std::string::npos; n++)
++			at = t.find('/', at + (n ? 1 : 0));
++		return at == std::string::npos ? t : t.substr(0, at);
++	}
++	std::string WhereText(const std::vector<std::pair<std::string, std::string>>& files, size_t max)
++	{
++		std::map<std::pair<std::string, std::string>, uint64_t> n;
++		for (auto& [pack, path] : files)
++			n[{ pack, PartOf(path) }]++;
++		std::vector<std::pair<std::pair<std::string, std::string>, uint64_t>> v(n.begin(), n.end());
++		std::stable_sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
++		std::map<std::string, std::string> per;          // a pack -> its folders' words (in the order of the most files)
++		std::vector<std::string> order;
++		for (size_t i = 0; i < v.size() && i < max; i++)
++		{
++			const std::string& pk = v[i].first.first;
++			if (!per.count(pk))
++				order.push_back(pk);
++			std::string& w = per[pk];
++			w += (w.empty() ? "" : ", ") + v[i].first.second + " (" + std::to_string(v[i].second) + ")";
++		}
++		std::string t;
++		for (const std::string& pk : order)
++		{
++			const size_t sl = pk.find_last_of("/\\");
++			t += (t.empty() ? "" : "; ") + (sl == std::string::npos ? pk : pk.substr(sl + 1)) + ": " + per[pk];
++		}
++		if (v.size() > max)
++			t += "; and " + std::to_string(v.size() - max) + " more folder" + (v.size() - max == 1 ? "" : "s");
++		return t;
++	}
++
+ 	bool MakeUpdate(const Env& host, const Manifest& hostM, const MakeOptions& o, const fs::path& outPath, UpdateSummary& summary, bool& nothing,
+ 		std::string& why, const Progress& progress)
+ 	{
+ 		nothing = false;
+ 		summary = UpdateSummary();
++		std::vector<std::pair<std::string, std::string>> whereFiles;   // 0247: (pack, path) of each file written or removed
+ 		summary.from = o.from;
+ 		if (!o.state && !(o.oldEnv && o.oldManifest))
+ 		{
+@@ -2166,6 +2216,7 @@ namespace Smash4ModSync
+ 					payAt += f.size;
+ 				}
+ 				opLines += OpLine("op", op);
++				whereFiles.emplace_back(hp.name, f.path);
+ 				summary.files++;
+ 				summary.bytes += f.size;
+ 				done += f.size;
+@@ -2181,6 +2232,7 @@ namespace Smash4ModSync
+ 				op.size = b->size;
+ 				op.sha = b->sha;
+ 				opLines += OpLine("op", op);
++				whereFiles.emplace_back(hp.name, b->path);
+ 				summary.removed++;
+ 			}
+ 		}
+@@ -2250,6 +2302,9 @@ namespace Smash4ModSync
+ 			return true;
+ 		}
+ 		summary.payload = payAt;
++		summary.where = WhereText(whereFiles);
++		if (!summary.where.empty())
++			head += "where " + Esc(summary.where) + "\n";
+ 		head += "summary " + std::to_string(summary.files) + " " + std::to_string(summary.removed) + " " + std::to_string(summary.bytes) + " " +
+ 			(summary.exe ? "1" : "0") + " " + std::to_string(summary.packOps) + " " + std::to_string(summary.payload) + "\n";
+ 		head += opLines + switchLines + "\nmanifest\n" + hostM.Text();
+@@ -2283,6 +2338,15 @@ namespace Smash4ModSync
+ 		}
+ 		return true;
+ 	}
++	namespace TestHooks
++	{
++		std::function<void(size_t, size_t)> afterStep;
++		std::function<void()> afterCommitLine;
++	}
++	namespace
++	{
++		bool TakeLock(ApplyLock& lk, uint32_t waitMs, std::string& why);
++	}
+ 	// ============================================================================================================================
+ 	// the apply: Stage (checks, builds every file in the stage), Commit (journaled swap, one backup), Recover, Undo
+ 	// ============================================================================================================================
+@@ -2432,7 +2496,13 @@ namespace Smash4ModSync
+ 			return false;
+ 		summary = h.sum;
+ 		std::error_code ec;
++		// 0247: never while another Cemu applies (its stage is the source of the files it moves in)
++		fs::create_directories(ws.dir, ec);
++		ApplyLock lk(ws);
++		if (!TakeLock(lk, 3000, why))
++			return false;
+ 		fs::remove_all(ws.Stage(), ec);
++		fs::remove(ws.Target(), ec);
+ 		fs::create_directories(ws.Stage(), ec);
+ 		if (ec)
+ 		{
+@@ -2765,6 +2835,14 @@ namespace Smash4ModSync
+ 			why = "nothing to change: this PC's files are the host's already";
+ 			return false;
+ 		}
++		// 0247: what the apply should make this PC (checked at Cemu's start after the apply, before the game)
++		VerifyTarget vt;
++		vt.titleId = env.titleId;
++		vt.exe = env.exePath;
++		vt.from = h.from;
++		vt.m = h.target;
++		if (!WriteText(ws.Target(), vt.Text(), why))
++			return false;
+ 		return WriteText(ws.Pending(), plan.Text(), why);
+ 	}
+ 
+@@ -2786,6 +2864,7 @@ namespace Smash4ModSync
+ 		std::error_code ec;
+ 		fs::remove(ws.Pending(), ec);
+ 		fs::remove_all(ws.Stage(), ec);
++		fs::remove(ws.Target(), ec);
+ 	}
+ 	void AppendHistory(const Workspace& ws, const std::string& line)
+ 	{
+@@ -2807,9 +2886,37 @@ namespace Smash4ModSync
+ 	namespace
+ 	{
+ 		// a plan carried out; sources in `src` (the stage, or the backup for an undo). The journal (the plan, the source folder, then a
+-		// "done N" per step) is written before anything moves
++		// "done N" per step) is written before anything moves. Patch 0247: once every step and switch is done (and the undo plan written),
++		// a "commit" line: from there an interruption is finished (FinishPlan), never rolled back
+ 		bool RunPlan(const Workspace& ws, const Plan& plan, const fs::path& src, const PackSwitcher& sw, std::string& report);
+-		bool RollBack(const Workspace& ws, const PackSwitcher& sw, std::string& report);
++		bool RollBack(const Workspace& ws, const PackSwitcher& sw, std::string& report, bool& committed);
++
++		// 0247: the tidy-up after the commit line (each step safe to do again): the old backup out and this one in its place, the source
++		// gone, the plan and the journal gone; an update's target kept to be checked (VerifyFile), an undo's dropped
++		void FinishPlan(const Workspace& ws, const std::string& kind, const fs::path& src)
++		{
++			std::error_code ec;
++			const fs::path bnew = ws.dir / "backup.new";
++			if (fs::exists(bnew, ec))
++			{
++				fs::remove_all(ws.Backup(), ec);
++				fs::rename(bnew, ws.Backup(), ec);
++			}
++			if (!src.empty())
++				fs::remove_all(src, ec);
++			fs::remove(ws.Pending(), ec);
++			if (kind == "update")
++			{
++				if (fs::exists(ws.Target(), ec))
++				{
++					fs::remove(VerifyFile(ws), ec);
++					fs::rename(ws.Target(), VerifyFile(ws), ec);
++				}
++			}
++			else
++				fs::remove(VerifyFile(ws), ec);
++			fs::remove(ws.Journal(), ec);
++		}
+ 
+ 		bool RunPlan(const Workspace& ws, const Plan& plan, const fs::path& src, const PackSwitcher& sw, std::string& report)
+ 		{
+@@ -2892,6 +2999,8 @@ namespace Smash4ModSync
+ 				}
+ 				j << "done " << i << "\n";
+ 				j.flush();
++				if (TestHooks::afterStep)
++					TestHooks::afterStep(i, plan.ops.size());
+ 				const uint64_t bsz = had ? fs::file_size(bk, ec) : 0;
+ 				if (o.kind == 'x')
+ 					undo.ops.push_back({ 'x', "b" + std::to_string(i), std::string(), bsz });
+@@ -2906,6 +3015,18 @@ namespace Smash4ModSync
+ 				bool was = false;
+ 				if (!sw)
+ 					break;
++				// 0247: how it is now journaled first: a Cemu stopped between the settings' save and the "switched" line still puts it back
++				{
++					PackSwitch q = plan.switches[i];
++					q.query = true;
++					if (!sw(q, oldPresets, was, why))
++					{
++						failed = true;
++						break;
++					}
++					j << "switching " << i << " " << (was ? 1 : 0) << " " << Esc(oldPresets) << "\n";
++					j.flush();
++				}
+ 				if (!sw(plan.switches[i], oldPresets, was, why))
+ 				{
+ 					failed = true;
+@@ -2918,38 +3039,43 @@ namespace Smash4ModSync
+ 				back.presets = oldPresets;
+ 				undo.switches.insert(undo.switches.begin(), back);
+ 			}
+-			j.close();
+ 			if (failed)
+ 			{
++				j.close();
+ 				std::string rb;
+-				RollBack(ws, sw, rb);
++				bool committed = false;
++				RollBack(ws, sw, rb, committed);
+ 				report = why + "; everything put back as it was (" + rb + ")";
+ 				return false;
+ 			}
+-			// done: the undo plan with the files it needs, the old backup out, this one in its place
++			// done: the undo plan with the files it needs, then the commit line, then the tidy-up
+ 			std::reverse(undo.ops.begin(), undo.ops.end());
+-			if (!WriteText(bnew / "undo.txt", undo.Text(), why))
+-			{
+-				report = "the update is in, but its undo couldn't be written: " + why;
+-				fs::remove(ws.Journal(), ec);
+-				return true;
+-			}
+-			fs::remove_all(ws.Backup(), ec);
+-			fs::remove_all(src, ec);
+-			fs::rename(bnew, ws.Backup(), ec);
+-			fs::remove(ws.Pending(), ec);
+-			fs::remove(ws.Journal(), ec);
++			std::string undoWhy;
++			const bool undoOk = WriteText(bnew / "undo.txt", undo.Text(), undoWhy);
++			j << "commit\n";
++			j.flush();
++			j.close();
++			if (TestHooks::afterCommitLine)
++				TestHooks::afterCommitLine();
++			if (!undoOk)
++				fs::remove_all(bnew, ec);                 // (no undo plan: no backup to offer)
++			FinishPlan(ws, plan.kind, src);
+ 			size_t puts = 0, dels = 0, exe = 0;
+ 			for (const PlanOp& o : plan.ops)
+ 				(o.kind == 'p' ? puts : o.kind == 'd' ? dels : exe)++;
+ 			report = std::to_string(puts) + " file(s) written, " + std::to_string(dels) + " removed" + (exe ? ", the exe replaced" : "") +
+ 				(plan.switches.empty() ? std::string() : ", " + std::to_string(plan.switches.size()) + " graphic pack switch(es)") +
+-				"; the files before are kept (Undo puts them back)";
++				(undoOk ? "; the files before are kept (Undo puts them back)" : "; but its undo couldn't be written: " + undoWhy);
+ 			return true;
+ 		}
+ 
+-		bool RollBack(const Workspace& ws, const PackSwitcher& sw, std::string& report)
++		// an apply cut short, put back from its journal. 0247: every step of the plan looked at (not only those up to the last "done": a
++		// step's own files say what was done), each one put back logged ("undone N") so a second try never moves a file twice, the switches
++		// put back, the files that couldn't be put back counted (the journal kept for the next start then). A journal with its "commit"
++		// line: the apply was complete; only its tidy-up is finished (committed set)
++		bool RollBack(const Workspace& ws, const PackSwitcher& sw, std::string& report, bool& committed)
+ 		{
++			committed = false;
+ 			const std::string text = ReadText(ws.Journal());
+ 			const size_t at = text.find("s4modsync-plan");
+ 			const size_t first = text.find('\n');
+@@ -2967,7 +3093,7 @@ namespace Smash4ModSync
+ 				report = "the journal's plan: " + why;
+ 				return false;
+ 			}
+-			std::set<size_t> done;
++			std::set<size_t> done, undone;
+ 			std::vector<std::tuple<size_t, bool, std::string>> switched;
+ 			const size_t b = text.find("\nbegin\n");
+ 			if (b != std::string::npos)
+@@ -2976,9 +3102,34 @@ namespace Smash4ModSync
+ 					const auto w = Words(l);
+ 					if (w.size() >= 2 && w[0] == "done")
+ 						done.insert(std::stoull(w[1]));
+-					else if (w.size() >= 4 && w[0] == "switched")
+-						switched.emplace_back(std::stoull(w[1]), w[2] == "1", Unesc(w[3]));
++					else if (w.size() >= 2 && w[0] == "undone")
++						undone.insert(std::stoull(w[1]));
++					else if (w.size() >= 4 && (w[0] == "switched" || w[0] == "switching"))
++					{
++						// (a "switched" after its "switching" says the same: one entry per switch)
++						const size_t i = std::stoull(w[1]);
++						if (std::none_of(switched.begin(), switched.end(), [&](const auto& x) { return std::get<0>(x) == i; }))
++							switched.emplace_back(i, w[2] == "1", Unesc(w[3]));
++					}
++					else if (w.size() == 1 && w[0] == "commit")
++						committed = true;
+ 				}
++			if (committed)
++			{
++				FinishPlan(ws, plan.kind, src);
++				report = "every step and switch was done (" + std::to_string(plan.ops.size()) + " file step(s), " + std::to_string(switched.size()) +
++					" switch(es)): only its tidy-up was left, finished now";
++				return true;
++			}
++			std::ofstream j(ws.Journal(), std::ios::binary | std::ios::app);
++			if (!j)
++			{
++				report = "the journal can't be written (nothing put back yet)";
++				return false;
++			}
++			j << "rollback\n";
++			j.flush();
++			size_t switchedBack = 0;
+ 			for (auto it = switched.rbegin(); it != switched.rend(); ++it)
+ 				if (sw && std::get<0>(*it) < plan.switches.size())
+ 				{
+@@ -2987,40 +3138,104 @@ namespace Smash4ModSync
+ 					back.presets = std::get<2>(*it);
+ 					std::string op;
+ 					bool was;
+-					sw(back, op, was, why);
++					if (sw(back, op, was, why))
++						switchedBack++;
+ 				}
+ 			std::error_code ec;
+ 			const fs::path bnew = ws.dir / "backup.new";
+-			size_t undone = 0;
+-			const size_t upto = done.empty() ? 0 : *done.rbegin() + 1;
+-			for (size_t k = (std::min)(upto + 1, plan.ops.size()); k-- > 0;)
++			size_t restored = 0, removedNew = 0, exeBack = 0, failed = 0;
++			std::string firstFail;
++			for (size_t k = plan.ops.size(); k-- > 0;)
+ 			{
++				if (undone.count(k))
++					continue;
+ 				const PlanOp& o = plan.ops[k];
+ 				fs::path target = o.kind == 'x' ? plan.exe : Confined(plan.root, o.rel, why);
+ 				if (target.empty())
++				{
++					failed++;
++					if (firstFail.empty())
++						firstFail = o.rel + ": " + why;
+ 					continue;
++				}
+ 				const fs::path bk = bnew / ("b" + std::to_string(k));
++				const bool haveBk = fs::exists(bk, ec);
++				const bool srcGone = o.kind != 'd' && !o.src.empty() && !fs::exists(src / o.src, ec);
++				bool ok = true;
+ 				// the new file back to its source (the stage, or the backup of an undo), then the old one back in place
+-				if (o.kind != 'd' && !fs::exists(src / o.src, ec) && fs::exists(target, ec))
+-					MoveOne(target, src / o.src, why);
+-				if (fs::exists(bk, ec))
+-					MoveOne(bk, target, why);
+-				undone++;
++				if (srcGone && fs::exists(target, ec))
++				{
++					std::error_code e2;
++					fs::create_directories(src, e2);
++					if (MoveOne(target, src / o.src, why))
++						removedNew += haveBk ? 0 : 1;
++					else
++						ok = false;
++				}
++				if (ok && haveBk)
++				{
++					if (MoveOne(bk, target, why))
++					{
++						restored++;
++						exeBack += o.kind == 'x';
++					}
++					else
++						ok = false;
++				}
++				if (!ok)
++				{
++					failed++;
++					if (firstFail.empty())
++						firstFail = (o.kind == 'x' ? std::string("the exe") : o.rel) + ": " + why;
++					continue;
++				}
++				if (srcGone || haveBk)
++				{
++					j << "undone " << k << "\n";
++					j.flush();
++				}
++			}
++			j.close();
++			(void)done;
++			const bool exeInPlan = std::any_of(plan.ops.begin(), plan.ops.end(), [](const PlanOp& o) { return o.kind == 'x'; });
++			report = std::to_string(restored) + " file(s) put back, " + std::to_string(removedNew) + " new file(s) taken out" +
++				(exeInPlan ? (exeBack ? std::string(", the exe put back") : std::string(", the exe untouched (not replaced yet)")) : std::string()) +
++				(switched.empty() ? std::string() : ", " + std::to_string(switchedBack) + " of " + std::to_string(switched.size()) +
++					" graphic pack switch(es) put back");
++			if (failed)
++			{
++				report += "; " + std::to_string(failed) + " step(s) could NOT be put back (" + firstFail + "): tried again at the next start";
++				return false;
+ 			}
+ 			fs::remove_all(bnew, ec);
+ 			fs::remove(ws.Journal(), ec);
+-			report = std::to_string(undone) + " step(s) undone";
+ 			return true;
+ 		}
++		// 0247: the lock for the workspace, or why not
++		bool TakeLock(ApplyLock& lk, uint32_t waitMs, std::string& why)
++		{
++			if (lk.Try() || (waitMs && lk.Wait(waitMs)))
++				return true;
++			why = "another Cemu is applying an update to this PC's files right now (smash4_modsync is in use): wait for it to finish";
++			return false;
++		}
+ 	}
+ 
+ 	bool Commit(const Workspace& ws, const PackSwitcher& sw, std::string& report)
+ 	{
++		ApplyLock lk(ws);
++		if (!TakeLock(lk, 0, report))
++			return false;
+ 		std::error_code ec;
+ 		if (fs::exists(ws.Journal(), ec))
+ 		{
+ 			std::string r;
+ 			Recover(ws, sw, r);
++			if (fs::exists(ws.Journal(), ec))
++			{
++				report = "an earlier apply couldn't be put back yet (" + r + "): the update waits";
++				return false;
++			}
+ 		}
+ 		Plan plan;
+ 		std::string why;
+@@ -3030,7 +3245,7 @@ namespace Smash4ModSync
+ 			return false;
+ 		}
+ 		const bool ok = RunPlan(ws, plan, ws.Stage(), sw, report);
+-		if (!ok)
++		if (!ok && !fs::exists(ws.Journal(), ec))
+ 			DropPending(ws);
+ 		AppendHistory(ws, std::string(ok ? "applied" : "NOT applied") + " the update" + (plan.from.empty() ? std::string() : " from " + plan.from) +
+ 			" (" + plan.note + "): " + report);
+@@ -3041,12 +3256,35 @@ namespace Smash4ModSync
+ 		std::error_code ec;
+ 		if (!fs::exists(ws.Journal(), ec))
+ 			return false;
+-		RollBack(ws, sw, report);
+-		DropPending(ws);
++		ApplyLock lk(ws);
++		if (!TakeLock(lk, 0, report))
++		{
++			// 0247: the journal is another process's live apply, not an interrupted one: never touched here
++			report = "a journal is there but " + report + " (left alone)";
++			return false;
++		}
++		if (!fs::exists(ws.Journal(), ec))
++			return false;                                 // (its apply finished while the lock was taken)
++		bool committed = false;
++		const bool ok = RollBack(ws, sw, report, committed);
++		if (committed)
++		{
++			report = "an update's apply had finished but Cemu closed before its tidy-up: " + report;
++			AppendHistory(ws, report);
++			return true;
++		}
++		if (ok)
++			DropPending(ws);
++		else
++		{
++			fs::remove(ws.Pending(), ec);                 // (the stage kept: the new files put back so far are in it)
++			fs::remove(ws.Target(), ec);
++		}
+ 		// an undo cut short: its source (the backup) back in its place
+-		if (fs::exists(ws.dir / "undo.src", ec) && !fs::exists(ws.Backup(), ec))
++		if (ok && fs::exists(ws.dir / "undo.src", ec) && !fs::exists(ws.Backup(), ec))
+ 			fs::rename(ws.dir / "undo.src", ws.Backup(), ec);
+-		report = "an update's apply was interrupted (Cemu closed or the PC stopped during it): " + report + ", every file put back as it was";
++		report = "an update's apply was interrupted (Cemu closed or the PC stopped during it): " + report +
++			(ok ? ", every file put back as it was" : std::string());
+ 		AppendHistory(ws, report);
+ 		return true;
+ 	}
+@@ -3065,11 +3303,19 @@ namespace Smash4ModSync
+ 	}
+ 	bool Undo(const Workspace& ws, const PackSwitcher& sw, std::string& report)
+ 	{
++		ApplyLock lk(ws);
++		if (!TakeLock(lk, 0, report))
++			return false;
+ 		std::error_code ec;
+ 		if (fs::exists(ws.Journal(), ec))
+ 		{
+ 			std::string r;
+ 			Recover(ws, sw, r);
++			if (fs::exists(ws.Journal(), ec))
++			{
++				report = "an earlier apply couldn't be put back yet (" + r + ")";
++				return false;
++			}
+ 		}
+ 		Plan plan;
+ 		std::string why;
+@@ -3088,13 +3334,260 @@ namespace Smash4ModSync
+ 			return false;
+ 		}
+ 		const bool ok = RunPlan(ws, plan, src, sw, report);
+-		if (!ok)
++		if (!ok && !fs::exists(ws.Journal(), ec))
+ 		{
+ 			fs::rename(src, ws.Backup(), ec);
+ 		}
+ 		AppendHistory(ws, std::string(ok ? "undid" : "could NOT undo") + " the last update: " + report);
+ 		return ok;
+ 	}
++
++	// ---- 0247: Cemu's start ----
++	std::string StartApply(const Workspace& ws, const PackSwitcher& sw, const StartSteps& st)
++	{
++		std::error_code ec;
++		const bool any = fs::exists(ws.Journal(), ec) || fs::exists(ws.Pending(), ec) || (st.undoWanted && fs::exists(ws.dir / "undo.wanted", ec));
++		if (!any && !ApplyBusy(ws))
++			return std::string();
++		fs::create_directories(ws.dir, ec);
++		ApplyLock lk(ws);
++		bool waited = false;
++		if (!lk.Try())
++		{
++			if (st.log)
++				st.log("0247: another Cemu is applying a modpack update to this PC's files: waiting for it to finish before this one reads its "
++					"settings and graphic packs (nothing here is touched meanwhile)");
++			if (!lk.Wait(st.waitMs))
++			{
++				const std::string r = "another Cemu was still applying an update after " + std::to_string(st.waitMs / 1000) + " s: this Cemu "
++					"left its files, its journal and its update alone";
++				AppendHistory(ws, "a Cemu started during another's apply: " + r);
++				return r;
++			}
++			waited = true;
++			if (st.reloadSettings)
++				st.reloadSettings();                      // (the other Cemu's pack switches are in the file now)
++		}
++		std::string report, r;
++		bool changed = false;
++		if (waited)
++			report = "waited for another Cemu's apply to finish (its settings read again)";
++		if (fs::exists(ws.Journal(), ec))
++		{
++			if (Recover(ws, sw, r))
++				changed = true;
++			report += (report.empty() ? "" : "; ") + r;
++		}
++		if (!fs::exists(ws.Journal(), ec))
++		{
++			if (st.undoWanted && st.undoWanted())
++			{
++				const bool ok = Undo(ws, sw, r);
++				report += (report.empty() ? "" : "; ") + std::string(ok ? "the last update UNDONE: " : "the undo didn't run: ") + r;
++				changed = changed || ok;
++			}
++			else if (HavePending(ws))
++			{
++				const bool ok = Commit(ws, sw, r);
++				report += (report.empty() ? "" : "; ") + std::string(ok ? "the update APPLIED: " : "the update was NOT applied: ") + r;
++				changed = changed || ok;
++			}
++		}
++		if (changed && st.saveSettings)
++			st.saveSettings();                            // (before the lock goes: a Cemu waiting for it reads them next)
++		return report;
++	}
++
++	// ---- 0247: the check after an apply ----
++	fs::path VerifyFile(const Workspace& ws) { return ws.dir / "verify.txt"; }
++	std::string VerifyTarget::Text() const
++	{
++		char tid[32];
++		snprintf(tid, sizeof(tid), "%016llx", (unsigned long long)titleId);
++		return "s4modsync-verify " + std::to_string(FORMAT_VERSION) + "\ntitle " + tid + "\nexepath " + (exe.empty() ? std::string("-") :
++			Esc(U8(exe))) + "\nfrom " + Esc(from) + "\nmanifest\n" + m.Text();
++	}
++	bool VerifyTarget::Parse(const std::string& t, VerifyTarget& out, std::string& why)
++	{
++		out = VerifyTarget();
++		const size_t mAt = t.find("\nmanifest\n");
++		if (t.rfind("s4modsync-verify", 0) != 0 || mAt == std::string::npos)
++		{
++			why = "not a check file";
++			return false;
++		}
++		try
++		{
++			for (const std::string& l : Lines(t.substr(0, mAt)))
++			{
++				const auto w = Words(l);
++				if (w.size() >= 2 && w[0] == "title")
++					out.titleId = std::stoull(w[1], nullptr, 16);
++				else if (w.size() >= 2 && w[0] == "exepath")
++					out.exe = w[1] == "-" ? fs::path() : P8(Unesc(w[1]));
++				else if (w.size() >= 2 && w[0] == "from")
++					out.from = Unesc(w[1]);
++			}
++		}
++		catch (...)
++		{
++			why = "a bad number in the check file";
++			return false;
++		}
++		return Manifest::Parse(t.substr(mAt + 10), out.m, why);
++	}
++	bool PendingVerify(const Workspace& ws, VerifyTarget& out)
++	{
++		std::error_code ec;
++		if (!fs::exists(VerifyFile(ws), ec))
++			return false;
++		std::string why;
++		return VerifyTarget::Parse(ReadText(VerifyFile(ws)), out, why);
++	}
++	void DropVerify(const Workspace& ws)
++	{
++		std::error_code ec;
++		fs::remove(VerifyFile(ws), ec);
++	}
++	std::string VerifyResult::Text(size_t max) const
++	{
++		std::string t;
++		for (size_t i = 0; i < lines.size() && i < max; i++)
++			t += (t.empty() ? "" : "; ") + lines[i];
++		if (lines.size() > max)
++			t += "; and " + std::to_string(lines.size() - max) + " more";
++		return t;
++	}
++	VerifyResult VerifyState(const Env& env, const VerifyTarget& t, HashCache* cache)
++	{
++		VerifyResult r;
++		Manifest cur;
++		std::string why;
++		if (!BuildManifest(env, cur, why, cache))
++		{
++			r.lines.push_back("this PC's files can't be read: " + why);
++			return r;
++		}
++		bool filesOrExe = false;
++		// the exe (at its own place; one in a pack is that pack's file, compared below)
++		const bool exeInPack = t.m.exeWhere.compare(0, 5, "pack:") == 0;
++		if (t.m.haveExe && !exeInPack)
++		{
++			if (!cur.haveExe)
++			{
++				r.lines.push_back("the exe isn't a plain file here");
++				filesOrExe = true;
++			}
++			else if (cur.exeSha != t.m.exeSha || cur.exeSize != t.m.exeSize)
++			{
++				r.lines.push_back("the exe is " + Hex(cur.exeSha).substr(0, 8) + ", the host's " + Hex(t.m.exeSha).substr(0, 8));
++				filesOrExe = true;
++			}
++			else if (!t.exe.empty() && !env.exePath.empty() && Lower(U8G(t.exe.lexically_normal())) != Lower(U8G(env.exePath.lexically_normal())))
++			{
++				r.lines.push_back("the exe Cemu runs isn't the one the update wrote (" + U8(env.exePath.filename()) + ")");
++				filesOrExe = true;
++			}
++		}
++		for (const PackEntry& tp : t.m.packs)
++		{
++			if (!tp.active)
++				continue;
++			const PackEntry* cp = cur.Pack(tp.name);
++			if (!cp || !cp->active)
++			{
++				r.lines.push_back("the graphic pack " + tp.name + " is off here (on on the host's PC)");
++				const bool installed = std::any_of(env.installed.begin(), env.installed.end(), [&](const PackSource& s) { return s.name == tp.name; });
++				if (!installed)
++					filesOrExe = true;                    // (not even installed: a switch can't fix it)
++				continue;
++			}
++			if (cp->presets != tp.presets)
++				r.lines.push_back("the graphic pack " + tp.name + "'s presets are " + (cp->presets.empty() ? std::string("(none)") : cp->presets) +
++					", the host's " + (tp.presets.empty() ? std::string("(none)") : tp.presets));
++			std::map<std::string, const FileEntry*> cf;
++			for (const FileEntry& f : cp->files)
++				cf[Lower(f.path)] = &f;
++			size_t differ = 0, missing = 0;
++			std::string firstDiff;
++			for (const FileEntry& f : tp.files)
++			{
++				auto it = cf.find(Lower(f.path));
++				if (it == cf.end())
++				{
++					missing++;
++					if (firstDiff.empty())
++						firstDiff = f.path + " missing";
++					continue;
++				}
++				if (it->second->sha != f.sha || it->second->size != f.size)
++				{
++					differ++;
++					if (firstDiff.empty())
++						firstDiff = f.path + " differs";
++				}
++				cf.erase(it);
++			}
++			if (differ || missing || !cf.empty())
++			{
++				r.lines.push_back("the graphic pack " + tp.name + "'s files: " + std::to_string(differ) + " differ, " + std::to_string(missing) +
++					" missing, " + std::to_string(cf.size()) + " not on the host's (" + (firstDiff.empty() ? cf.begin()->second->path + " extra" :
++					firstDiff) + ")");
++				filesOrExe = true;
++			}
++		}
++		for (const PackEntry& cp : cur.packs)
++			if (cp.active && (!t.m.Pack(cp.name) || !t.m.Pack(cp.name)->active))
++				r.lines.push_back("the graphic pack " + cp.name + " is on here (off on the host's PC)");
++		r.ok = r.lines.empty();
++		r.packsOnly = !r.ok && !filesOrExe;
++		return r;
++	}
++	bool SwitchesFor(const Env& env, const Manifest& target, std::vector<PackSwitch>& out, std::string& why)
++	{
++		out.clear();
++		auto find = [&](const std::string& name) -> const PackSource* {
++			for (const PackSource& s : env.packs)
++				if (s.name == name)
++					return &s;
++			for (const PackSource& s : env.installed)
++				if (s.name == name)
++					return &s;
++			return nullptr;
++		};
++		for (const PackEntry& tp : target.packs)
++		{
++			if (!tp.active)
++				continue;
++			const PackSource* s = find(tp.name);
++			if (!s)
++			{
++				why = "the graphic pack " + tp.name + " isn't installed here";
++				return false;
++			}
++			if (s->active && s->presets == tp.presets && std::any_of(env.packs.begin(), env.packs.end(), [&](const PackSource& x) {
++				return x.name == tp.name; }))
++				continue;
++			PackSwitch w;
++			w.enable = true;
++			w.name = tp.name;
++			w.folder = s->folder;
++			w.configKey = s->configKey;
++			w.presets = tp.presets;
++			out.push_back(w);
++		}
++		for (const PackSource& s : env.packs)
++			if (s.active && (!target.Pack(s.name) || !target.Pack(s.name)->active))
++			{
++				PackSwitch w;
++				w.enable = false;
++				w.name = s.name;
++				w.folder = s.folder;
++				w.configKey = s.configKey;
++				out.push_back(w);
++			}
++		return true;
++	}
+ 	// ============================================================================================================================
+ 	// the transfer
+ 	// ============================================================================================================================
+@@ -3680,6 +4173,13 @@ namespace Smash4ModSync
+ 				const std::string from = o.name.substr(0, 64);
+ 				m.push_back((uint8_t)from.size());
+ 				m.insert(m.end(), from.begin(), from.end());
++				{
++					// 0247: where it writes (after the name: an older guest stops reading at the name)
++					const std::string wh = jobSum.where.substr(0, 700);
++					m.push_back((uint8_t)(wh.size() & 0xFF));
++					m.push_back((uint8_t)(wh.size() >> 8));
++					m.insert(m.end(), wh.begin(), wh.end());
++				}
+ 				Send(m);
+ 			}
+ 			else if (jobStage == 3 && force)
+@@ -3776,7 +4276,8 @@ namespace Smash4ModSync
+ 							pendingPublish.emplace_back(jobUpdIdx, idxPath);
+ 							jobStage = 3;
+ 							jobAnswered = false;
+-							Log("sync: the update for the guest is ready (" + Hex(us).substr(0, 8) + ", " + sum.Text() + "): offered");
++							Log("sync: the update for the guest is ready (" + Hex(us).substr(0, 8) + ", " + sum.Text() + "): offered" +
++								(sum.where.empty() ? std::string() : "; where: " + sum.where));
+ 						}
+ 						workerBusy = false;
+ 						lastO = 0;
+@@ -3847,6 +4348,12 @@ namespace Smash4ModSync
+ 				const size_t fl = q[109];
+ 				view.from = n >= 8 + 110 + fl ? std::string((const char*)q + 110, fl) : std::string();
+ 				view.summary.from = view.from;
++				if (n >= 8 + 110 + fl + 2)
++				{
++					const size_t wl = q[110 + fl] | ((size_t)q[111 + fl] << 8);
++					if (n >= 8 + 112 + fl + wl)
++						view.summary.where = std::string((const char*)q + 112 + fl, wl);
++				}
+ 				view.summary.payload = updSize;
+ 				view.size = updSize;
+ 				view.have = 0;
+@@ -3872,7 +4379,8 @@ namespace Smash4ModSync
+ 					view.text.clear();
+ 				}
+ 				Bump();
+-				Log("sync: the host (" + view.from + ") OFFERS its modpack: " + view.summary.Text() + " (" + Hex(uid).substr(0, 8) + ")");
++				Log("sync: the host (" + view.from + ") OFFERS its modpack: " + view.summary.Text() + " (" + Hex(uid).substr(0, 8) + ")" +
++					(view.summary.where.empty() ? std::string() : "; where: " + view.summary.where));
+ 				return;
+ 			}
+ 		}
+@@ -4134,3 +4642,169 @@ namespace Smash4ModSync
+ 		m->stopAfter = chunks;
+ 	}
+ }
++
++// ================================================================================================================================
++// 0247: ApplyLock (at the file's end: the platform headers' macros touch nothing above)
++// ================================================================================================================================
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#else
++#include <fcntl.h>
++#include <sys/file.h>
++#include <unistd.h>
++#endif
++namespace Smash4ModSync
++{
++	namespace
++	{
++		// held locks of this process, by file: the OS handle, the thread holding it, how many holders (the same thread re-enters)
++		struct HeldLock
++		{
++#ifdef _WIN32
++			HANDLE h = INVALID_HANDLE_VALUE;
++#else
++			int fd = -1;
++#endif
++			std::thread::id owner;
++			int depth = 0;
++		};
++		std::mutex s_lockMu;
++		std::map<std::string, HeldLock>& Locks()
++		{
++			static std::map<std::string, HeldLock> m;
++			return m;
++		}
++		// the OS lock: true taken; busy set when another process holds it
++		bool OsLock(const fs::path& file, HeldLock& out, bool& busy)
++		{
++			busy = false;
++			std::error_code ec;
++			fs::create_directories(file.parent_path(), ec);
++#ifdef _WIN32
++			// no sharing: another process's open fails until this handle is closed (the system closes it when the process ends)
++			HANDLE h = CreateFileW(file.wstring().c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++			if (h == INVALID_HANDLE_VALUE)
++			{
++				const DWORD e = GetLastError();
++				busy = e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION || e == ERROR_ACCESS_DENIED;
++				return false;
++			}
++			out.h = h;
++			char pid[32];
++			snprintf(pid, sizeof(pid), "%lu\n", (unsigned long)GetCurrentProcessId());
++			DWORD wr = 0;
++			SetFilePointer(h, 0, nullptr, FILE_BEGIN);
++			SetEndOfFile(h);
++			WriteFile(h, pid, (DWORD)strlen(pid), &wr, nullptr);
++			return true;
++#else
++			const int fd = open(file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
++			if (fd < 0)
++				return false;
++			if (flock(fd, LOCK_EX | LOCK_NB) != 0)
++			{
++				busy = true;
++				close(fd);
++				return false;
++			}
++			out.fd = fd;
++			char pid[32];
++			snprintf(pid, sizeof(pid), "%ld\n", (long)getpid());
++			if (ftruncate(fd, 0) == 0 && write(fd, pid, strlen(pid)) < 0)
++				(void)0;
++			return true;
++#endif
++		}
++		void OsUnlock(HeldLock& l)
++		{
++#ifdef _WIN32
++			if (l.h != INVALID_HANDLE_VALUE)
++				CloseHandle(l.h);
++			l.h = INVALID_HANDLE_VALUE;
++#else
++			if (l.fd >= 0)
++			{
++				flock(l.fd, LOCK_UN);
++				close(l.fd);
++			}
++			l.fd = -1;
++#endif
++		}
++	}
++	ApplyLock::ApplyLock(const Workspace& ws) : m_file(ws.Lock())
++	{
++		std::error_code ec;
++		const fs::path c = fs::weakly_canonical(m_file, ec);
++		m_key = Lower(U8G(ec ? m_file : c));
++	}
++	ApplyLock::~ApplyLock()
++	{
++		Release();
++	}
++	bool ApplyLock::Try()
++	{
++		if (m_held)
++			return true;
++		std::unique_lock _l(s_lockMu);
++		auto& m = Locks();
++		auto it = m.find(m_key);
++		if (it != m.end() && it->second.depth > 0)
++		{
++			if (it->second.owner != std::this_thread::get_id())
++				return false;                             // (another thread of this process applies)
++			it->second.depth++;
++			m_held = true;
++			return true;
++		}
++		HeldLock l;
++		bool busy = false;
++		if (!OsLock(m_file, l, busy))
++			return false;
++		l.owner = std::this_thread::get_id();
++		l.depth = 1;
++		m[m_key] = l;
++		m_held = true;
++		return true;
++	}
++	bool ApplyLock::Wait(uint32_t ms)
++	{
++		const uint64_t end = NowMsSteady() + ms;
++		while (!Try())
++		{
++			if (NowMsSteady() >= end)
++				return false;
++			std::this_thread::sleep_for(std::chrono::milliseconds(100));
++		}
++		return true;
++	}
++	void ApplyLock::Release()
++	{
++		if (!m_held)
++			return;
++		m_held = false;
++		std::unique_lock _l(s_lockMu);
++		auto& m = Locks();
++		auto it = m.find(m_key);
++		if (it == m.end())
++			return;
++		if (--it->second.depth <= 0)
++		{
++			OsUnlock(it->second);
++			m.erase(it);
++		}
++	}
++	bool ApplyBusy(const Workspace& ws)
++	{
++		ApplyLock lk(ws);
++		std::error_code ec;
++		if (!fs::exists(ws.dir, ec))
++			return false;
++		return !lk.Try();
++	}
++}
+diff --git a/src/Cafe/Smash4/Smash4ModSync.h b/src/Cafe/Smash4/Smash4ModSync.h
+index 5d81343..d3b27d1 100644
+--- a/src/Cafe/Smash4/Smash4ModSync.h
++++ b/src/Cafe/Smash4/Smash4ModSync.h
+@@ -221,8 +221,15 @@ namespace Smash4ModSync
+ 		Sha baseExe{};                                     // the exe the delta needs (zero: no exe change)
+ 		bool exe = false;
+ 		uint64_t files = 0, removed = 0, bytes = 0, payload = 0, packOps = 0;
++		// 0247: where the update writes, in words: each pack's folders (the game's paths under content/patch, four folders deep: the room
++		// check's parts) with their files' count, the most first ("Edit: data/stage/end/RulesTest (9), ...; and 3 more folders"); "" none
++		std::string where;
+ 		std::string Text() const;
+ 	};
++	// 0247: a pack file's folder as the room check names it (content/patch/ left out; at most four folders: "data/stage/end/RulesTest")
++	std::string PartOf(const std::string& packPath);
++	// 0247: "pack: folder (n), ..." from (pack, path) pairs, at most max folders named
++	std::string WhereText(const std::vector<std::pair<std::string, std::string>>& files, size_t max = 6);
+ 	struct MakeOptions
+ 	{
+ 		std::string from;
+@@ -250,9 +257,12 @@ namespace Smash4ModSync
+ 		fs::path Outbox() const { return dir / "outbox"; }
+ 		fs::path Inbox() const { return dir / "inbox"; }
+ 		fs::path History() const { return dir / "history.log"; }
++		fs::path Target() const { return dir / "target.txt"; }     // 0247: the staged update's target (VerifyTarget), beside the plan
++		fs::path Lock() const { return dir / "apply.lock"; }       // 0247: ApplyLock
+ 	};
+ 	// a pack switched on / off (and its presets) in Cemu's settings: Cemu's side does it (the tests and the tool get a log line)
+-	struct PackSwitch { std::string configKey, name, folder; bool enable = true; std::string presets; };
++	// (0247: query set: only says how the pack is now, in was / oldPresets, changing nothing: the apply journals that before it switches)
++	struct PackSwitch { std::string configKey, name, folder; bool enable = true; std::string presets; bool query = false; };
+ 	using PackSwitcher = std::function<bool(const PackSwitch& s, std::string& oldPresets, bool& wasEnabled, std::string& why)>;
+ 	// checks the update against this PC (every path, every base hash, the exe, the caps, the disk) and builds every new file in the stage;
+ 	// writes pending.txt. Nothing outside the workspace changes
+@@ -270,6 +280,80 @@ namespace Smash4ModSync
+ 	bool Undo(const Workspace& ws, const PackSwitcher& sw, std::string& report);
+ 	void AppendHistory(const Workspace& ws, const std::string& line);
+ 
++	// ---- patch 0247: one apply at a time, across processes ----
++	// The user's guest: a second Cemu started while the restarted one was applying an update took the live journal for an interrupted
++	// apply and rolled it back under the running apply (history.log: "applied ..." then, 12 s later, "an update's apply was interrupted:
++	// 3672 step(s) undone"; the exe, the apply's last step, never put back: the new exe with the old files, the game loading forever).
++	// The workspace's lock (smash4_modsync/apply.lock: an OS lock the system lets go of when its process ends, so a crash never leaves it
++	// held) is taken by Stage, Commit, Recover and Undo (a held one is re-entered by the thread that holds it, never by another): a journal
++	// is only rolled back by a process that holds the lock, so only one whose apply died. A second Cemu waits for the lock (StartApply).
++	class ApplyLock
++	{
++	public:
++		explicit ApplyLock(const Workspace& ws);
++		~ApplyLock();
++		ApplyLock(const ApplyLock&) = delete;
++		ApplyLock& operator=(const ApplyLock&) = delete;
++		bool Try();                                    // taken now (or already held by this thread)
++		bool Wait(uint32_t ms);                        // taken within ms (polls every 100 ms)
++		bool Held() const { return m_held; }
++		void Release();
++	private:
++		std::string m_key;
++		fs::path m_file;
++		bool m_held = false;
++	};
++	// another process holds the workspace's lock (an apply runs there)
++	bool ApplyBusy(const Workspace& ws);
++	// tests only (never set by Cemu): called in the apply after each step ("done N" journaled) and after the commit line
++	namespace TestHooks
++	{
++		extern std::function<void(size_t step, size_t steps)> afterStep;
++		extern std::function<void()> afterCommitLine;
++	}
++
++	// Cemu's start (main.cpp, after the settings load, before the graphic packs load): the lock (waiting for another Cemu's apply: at
++	// most waitMs; the settings read again after such a wait, since that Cemu changed them), an interrupted apply put back, then a waiting
++	// undo or update applied, the settings saved, all before the lock is let go. "" nothing was done; else what was (for the log)
++	struct StartSteps
++	{
++		std::function<void()> reloadSettings;          // Cemu's settings read again from disk
++		std::function<void()> saveSettings;            // ... written
++		std::function<bool()> undoWanted;              // an undo asked (consumed: true once)
++		std::function<void(const std::string&)> log;
++		uint32_t waitMs = 30u * 60u * 1000u;
++	};
++	std::string StartApply(const Workspace& ws, const PackSwitcher& sw, const StartSteps& steps);
++
++	// ---- patch 0247: the check after an apply, before the game starts ----
++	// What an applied update should have made this PC: the host's manifest (Stage keeps it beside the plan; Commit makes it the one to
++	// check). Cemu's start checks this PC's set-up as Cemu will load it (the packs on for the title with their presets, every file, the
++	// exe) against it; while they differ the game isn't started (the window says what differs and offers Undo)
++	struct VerifyTarget
++	{
++		uint64_t titleId = 0;
++		fs::path exe;                                  // the exe the plan wrote (empty: none)
++		std::string from;
++		Manifest m;
++		std::string Text() const;
++		static bool Parse(const std::string& t, VerifyTarget& out, std::string& why);
++	};
++	fs::path VerifyFile(const Workspace& ws);          // smash4_modsync/verify.txt
++	bool PendingVerify(const Workspace& ws, VerifyTarget& out);
++	void DropVerify(const Workspace& ws);
++	struct VerifyResult
++	{
++		bool ok = false;
++		bool packsOnly = false;                        // only pack switches / presets differ (the files and the exe are the host's)
++		std::vector<std::string> lines;                // what differs, in words
++		std::string Text(size_t max = 12) const;
++	};
++	// env: this PC as Cemu will load it (Env::packs: the packs on for the title that change memory, code or files)
++	VerifyResult VerifyState(const Env& env, const VerifyTarget& t, HashCache* cache = nullptr);
++	// the switches that make env's packs the target's: each target pack on with its presets (this PC's folder and settings key, by its
++	// name in env.installed / env.packs), each pack on here that the target hasn't, off. false: a target pack isn't installed here
++	bool SwitchesFor(const Env& env, const Manifest& target, std::vector<PackSwitch>& out, std::string& why);
++
+ 	// ---- the transfer ----
+ 	// a datagram wire to one other PC (the room connection's CH_SYNC; a test's UDP socket): unreliable, unordered, at most MAX_DATAGRAM
+ 	class Wire
+diff --git a/src/Cafe/Smash4/Smash4ModSync.inl b/src/Cafe/Smash4/Smash4ModSync.inl
+index 9f9c31d..62dc438 100644
+--- a/src/Cafe/Smash4/Smash4ModSync.inl
++++ b/src/Cafe/Smash4/Smash4ModSync.inl
+@@ -28,7 +28,16 @@ struct MsPeer
+ 	std::string name;
+ 	std::string askedFor;                             // (a guest) the room check's texts its last Ask was for
+ 	Smash4ModSync::OfferView::Stage lastStage = Smash4ModSync::OfferView::Stage::None;
++	uint64 offerToldAt = 0;                           // 0247: the offer's message last on screen (repeated until it's answered)
+ };
++// 0247: the offer on screen: what it writes and where (the room check's folders), repeated every MS_OFFER_REPEAT_MS outside matches until
++// it's answered (one 10 s message was missed: the guest's room battle started 27 s after it and was refused for those very files)
++constexpr uint64 MS_OFFER_REPEAT_MS = 20000;
++static std::string MsOfferWords(const Smash4ModSync::UpdateSummary& s)
++{
++	return "the host can send you its modpack (" + s.Text() + ")" + (s.where.empty() ? std::string() : "; it writes " + s.where) +
++		": answer in Cemu's window (Smash 4 modpack: Download and install), then restart Smash 4; until then a match refuses the differing files";
++}
+ static std::mutex s_msMu;                             // the peers (the sync's thread; the window's answer)
+ static std::vector<MsPeer> s_msPeers;
+ static std::atomic<bool> s_msThreadOn{ false }, s_msOn{ false };
+@@ -227,7 +236,8 @@ static void MsTick(uint64 nowMs)
+ 				if (v.stage == OfferView::Stage::Offered)
+ 				{
+ 					s_msOffers++;
+-					tells.emplace_back("the host can send you its modpack (" + v.summary.Text() + "): answer in Cemu's window", 10000);
++					p.offerToldAt = nowMs ? nowMs : 1;
++					tells.emplace_back(MsOfferWords(v.summary), 10000);
+ 				}
+ 				else if (v.stage == OfferView::Stage::Staged)
+ 				{
+@@ -236,6 +246,11 @@ static void MsTick(uint64 nowMs)
+ 				}
+ 				p.lastStage = v.stage;
+ 			}
++			else if (v.stage == OfferView::Stage::Offered && !busy && nowMs - p.offerToldAt >= MS_OFFER_REPEAT_MS)
++			{
++				p.offerToldAt = nowMs ? nowMs : 1;
++				tells.emplace_back(MsOfferWords(v.summary), 10000);
++			}
+ 			ui.on = true;
+ 			ui.v = v;
+ 			ui.host = p.name;
+diff --git a/src/Cafe/Smash4/Smash4ModSyncCemu.cpp b/src/Cafe/Smash4/Smash4ModSyncCemu.cpp
+index 15a644e..fa39c4d 100644
+--- a/src/Cafe/Smash4/Smash4ModSyncCemu.cpp
++++ b/src/Cafe/Smash4/Smash4ModSyncCemu.cpp
+@@ -78,6 +78,8 @@ namespace Smash4ModSyncCemu
+ 			for (auto& [cat, name] : it->second)
+ 				if (cat != "_disabled")
+ 					oldPresets += (oldPresets.empty() ? "" : ";") + cat + "=" + name;
++		if (s.query)
++			return true;                                  // 0247: how it is now (journaled before the switch)
+ 		auto& e = entries[key];
+ 		e.clear();
+ 		if (!s.enable)
+@@ -99,6 +101,9 @@ namespace Smash4ModSyncCemu
+ 		}
+ 		LogLine(std::string("the graphic pack ") + s.name + (s.enable ? " switched ON" : " switched OFF") + (s.enable && !s.presets.empty() ?
+ 			" (presets " + s.presets + ")" : std::string()));
++		// 0247: in the settings file at once (the journal's "switched" line follows it): an apply cut short after it, or a second Cemu
++		// reading the settings, sees the switch as it is
++		GetConfigHandle().Save();
+ 		return true;
+ 	}
+ 
+@@ -110,49 +115,44 @@ namespace Smash4ModSyncCemu
+ 		const unsigned long pid = std::strtoul(v, nullptr, 10);
+ 		if (!pid)
+ 			return;
++		// 0247: up to 60 s (was 20: an old Cemu still closing its game when this one applies could save its settings over the switches)
++		bool gone = true;
+ #if BOOST_OS_WINDOWS
+ 		HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
+ 		if (h)
+ 		{
+-			WaitForSingleObject(h, 20000);
++			gone = WaitForSingleObject(h, 60000) == WAIT_OBJECT_0;
+ 			CloseHandle(h);
+ 		}
+ 		SetEnvironmentVariableA("CEMU_SMASH4_MODSYNC_WAITPID", nullptr);
+ #else
+-		for (int i = 0; i < 200 && kill((pid_t)pid, 0) == 0; i++)
++		for (int i = 0; i < 600 && kill((pid_t)pid, 0) == 0; i++)
+ 			std::this_thread::sleep_for(std::chrono::milliseconds(100));
++		gone = kill((pid_t)pid, 0) != 0;
+ 		unsetenv("CEMU_SMASH4_MODSYNC_WAITPID");
+ #endif
++		if (!gone)
++			LogLine("0247: the Cemu that started this one to apply an update was still open after 60 s: applying anyway");
+ 	}
+ 
+ 	void ApplyAtStart()
+ 	{
++		// 0247: through StartApply (the workspace's lock: a second Cemu started during this one's apply waits for it and reads the settings
++		// again, never taking the live journal for an interrupted apply; the settings saved before the lock goes)
+ 		const Workspace ws = Ws();
+-		std::string report, r;
+-		bool changed = false;
+-		const PackSwitcher sw = SwitchInSettings;
+-		if (Recover(ws, sw, r))
+-		{
+-			report = r;
+-			changed = true;
+-		}
+-		const fs::path undoWanted = ws.dir / "undo.wanted";
+-		std::error_code ec;
+-		if (fs::exists(undoWanted, ec))
+-		{
+-			fs::remove(undoWanted, ec);
+-			const bool ok = Undo(ws, sw, r);
+-			report += (report.empty() ? "" : "; ") + std::string(ok ? "the last update UNDONE: " : "the undo didn't run: ") + r;
+-			changed = changed || ok;
+-		}
+-		else if (HavePending(ws))
+-		{
+-			const bool ok = Commit(ws, sw, r);
+-			report += (report.empty() ? "" : "; ") + std::string(ok ? "the update APPLIED: " : "the update was NOT applied: ") + r;
+-			changed = changed || ok;
+-		}
+-		if (changed)
+-			GetConfigHandle().Save();
++		StartSteps st;
++		st.reloadSettings = [] { GetConfigHandle().Load(); };
++		st.saveSettings = [] { GetConfigHandle().Save(); };
++		st.undoWanted = [ws] {
++			std::error_code ec;
++			const fs::path u = ws.dir / "undo.wanted";
++			if (!fs::exists(u, ec))
++				return false;
++			fs::remove(u, ec);
++			return true;
++		};
++		st.log = LogLine;
++		const std::string report = StartApply(ws, SwitchInSettings, st);
+ 		if (!report.empty())
+ 			LogLine("0242 at Cemu's start: " + report);
+ 		std::unique_lock _l(s_mu);
+@@ -164,17 +164,33 @@ namespace Smash4ModSyncCemu
+ 		return s_startReport;
+ 	}
+ 
+-	void OnTitleStart(uint64_t titleId, const std::string& virtualExePath, const fs::path& exeHost, const std::string& exeWhere)
++	// this title's Env: at its start (beforeStart false: the packs Cemu activated, their patches as loaded) or, 0247, before it (the packs
++	// enabled for it in the settings, as LoadAll read them: a pack's patches by its patch files)
++	static bool PackHasPatchFiles(const fs::path& dir)
++	{
++		std::error_code ec;
++		if (fs::is_regular_file(dir / "patches.txt", ec))
++			return true;
++		for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
++		{
++			const std::string n = Lower(U8(it->path().filename()));
++			if (n.rfind("patch_", 0) == 0 && n.size() > 10 && n.compare(n.size() - 4, 4, ".asm") == 0)
++				return true;
++		}
++		return false;
++	}
++	static Env MakeEnv(uint64_t titleId, bool beforeStart, const std::string& exeName, const fs::path& exeHost, const std::string& exeWhere)
+ 	{
+ 		Env env;
+ 		env.packsRoot = ActiveSettings::GetUserDataPath("graphicPacks");
+ 		env.titleId = titleId;
+-		env.exeName = _pathToUtf8(_utf8ToPath(virtualExePath).filename());
++		env.exeName = exeName;
+ 		std::error_code ec;
+ 		const fs::path root = fs::weakly_canonical(env.packsRoot, ec);
+ 		std::set<const GraphicPack2*> active;
+-		for (const auto& gp : GraphicPack2::GetActiveGraphicPacks())
+-			active.insert(gp.get());
++		if (!beforeStart)
++			for (const auto& gp : GraphicPack2::GetActiveGraphicPacks())
++				active.insert(gp.get());
+ 		for (const auto& gp : GraphicPack2::GetGraphicPacks())
+ 		{
+ 			if (!gp->ContainsTitleId(titleId))
+@@ -189,9 +205,9 @@ namespace Smash4ModSyncCemu
+ 			s.configKey = gp->GetNormalizedPathString();
+ 			for (const auto& p : gp->GetActivePresets())
+ 				s.presets += (s.presets.empty() ? "" : ";") + p->category + "=" + p->name;
+-			s.active = active.count(gp.get()) != 0;
++			s.active = beforeStart ? gp->IsEnabled() : active.count(gp.get()) != 0;
+ 			s.ram = gp->HasRAMMappings();
+-			s.patches = gp->HasPatches();
++			s.patches = beforeStart ? PackHasPatchFiles(s.dir) : gp->HasPatches();
+ 			s.content = fs::is_directory(s.dir / "content", ec) || fs::is_directory(s.dir / "aoc", ec) || fs::is_directory(s.dir / "code", ec);
+ 			env.installed.push_back(s);
+ 			// the packs that matter: those that change the game's memory, code or files (one only changing how it looks stays each player's own)
+@@ -211,7 +227,14 @@ namespace Smash4ModSyncCemu
+ 			env.exeWhere = exeHost.empty() ? "archive" : exeWhere;
+ 		}
+ 		std::sort(env.packs.begin(), env.packs.end(), [](const PackSource& a, const PackSource& b) { return a.name < b.name; });
++		return env;
++	}
++
++	void OnTitleStart(uint64_t titleId, const std::string& virtualExePath, const fs::path& exeHost, const std::string& exeWhere)
++	{
++		const Env env = MakeEnv(titleId, false, _pathToUtf8(_utf8ToPath(virtualExePath).filename()), exeHost, exeWhere);
+ 		std::string why;
++		std::error_code ec;
+ 		fs::create_directories(Ws().dir, ec);
+ 		WriteText(Ws().dir / "env.txt", env.Text(), why);
+ 		LogLine(fmt::format("0242: this title's modpack: {} graphic pack(s) that change the game's memory, code or files, the exe {} ({})",
+@@ -221,6 +244,106 @@ namespace Smash4ModSyncCemu
+ 		s_envHave = true;
+ 		s_title = titleId;
+ 	}
++
++	// ---- 0247: the check after an apply, before the game starts ----
++	static bool s_blocked = false;
++	static std::string s_blockedText;
++	static uint64_t s_blockedTitle = 0;
++	static Env EnvBeforeStart(const VerifyTarget& t)
++	{
++		const std::string name = t.m.exeName.empty() ? std::string("cross_f.rpx") : t.m.exeName;
++		std::error_code ec;
++		const bool have = !t.exe.empty() && fs::is_regular_file(t.exe, ec);
++		return MakeEnv(t.titleId, true, name, have ? t.exe : fs::path(), have ? t.m.exeWhere : std::string());
++	}
++	static void ReloadPacks()
++	{
++		GraphicPack2::ClearGraphicPacks();
++		GraphicPack2::LoadAll();
++	}
++	void VerifyAtStart()
++	{
++		const Workspace ws = Ws();
++		VerifyTarget t;
++		if (!PendingVerify(ws, t))
++			return;
++		LogLine("0247: checking the update" + (t.from.empty() ? std::string() : " from " + t.from) + " applied at this start against the host's "
++			"(" + std::to_string(t.m.packs.size()) + " graphic pack(s), " + std::to_string(t.m.FileCount()) + " files, the exe) before any game");
++		HashCache hc(ws.dir / "hashes.txt");
++		Env env = EnvBeforeStart(t);
++		VerifyResult r = VerifyState(env, t, &hc);
++		if (!r.ok && r.packsOnly)
++		{
++			// only the packs' switches / presets differ (the files and the exe are the host's): switched as the update meant, read again
++			std::vector<PackSwitch> sw;
++			std::string why;
++			if (SwitchesFor(env, t.m, sw, why) && !sw.empty())
++			{
++				for (const PackSwitch& s : sw)
++				{
++					std::string old;
++					bool was = false;
++					SwitchInSettings(s, old, was, why);
++				}
++				GetConfigHandle().Save();
++				ReloadPacks();
++				LogLine("0247: after the update its graphic packs weren't switched as the host's (" + r.Text() + "): switched again (" +
++					std::to_string(sw.size()) + " switch(es))");
++				AppendHistory(ws, "the check after the update: the graphic packs switched again as the host's (" + r.Text() + ")");
++				env = EnvBeforeStart(t);
++				r = VerifyState(env, t, &hc);
++			}
++		}
++		hc.Save();
++		if (r.ok)
++		{
++			DropVerify(ws);
++			LogLine("0247: the update" + (t.from.empty() ? std::string() : " from " + t.from) + " checked: this PC's graphic packs, files and "
++				"exe are the host's (" + std::to_string(t.m.FileCount()) + " files)");
++			AppendHistory(ws, "checked after the update: the graphic packs, files and exe are the host's");
++			return;
++		}
++		LogLine("0247: the update" + (t.from.empty() ? std::string() : " from " + t.from) + " didn't come out as the host's: " + r.Text(40) +
++			": Smash 4 isn't started until it's undone or started anyway");
++		AppendHistory(ws, "the check after the update FAILED (the game held): " + r.Text(40));
++		std::unique_lock _l(s_mu);
++		s_blocked = true;
++		s_blockedText = r.Text();
++		s_blockedTitle = t.titleId;
++	}
++	bool StartBlocked(std::string& text, uint64_t& titleId)
++	{
++		std::unique_lock _l(s_mu);
++		text = s_blockedText;
++		titleId = s_blockedTitle;
++		return s_blocked;
++	}
++	void StartAnyway()
++	{
++		{
++			std::unique_lock _l(s_mu);
++			s_blocked = false;
++		}
++		DropVerify(Ws());
++		LogLine("0247: the player started Smash 4 anyway, with the files that differ from the host's");
++		AppendHistory(Ws(), "the check after the update failed; the game started anyway (the player's choice)");
++	}
++	bool UndoNow(std::string& report)
++	{
++		const Workspace ws = Ws();
++		const bool ok = Undo(ws, SwitchInSettings, report);
++		if (ok)
++		{
++			GetConfigHandle().Save();
++			ReloadPacks();
++			DropVerify(ws);
++			std::unique_lock _l(s_mu);
++			s_blocked = false;
++		}
++		LogLine(std::string("0247: ") + (ok ? "the update undone before the game: " : "the undo didn't run: ") + report);
++		return ok;
++	}
++
+ 	bool CurrentEnv(Env& out, bool& fromLastRun)
+ 	{
+ 		{
+diff --git a/src/Cafe/Smash4/Smash4ModSyncCemu.h b/src/Cafe/Smash4/Smash4ModSyncCemu.h
+index b42b97c..c109fc7 100644
+--- a/src/Cafe/Smash4/Smash4ModSyncCemu.h
++++ b/src/Cafe/Smash4/Smash4ModSyncCemu.h
+@@ -23,6 +23,13 @@ namespace Smash4ModSyncCemu
+ 	// (exeHost: the exe's file in the title's plain folder, the update's before the base's (empty: a .wua / .wud); exeWhere "update" /
+ 	// "base"; a pack's code/ folder with the exe goes before both)
+ 	void OnTitleStart(uint64_t titleId, const std::string& virtualExePath, const std::filesystem::path& exeHost, const std::string& exeWhere);
++	// patch 0247: main.cpp, after the graphic packs load (before any game): the last apply's result checked against its target (the host's
++	// packs on with their presets, every file, the exe), as Cemu will load them. Only pack switches off: switched again and read again.
++	// Anything else: the game held (StartBlocked) until the player undoes the update (UndoNow, here and now: no game runs) or starts anyway
++	void VerifyAtStart();
++	bool StartBlocked(std::string& text, uint64_t& titleId);
++	void StartAnyway();
++	bool UndoNow(std::string& report);
+ 	bool CurrentEnv(Smash4ModSync::Env& out, bool& fromLastRun);
+ 	uint64_t RunningTitle();                          // the title OnTitleStart saw this run (0 none)
+ 	// Cemu started again on the game (-t), this one to close: the window's "Restart now"
+diff --git a/src/Cafe/Smash4/Smash4Net.cpp b/src/Cafe/Smash4/Smash4Net.cpp
+index 6cace4d..b91e52d 100644
+--- a/src/Cafe/Smash4/Smash4Net.cpp
++++ b/src/Cafe/Smash4/Smash4Net.cpp
+@@ -1349,8 +1349,13 @@ namespace Smash4Net
+ 				t += (i ? "; " : "") + files[i];
+ 			if (differ("~code"))
+ 				t += "; also the code folder's other files (here " + va("~code_files") + " files, there " + vb("~code_files") + ")";
+-			lines.push_back("Your game files differ from the other player's: " + t + ". Install the same mod pack and the same graphic packs on both "
+-				"PCs (copy the host's modpack graphic pack folder to the other PC, deleting the old copy first).");
++			// 0247: with the modpack sync on both (0242's modsync=1), the host's update is the way: its offer names the folders it writes
++			const bool sync = va("modsync") == "1" && vb("modsync") == "1";
++			lines.push_back("Your game files differ from the other player's: " + t + (sync ? std::string(". The host's modpack update fixes it: "
++				"accept it in Cemu's window (Smash 4 modpack: Download and install) and restart Smash 4; or install the same mod pack and the same "
++				"graphic packs on both PCs by hand (copy the host's modpack graphic pack folder to the other PC, deleting the old copy first).") :
++				std::string(". Install the same mod pack and the same graphic packs on both PCs (copy the host's modpack graphic pack folder to the "
++				"other PC, deleting the old copy first).")));
+ 		}
+ 		if (differ("~code"))
+ 			logs.push_back("the code folder's other files (information: its xml names the region): here " + va("~code") + " (" + va("~code_files") +
+diff --git a/src/Cafe/Smash4/Smash4RoomCheck.inl b/src/Cafe/Smash4/Smash4RoomCheck.inl
+index 5db9c01..6e47ced 100644
+--- a/src/Cafe/Smash4/Smash4RoomCheck.inl
++++ b/src/Cafe/Smash4/Smash4RoomCheck.inl
+@@ -82,6 +82,13 @@ static bool RvCanRunHere(std::string& why)
+ 	return why.empty();
+ }
+ 
++// 0247: the control frame as set (CEMU_SMASH4_NET_CONTROL_AT), not as 0201's G1 moved it for this room battle's session (each PC moves it
++// by its own gate frame, put back after the session): a 'V' sent while it was moved said "countdown: here free:277, there free:221", a
++// difference in no setting (the match's own hello still compares the moved one)
++static uint64 RvCountdownConfigured()
++{
++	return s_sgShifted ? s_sgCd0 : s_cdControlAt;
++}
+ // (s_fp7Mu) this PC's 'V' text
+ static std::string RvOwnTextLocked()
+ {
+@@ -97,7 +104,7 @@ static std::string RvOwnTextLocked()
+ 	}
+ 	t += fmt::format("mem2={}\ngpacks={}\n~gpacks_all={}\nwindow={}\ninput={}\ntag={}\nlate={}\ncountdown={}\nlooptop={}\npads={}\n", Mem2Text(),
+ 		GraphicPacksText(), GraphicPacksAllText(), s_netCfg.window, s_netCfg.inputSize, s_netTagFrame ? "frame" : "input",
+-		Smash4Net::LateName(s_netCfg.late), s_cdOn ? fmt::format("free:{}", s_cdControlAt) : std::string("lockstep"), s_lpApplied ? "on" : "off",
++		Smash4Net::LateName(s_netCfg.late), s_cdOn ? fmt::format("free:{}", RvCountdownConfigured()) : std::string("lockstep"), s_lpApplied ? "on" : "off",
+ 		s_netRemap ? "remap" : "same");
+ 	{
+ 		std::unique_lock _l2(s_npMu);
+diff --git a/src/config/LaunchSettings.h b/src/config/LaunchSettings.h
+index d23c845..aed246a 100644
+--- a/src/config/LaunchSettings.h
++++ b/src/config/LaunchSettings.h
+@@ -18,6 +18,7 @@ public:
+ 
+ 	static std::optional<fs::path> GetLoadFile() { return s_load_game_file; }
+ 	static std::optional<uint64> GetLoadTitleID() {return s_load_title_id;}
++	static void ClearLoadGame() { s_load_game_file.reset(); s_load_title_id.reset(); }   // patch 0247: a -g / -t launch held (the modpack check)
+ 	static std::optional<fs::path> GetMLCPath() { return s_mlc_path; }
+ 
+ 	static std::optional<bool> RenderUpsideDownEnabled() { return s_render_upside_down; }
+diff --git a/src/gui/wxgui/CemuApp.cpp b/src/gui/wxgui/CemuApp.cpp
+index 98a3fc4..8c9fb62 100644
+--- a/src/gui/wxgui/CemuApp.cpp
++++ b/src/gui/wxgui/CemuApp.cpp
+@@ -16,6 +16,7 @@
+ #include "Cemu/ncrypto/ncrypto.h"
+ #include "wxgui/input/HotkeySettings.h"
+ #include "wxgui/debugger/DebuggerWindow2.h"
++#include "wxgui/Smash4ModSyncWindow.h"                // patch 0247: the modpack update's check before a game
+ #include <wx/language.h>
+ 
+ #if ( BOOST_OS_LINUX || BOOST_OS_BSD ) && HAS_WAYLAND
+@@ -370,6 +371,11 @@ bool CemuApp::OnInit()
+ 
+ 	Bind(wxEVT_ACTIVATE_APP, &CemuApp::ActivateApp, this);
+ 
++	// patch 0247: a -t / -g launch held while the last modpack update's check failed (Undo / Start anyway / Don't start)
++	if ((LaunchSettings::GetLoadFile() || LaunchSettings::GetLoadTitleID()) &&
++		!Smash4ModSyncWindow::GuardLaunch(nullptr, LaunchSettings::GetLoadTitleID().value_or(0)))
++		LaunchSettings::ClearLoadGame();
++
+ 	m_mainFrame = new MainWindow();
+ 
+ 	std::unique_lock lock(g_mutex);
+diff --git a/src/gui/wxgui/MainWindow.cpp b/src/gui/wxgui/MainWindow.cpp
+index b2460c7..25fd969 100644
+--- a/src/gui/wxgui/MainWindow.cpp
++++ b/src/gui/wxgui/MainWindow.cpp
+@@ -518,6 +518,9 @@ bool MainWindow::FileLoad(const fs::path launchPath, wxLaunchGameEvent::INITIATE
+ 			wxMessageBox(t, _("Error"), wxOK | wxCENTRE | wxICON_ERROR);
+ 			return false;
+ 		}
++		// patch 0247: held while the last modpack update's check failed (asks Undo / Start anyway / Don't start)
++		if (!Smash4ModSyncWindow::GuardLaunch(this, baseTitleId))
++			return false;
+ 		CafeSystem::PREPARE_STATUS_CODE r = CafeSystem::PrepareForegroundTitle(baseTitleId);
+ 		if (r == CafeSystem::PREPARE_STATUS_CODE::INVALID_RPX)
+ 		{
+diff --git a/src/gui/wxgui/Smash4ModSyncWindow.cpp b/src/gui/wxgui/Smash4ModSyncWindow.cpp
+index 317a5fd..068bc5a 100644
+--- a/src/gui/wxgui/Smash4ModSyncWindow.cpp
++++ b/src/gui/wxgui/Smash4ModSyncWindow.cpp
+@@ -25,6 +25,8 @@ namespace
+ 	std::string Words(const Smash4ModSync::UpdateSummary& s)
+ 	{
+ 		std::string t = " - " + std::to_string(s.files) + " file(s) written, " + std::to_string(s.removed) + " removed\n";
++		if (!s.where.empty())
++			t += " - where (the game's folders, as the room check names them): " + s.where + "\n";   // 0247
+ 		t += s.exe ? " - the game's exe (cross_f.rpx) CHANGES\n" : " - the exe stays as it is\n";
+ 		if (s.packOps)
+ 			t += " - " + std::to_string(s.packOps) + " graphic pack(s) switched on / off in Cemu's settings\n";
+@@ -341,3 +343,34 @@ void Smash4ModSyncWindow::OnUndo(wxCommandEvent&)
+ 		wxMessageBox(W(why), _("Undo the last update"), wxOK | wxICON_WARNING, this);
+ 	Reload(true);
+ }
++
++// patch 0247: the game held while the last update's result isn't the host's
++bool Smash4ModSyncWindow::GuardLaunch(wxWindow* parent, uint64_t titleId)
++{
++	std::string text;
++	uint64_t blockedTitle = 0;
++	if (!Smash4ModSyncCemu::StartBlocked(text, blockedTitle))
++		return true;
++	if (titleId && blockedTitle && (uint32_t)titleId != (uint32_t)blockedTitle)
++		return true;                                       // (another game)
++	wxMessageDialog d(parent, W("The modpack update applied at this start didn't come out as the room host's, so Smash 4 would run a "
++		"mismatched set (it can load forever):\n\n" + text + "\n\nUndo the update puts this PC's files, exe and graphic packs back as they "
++		"were before it (then ask the host for the update again). Details: smash4_modsync/history.log and Cemu's log."),
++		_("Smash 4 modpack: the update didn't apply"), wxYES_NO | wxCANCEL | wxICON_WARNING);
++	d.SetYesNoCancelLabels(_("Undo the update"), _("Start anyway"), _("Don't start"));
++	const int r = d.ShowModal();
++	if (r == wxID_YES)
++	{
++		std::string report;
++		const bool ok = Smash4ModSyncCemu::UndoNow(report);
++		wxMessageBox(W(ok ? "The update is undone: " + report : "The undo didn't run: " + report + "\n\nSmash 4 isn't started."),
++			_("Smash 4 modpack"), wxOK | (ok ? wxICON_INFORMATION : wxICON_ERROR), parent);
++		return ok;
++	}
++	if (r == wxID_NO)
++	{
++		Smash4ModSyncCemu::StartAnyway();
++		return true;
++	}
++	return false;
++}
+diff --git a/src/gui/wxgui/Smash4ModSyncWindow.h b/src/gui/wxgui/Smash4ModSyncWindow.h
+index 35e0fa6..dfe6f2f 100644
+--- a/src/gui/wxgui/Smash4ModSyncWindow.h
++++ b/src/gui/wxgui/Smash4ModSyncWindow.h
+@@ -23,6 +23,10 @@ class Smash4ModSyncWindow : public wxDialog
+ public:
+ 	static void Poll(wxWindow* parent);
+ 	static void Open(wxWindow* parent);
++	// patch 0247: before a game starts (CemuApp before a -t / -g launch, MainWindow::FileLoad): when the check after the last update found
++	// this PC's packs, files or exe differ from the host's, asks Undo the update / Start anyway / Don't start. true: start the game
++	// (titleId 0: any title)
++	static bool GuardLaunch(wxWindow* parent, uint64_t titleId);
+ 
+ private:
+ 	explicit Smash4ModSyncWindow(wxWindow* parent);
+diff --git a/src/main.cpp b/src/main.cpp
+index 8264a7f..84c3ffb 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -140,6 +140,9 @@ void CemuCommonInit()
+ 	InputManager::instance().load();
+ 	futureInitAudioAPI.wait();
+ 	futureInitGraphicPacks.wait();
++	// patch 0247: the last modpack update's result checked against the host's (the packs as just loaded, the files, the exe) before any
++	// game starts; a failed check holds the game (Smash4ModSyncWindow::GuardLaunch)
++	Smash4ModSyncCemu::VerifyAtStart();
+ 	// init Cafe system
+ 	CafeSystem::Initialize();
+ 	// init title list

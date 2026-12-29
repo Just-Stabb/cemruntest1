@@ -1,0 +1,70 @@
+diff --git a/src/Cafe/GamePatch.cpp b/src/Cafe/GamePatch.cpp
+index f037523..5bd967b 100644
+--- a/src/Cafe/GamePatch.cpp
++++ b/src/Cafe/GamePatch.cpp
+@@ -182,8 +182,18 @@ bool compareMasked(uint8* mem, uint8* compare, uint8* mask, sint32 length)
+ 
+ MPTR hle_locate(uint8* data, uint8* mask, sint32 dataLength)
+ {
++	// patch 0255: the scan's end is the RPL loader's highest code address. The user's 1228 boot crash: it read 0 at the
++	// Bayonetta 2 scan (the scans before it had run), so the end wrapped to 4 GB and the scan ran into the unmapped page
++	// past the code area (Cemu.exe+0xc3bb63, 0254). Something reset the loader's state during the launch; skip the scan
++	// (and say so) instead of reading past the code
++	const uint32 maxCode = RPLLoader_GetMaxCodeOffset();
++	if (maxCode < MEMORY_CODEAREA_ADDR + (uint32)dataLength)
++	{
++		cemuLog_log(LogType::Force, "Smash 4 (0255): GamePatch_scan: the RPL loader's highest code address is 0x{:08x} (its state reset during the launch?): pattern scan skipped", maxCode);
++		return MPTR_NULL;
++	}
+ 	uint8* scanStart = memory_getPointerFromVirtualOffset(MEMORY_CODEAREA_ADDR);
+-	uint8* scanEnd = memory_getPointerFromVirtualOffset(RPLLoader_GetMaxCodeOffset() - dataLength);
++	uint8* scanEnd = memory_getPointerFromVirtualOffset(maxCode - dataLength);
+ 	uint8* scanCurrent = scanStart;
+ 	if( mask )
+ 	{
+diff --git a/src/Cafe/Smash4/Smash4Probe.cpp b/src/Cafe/Smash4/Smash4Probe.cpp
+index ca48213..b7c8395 100644
+--- a/src/Cafe/Smash4/Smash4Probe.cpp
++++ b/src/Cafe/Smash4/Smash4Probe.cpp
+@@ -8010,16 +8010,39 @@ namespace Smash4Probe
+ 		return s;
+ 	}
+ 
++	// 0255: the faulting thread's own guest context, when it is a game (PPC) thread: the interpreter's instruction pointer
++	// is the faulting instruction (cold code runs in the interpreter first: the 1228 grab crash's stfs at 0x02DB85BC);
++	// in recompiled code it is the last one the recompiler wrote, while LR is kept current. Then the guest stack's back
++	// chain (each frame's saved LR, [[r1] + 4] ...), read only where guest memory is mapped
++	static std::string RbGuestContextText()
++	{
++		PPCInterpreter_t* c = PPCInterpreter_getCurrentInstance();
++		if (!c)
++			return "";
++		std::string s = fmt::format("; this thread's guest pc 0x{:08x} lr 0x{:08x} r1 0x{:08x} r3 0x{:08x} r31 0x{:08x}; back chain:",
++			c->instructionPointer, c->spr.LR, c->gpr[1], c->gpr[3], c->gpr[31]);
++		uint32 sp = c->gpr[1];
++		for (int i = 0; i < 10 && sp && (sp & 3) == 0 && memory_isAddressRangeAccessible(sp, 8); i++)
++		{
++			const uint32 next = memory_readU32(sp);
++			if (next <= sp || (next & 3) || !memory_isAddressRangeAccessible(next, 8))
++				break;
++			s += fmt::format(" 0x{:08x}", memory_readU32(next + 4));
++			sp = next;
++		}
++		return s;
++	}
++
+ 	static LPTOP_LEVEL_EXCEPTION_FILTER s_rbPrevFilter = nullptr;
+ 	static LONG WINAPI RbUnhandledFilter(EXCEPTION_POINTERS* e)
+ 	{
+ 		const EXCEPTION_RECORD* rec = e ? e->ExceptionRecord : nullptr;
+-		RbCrashWrite(fmt::format("unhandled exception 0x{:08x} at {} on {}{}{}", rec ? (uint32)rec->ExceptionCode : 0u,
++		RbCrashWrite(fmt::format("unhandled exception 0x{:08x} at {} on {}{}{}{}", rec ? (uint32)rec->ExceptionCode : 0u,
+ 			RbHostAddr(rec ? rec->ExceptionAddress : nullptr), RbHostThread(),
+ 			rec && rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2 ? fmt::format(" ({} 0x{:x}, guest 0x{:08x})",
+ 				rec->ExceptionInformation[0] ? "writing" : "reading", (uint64)rec->ExceptionInformation[1],
+ 				(uint32)((uint64)rec->ExceptionInformation[1] - (uint64)(uintptr_t)memory_base)) : std::string(""),
+-			rec && rec->ExceptionCode == 0xE06D7363 ? RbCppExceptionText(rec) : std::string("")));
++			rec && rec->ExceptionCode == 0xE06D7363 ? RbCppExceptionText(rec) : std::string(""), RbGuestContextText()));
+ 		return s_rbPrevFilter ? s_rbPrevFilter(e) : EXCEPTION_CONTINUE_SEARCH;
+ 	}
+ 
