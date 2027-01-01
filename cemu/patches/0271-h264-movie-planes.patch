@@ -1,0 +1,247 @@
+diff --git a/src/Cafe/CMakeLists.txt b/src/Cafe/CMakeLists.txt
+index ea964bf..813f30c 100644
+--- a/src/Cafe/CMakeLists.txt
++++ b/src/Cafe/CMakeLists.txt
+@@ -384,6 +384,8 @@ add_library(CemuCafe
+   OS/libs/h264_avc/H264DecBackendAVC.cpp
+   OS/libs/h264_avc/h264dec.h
+   OS/libs/h264_avc/H264DecInternal.h
++  OS/libs/h264_avc/H264OutputPlanes.cpp
++  OS/libs/h264_avc/H264OutputPlanes.h
+   OS/libs/h264_avc/parser
+   OS/libs/h264_avc/parser/H264Parser.cpp
+   OS/libs/h264_avc/parser/H264Parser.h
+diff --git a/src/Cafe/HW/Latte/Core/LatteTexture.cpp b/src/Cafe/HW/Latte/Core/LatteTexture.cpp
+index 3e9624f..6d91549 100644
+--- a/src/Cafe/HW/Latte/Core/LatteTexture.cpp
++++ b/src/Cafe/HW/Latte/Core/LatteTexture.cpp
+@@ -7,6 +7,7 @@
+ #include "Cafe/HW/Latte/LatteAddrLib/LatteAddrLib.h"
+ 
+ #include "Cafe/GraphicPack/GraphicPack2.h"
++#include "Cafe/OS/libs/h264_avc/H264OutputPlanes.h"
+ 
+ #include <boost/container/small_vector.hpp>
+ 
+@@ -1250,6 +1251,11 @@ LatteTexture::LatteTexture(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddre
+ 	this->lastUpdateEventCounter = LatteTexture_getNextUpdateEventCounter();
+ 	this->lastWriteEventCounter = LatteTexture_getNextUpdateEventCounter();
+ 
++	// patch 0271: a linear texture over a frame buffer the H264 decoder writes (a movie's Y or UV plane) takes no graphic pack
++	// overwrite: an overwritten texture is cleared instead of read from memory, which would drop the movie's picture (its colour)
++	uint32 h264Buffer = 0;
++	const bool h264Plane = tileMode == Latte::E_HWTILEMODE::TM_LINEAR_ALIGNED && !isDepth && H264::OutputPlanes_Contains(physAddress, &h264Buffer);
++	std::string h264RulePack;
+ 	// handle graphic pack overwrite rules
+ 	for (const auto& gp : GraphicPack2::GetActiveGraphicPacks())
+ 	{
+@@ -1277,6 +1283,11 @@ LatteTexture::LatteTexture(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddre
+ 				continue;
+ 			if (rule.filter_settings.inMEM1 == GraphicPack2::TextureRule::FILTER_SETTINGS::MEM1_FILTER::INSIDE && !mmuRange_MEM1.containsAddress(this->physAddress))
+ 				continue;
++			if (h264Plane)
++			{
++				h264RulePack = gp->GetName();   // 0271: kept off the movie plane (said in the log)
++				continue;
++			}
+ 
+ 			this->overwriteInfo.width = width;
+ 			this->overwriteInfo.height = height;
+@@ -1318,6 +1329,8 @@ LatteTexture::LatteTexture(Latte::E_DIM dim, MPTR physAddress, MPTR physMipAddre
+ 			}
+ 		}
+ 	}
++	if (h264Plane)
++		H264::OutputPlanes_LogTexture(physAddress, h264Buffer, (uint32)format, width, height, pitch, (uint32)tileMode, h264RulePack);
+ 	// determine if this texture should ever be mirrored to CPU RAM
+ 	bool readbackLinear = this->tileMode == Latte::E_HWTILEMODE::TM_LINEAR_ALIGNED;
+ 	// small tiled render targets may be read by the CPU
+diff --git a/src/Cafe/OS/libs/h264_avc/H264Dec.cpp b/src/Cafe/OS/libs/h264_avc/H264Dec.cpp
+index 9d238b1..2b92060 100644
+--- a/src/Cafe/OS/libs/h264_avc/H264Dec.cpp
++++ b/src/Cafe/OS/libs/h264_avc/H264Dec.cpp
+@@ -2,6 +2,7 @@
+ #include "Cafe/HW/Espresso/PPCCallback.h"
+ #include "Cafe/OS/libs/h264_avc/parser/H264Parser.h"
+ #include "Cafe/OS/libs/h264_avc/H264DecInternal.h"
++#include "Cafe/OS/libs/h264_avc/H264OutputPlanes.h"
+ #include "util/highresolutiontimer/HighResolutionTimer.h"
+ #include "Cafe/CafeSystem.h"
+ 
+@@ -408,6 +409,7 @@ namespace H264
+ 	{
+ 		H264Context* ctx = (H264Context*)workMemory;
+ 		uint32 sessionHandle;
++		OutputPlanes_Reset();   // patch 0271: a new movie
+ 		_CreateDecoderSession(sessionHandle);
+ 		ctx->sessionHandle = sessionHandle;
+ 		return 0;
+diff --git a/src/Cafe/OS/libs/h264_avc/H264DecBackendAVC.cpp b/src/Cafe/OS/libs/h264_avc/H264DecBackendAVC.cpp
+index 821fe8a..98cd804 100644
+--- a/src/Cafe/OS/libs/h264_avc/H264DecBackendAVC.cpp
++++ b/src/Cafe/OS/libs/h264_avc/H264DecBackendAVC.cpp
+@@ -1,4 +1,5 @@
+ #include "H264DecInternal.h"
++#include "H264OutputPlanes.h"
+ #include "util/highresolutiontimer/HighResolutionTimer.h"
+ 
+ extern "C"
+@@ -337,6 +338,10 @@ namespace H264
+ 				uvIn += inputStride;
+ 				uvOut += outputStride;
+ 			}
++			// patch 0271: the frame buffer noted (the texture cache keeps graphic packs' overwrites off it) and its layout / colour logged
++			const uint32 outAddr = memory_getVirtualOffsetFromPointer(bufOut);
++			OutputPlanes_Note(outAddr, (uint32)(outputStride * imageHeight + outputStride * (imageHeight / 2)));
++			OutputPlanes_LogFrame(outAddr, bufOut, bufOut + outputStride * imageHeight, imageWidth, imageHeight, (uint32)outputStride);
+ 		}
+ 	  private:
+ 		void SetDecoderCoreCount(uint32 coreCount)
+diff --git a/src/Cafe/OS/libs/h264_avc/H264OutputPlanes.cpp b/src/Cafe/OS/libs/h264_avc/H264OutputPlanes.cpp
+new file mode 100644
+index 0000000..9be4501
+--- /dev/null
++++ b/src/Cafe/OS/libs/h264_avc/H264OutputPlanes.cpp
+@@ -0,0 +1,114 @@
++// patch 0271 (the Smash4ModdingTests repo's cemu/patches): the H264 decoder's frame buffers, kept for the texture cache (H264OutputPlanes.h)
++#include "Cafe/OS/libs/h264_avc/H264OutputPlanes.h"
++#include "Cemu/Logging/CemuLogging.h"
++
++namespace H264
++{
++	namespace
++	{
++		std::mutex s_planesMtx;
++		std::vector<std::pair<uint32, uint32>> s_planes;   // (start, size), the newest last
++		std::vector<std::pair<uint32, uint32>> s_planesTexLogged;   // (address, format) logged
++		uint32 s_planesFrameLines = 0, s_planesFrames = 0;
++		uint32 s_planesLastW = 0, s_planesLastH = 0, s_planesLastPitch = 0;
++		constexpr size_t PLANES_MAX = 64;
++		constexpr uint32 PLANES_FRAME_LINES = 40, PLANES_TEX_LINES = 24;
++	}
++
++	void OutputPlanes_Note(uint32 addr, uint32 size)
++	{
++		if (!addr || !size)
++			return;
++		std::unique_lock _l(s_planesMtx);
++		for (auto& p : s_planes)
++		{
++			if (p.first == addr)
++			{
++				p.second = (std::max)(p.second, size);
++				return;
++			}
++		}
++		if (s_planes.size() >= PLANES_MAX)
++			s_planes.erase(s_planes.begin());
++		s_planes.emplace_back(addr, size);
++	}
++
++	bool OutputPlanes_Contains(uint32 addr, uint32* bufferStart)
++	{
++		std::unique_lock _l(s_planesMtx);
++		for (auto it = s_planes.rbegin(); it != s_planes.rend(); ++it)
++		{
++			if (addr >= it->first && addr - it->first < it->second)
++			{
++				if (bufferStart)
++					*bufferStart = it->first;
++				return true;
++			}
++		}
++		return false;
++	}
++
++	void OutputPlanes_LogTexture(uint32 addr, uint32 bufferStart, uint32 format, uint32 width, uint32 height, uint32 pitch, uint32 tileMode,
++		const std::string& rulePack)
++	{
++		{
++			std::unique_lock _l(s_planesMtx);
++			const std::pair<uint32, uint32> key(addr, format);
++			if (std::find(s_planesTexLogged.begin(), s_planesTexLogged.end(), key) != s_planesTexLogged.end() || s_planesTexLogged.size() >= PLANES_TEX_LINES)
++				return;
++			s_planesTexLogged.push_back(key);
++		}
++		cemuLog_log(LogType::Force, "H264 (0271): a texture over the decoder's frame buffer 0x{:08x} (+0x{:x}: the {} plane): format 0x{:03x} {}x{} "
++			"pitch {} tile mode {}; {}", bufferStart, addr - bufferStart, addr == bufferStart ? "Y" : "UV", format, width, height, pitch, tileMode,
++			rulePack.empty() ? std::string("no graphic pack rule matches it") : fmt::format("graphic pack \"{}\": its TextureRedefine matched it "
++			"and was kept off (an overwritten texture is cleared instead of read: the movie would lose that plane)", rulePack));
++	}
++
++	void OutputPlanes_LogFrame(uint32 addr, const uint8* y, const uint8* uv, uint32 width, uint32 height, uint32 pitch)
++	{
++		bool layoutChanged, due;
++		uint32 frame;
++		{
++			std::unique_lock _l(s_planesMtx);
++			frame = ++s_planesFrames;
++			layoutChanged = width != s_planesLastW || height != s_planesLastH || pitch != s_planesLastPitch;
++			if (layoutChanged)
++				s_planesLastW = width, s_planesLastH = height, s_planesLastPitch = pitch, s_planesFrames = frame = 1;
++			due = layoutChanged || frame == 30 || frame % 600 == 0;
++			if (!due || s_planesFrameLines >= PLANES_FRAME_LINES)
++				return;
++			++s_planesFrameLines;
++		}
++		// the colour: how far U and V are from grey (128) on average, sampled over the plane
++		uint64 yS = 0, uS = 0, vS = 0, n = 0, yN = 0;
++		for (uint32 row = 0; row < height / 2; row += 3)
++		{
++			const uint8* r = uv + (size_t)row * pitch;
++			for (uint32 x = 0; x + 1 < width; x += 14)
++			{
++				uS += (uint64)std::abs((int)r[x] - 128);
++				vS += (uint64)std::abs((int)r[x + 1] - 128);
++				++n;
++			}
++		}
++		for (uint32 row = 0; row < height; row += 6)
++		{
++			const uint8* r = y + (size_t)row * pitch;
++			for (uint32 x = 0; x < width; x += 7)
++				yS += r[x], ++yN;
++		}
++		const double u = n ? (double)uS / n : 0.0, v = n ? (double)vS / n : 0.0, l = yN ? (double)yS / yN : 0.0;
++		cemuLog_log(LogType::Force, "H264 (0271): frame {} to 0x{:08x}: {}x{} (bytes per row {}), UV plane at +0x{:x}; luma mean {:.1f}, chroma "
++			"distance from grey U {:.1f} V {:.1f}: {}", frame, addr, width, height, pitch, (size_t)pitch * height, l, u, v, u + v >= 2.0 ?
++			"the decoder's frame is in colour" : l < 20.0 ? "a dark frame" : "the decoder's frame has (almost) no colour");
++	}
++
++	void OutputPlanes_Reset()
++	{
++		std::unique_lock _l(s_planesMtx);
++		s_planes.clear();
++		s_planesTexLogged.clear();
++		s_planesFrameLines = s_planesFrames = 0;
++		s_planesLastW = s_planesLastH = s_planesLastPitch = 0;
++	}
++}
+diff --git a/src/Cafe/OS/libs/h264_avc/H264OutputPlanes.h b/src/Cafe/OS/libs/h264_avc/H264OutputPlanes.h
+new file mode 100644
+index 0000000..1ab95d3
+--- /dev/null
++++ b/src/Cafe/OS/libs/h264_avc/H264OutputPlanes.h
+@@ -0,0 +1,22 @@
++#pragma once
++// patch 0271 (the Smash4ModdingTests repo's cemu/patches): the guest memory the H264 decoder writes its frames to (the game's NV12
++// frame buffers: the Y plane, then the UV plane). The GPU's texture cache keeps graphic packs' TextureRedefine rules off textures
++// made over these planes: a TextureRedefine (a resolution or format overwrite) makes Cemu clear the texture instead of reading the
++// CPU's data, which drops a movie plane's picture (a movie whose chroma plane a pack's rule matches plays in black and white). The
++// decoder also logs each stream's frame layout and whether its frames carry colour (log.txt, "H264 (0271)").
++
++namespace H264
++{
++	// the decoder wrote (or will write) a frame to [addr, addr + size)
++	void OutputPlanes_Note(uint32 addr, uint32 size);
++	// addr lies in a frame buffer the decoder wrote to this session; the buffer's start in *bufferStart
++	bool OutputPlanes_Contains(uint32 addr, uint32* bufferStart = nullptr);
++	// the texture cache's note: a texture at addr over a decoder frame buffer was made; rulePack: the graphic pack whose
++	// TextureRedefine would have matched it (empty: none)
++	void OutputPlanes_LogTexture(uint32 addr, uint32 bufferStart, uint32 format, uint32 width, uint32 height, uint32 pitch, uint32 tileMode,
++		const std::string& rulePack);
++	// the layout and colour of the pure-CPU planes just written (Y: width x height at pitch, then UV), for the log
++	void OutputPlanes_LogFrame(uint32 addr, const uint8* y, const uint8* uv, uint32 width, uint32 height, uint32 pitch);
++	// cleared when a decoder session opens (a new movie: its buffers noted afresh, its log lines counted afresh)
++	void OutputPlanes_Reset();
++}

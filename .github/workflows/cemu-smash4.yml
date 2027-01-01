@@ -287,6 +287,22 @@ jobs:
               for s in (b"0270 (the pass profile): ", b"0270: BattleApp's phase check"):
                   assert s in b, s.decode() + " isn't in Cemu_release.exe"
               print("Cemu_release.exe: the pass profile (0270) is in")
+          # 0271: the H264 decoder's frame buffers kept from graphic pack overwrites (the movie's planes), the movie's layout / colour logged
+          if int(last) >= 271:
+              for s in (b"H264 (0271): frame {} to 0x{:08x}: {}x{} (bytes per row {})",
+                        b"H264 (0271): a texture over the decoder's frame buffer 0x{:08x}",
+                        b"its TextureRedefine matched it and was kept off"):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              print("Cemu_release.exe: the movie planes kept from graphic pack overwrites (0271) are in")
+          # 0272: hot reload at the training reset only (fighter_param*.bin at every reset, no "next match")
+          if int(last) >= 272:
+              for s in (b"0272: params: FighterParamManager 0x{:08x} read fighter_param*.bin again at the training reset",
+                        b"in use: loads when the training starts again",
+                        b"is no longer read: fighter_param*.bin are read again at the training reset",
+                        b"fighter_param*.bin: at every training reset (0272)"):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              assert b"(CEMU_SMASH4_HOTRELOAD_PARAMS); a file the game has loaded" not in b, "0244's PARAMS install line is still in Cemu_release.exe"
+              print("Cemu_release.exe: hot reload at the training reset only (0272) is in")
           PY
 
       - name: Package

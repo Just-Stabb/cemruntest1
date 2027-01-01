@@ -219,6 +219,9 @@
 // 0263: every hot-reloaded file set aside for netplay (TestHotReload0263: the user's held packed fighter_param_vl_toonlink.bin refused as in
 // 0262 with CEMU_SMASH4_HOTRELOAD_NETREVERT=off, then put back in place with a parameter file read at the start, the modpack's bytes in the
 // game's copies and served at the nodes' lengths; only a kind the game may keep named; the folder's bytes back after the room).
+// 0272: the training reset is where every reload is asked for (TestHotReload0272: CEMU_SMASH4_HOTRELOAD_PARAMS no longer read; the
+// manager re-reads at a reset when one fighter_param*.bin took, a locked one tried again then named for a restart; a held model said in use
+// until the training starts again and brought at the set-up; no "next match" on screen or in the log).
 // 0264: a Smash Run room's stage select (TestSmashRunRoom0264: 0195 E under Host's Pick, Loser's Pick and Player Random, host and guest:
 // the game's call on every PC, no notice, while the cave's words say a Smash Run room; not Smash Run, no Cemu mark, out of the room and
 // CEMU_SMASH4_SR_ROOM_STAGE=chooser as 0263; the summary line).
@@ -41754,6 +41757,171 @@ static void TestAutoRestart0260()
 	std::printf("0260 the automatic restart without a wait: ok\n");
 }
 
+#ifdef SMASH4_HOTRELOAD_0272
+// 0272: the training reset is where every reload is asked for (the user: "I'd like "next match" gone as a whole and to just use training
+// mode reset"). CEMU_SMASH4_HOTRELOAD_PARAMS=match no longer read (said in the log); at a reset every fighter_param*.bin waiting is read:
+// one whose node took (not loaded: its sizes) makes FighterParamManager re-read (0x02EA5BC0 called once, with the manager) even though
+// another couldn't (its node locked), which is tried again at the next resets and after 3 named for a restart; a model the match holds
+// is said as in use until the training starts again, and a battle's set-up (the training's next start) brings its node to the new file.
+// No screen line or log line says "next match"
+static void TestHotReload0272()
+{
+	const uint32 rbMode0 = s_rbMode;
+	const bool session0 = s_rbSession, det0 = s_session, atRoom0 = s_npAtRoom.load();
+	const char* envs[] = { "CEMU_SMASH4_NET", "CEMU_SMASH4_RB", "CEMU_SMASH4_HOTRELOAD", "CEMU_SMASH4_HOTRELOAD_PARAMS",
+		"CEMU_SMASH4_HOTRELOAD_DROP", "CEMU_SMASH4_NET_FRIENDS_ROLE" };
+	std::map<std::string, std::string> envWas;
+	for (const char* e : envs)
+	{
+		if (const char* v = getenv(e))
+			envWas[e] = v;
+		unsetenv(e);
+	}
+	s_rbMode = RB_OFF;
+	s_rbSession = s_session = false;
+	s_rmmMark.store(false);
+	s_npAtRoom = false;
+	{
+		std::unique_lock _l(s_npRoomMu);
+		s_npInRoom = false;
+	}
+	{
+		std::unique_lock _l(s_fp7Mu);
+		s_fp7MyState = 0;
+	}
+	for (const RbF2Word& w : s_hrWords)
+		memory_writeU32(w.a, w.w);
+	for (const RbF2Word& w : s_hrP2Words)
+		memory_writeU32(w.a, w.w);
+	memory_writeU32(HR::A::CALL_LOCK, 0x48000001 | ((0x04B80698 - HR::A::CALL_LOCK) & 0x03FFFFFC));
+	memory_writeU32(HR::A::CALL_UNLOCK, 0x48000001 | ((0x04B80A68 - HR::A::CALL_UNLOCK) & 0x03FFFFFC));
+	setenv("CEMU_SMASH4_HOTRELOAD_PARAMS", "match", 1);
+	setenv("CEMU_SMASH4_HOTRELOAD_DROP", "off", 1);
+	const fs::path hrLog = ActiveSettings::GetUserDataPath("smash4_hotreload.log");
+	auto hrText = [&] {
+		{
+			std::unique_lock _l(LogMutex());
+			s_hrLog.flush();
+		}
+		std::ifstream f(hrLog);
+		return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+	};
+	g_notes.clear();
+	HrInstall();
+	CHECK(s_hrPlaced && s_hrMode == HR_ON && s_hrP2On);
+	std::string t = hrText();
+	CHECK(t.find("0272: CEMU_SMASH4_HOTRELOAD_PARAMS=match (") != std::string::npos &&
+		t.find("is no longer read: fighter_param*.bin are read again at the training reset") != std::string::npos);
+	CHECK(t.find("fighter_param*.bin: at every training reset (0272)") != std::string::npos &&
+		t.find("(CEMU_SMASH4_HOTRELOAD_PARAMS);") == std::string::npos);
+	// the game's resources: two fighter_param*.bin (one not loaded, one locked) and a model the match holds (loaded)
+	HrTree0254 tr;
+	for (const char* f : { "data/param/", "data/param/fighter/", "data/fighter/", "data/fighter/kirby/", "data/fighter/kirby/model/",
+		"data/fighter/kirby/model/body/", "data/fighter/kirby/model/body/c00/" })
+		tr.Folder(f);
+	const std::string FP = "data/param/fighter/fighter_param.bin", FC = "data/param/fighter/fighter_param_common.bin",
+		MD = "data/fighter/kirby/model/body/c00/model.nud";
+	const uint32 nFP = tr.File(FP, 1, 32, 0x100), nFC = tr.File(FC, 1, 32, 0x100), nMD = tr.File(MD, 2, 64, 0x108);
+	memory_writeU16(nFC + 0x1E, 1);                   // locked (a read under way)
+	memory_writeU32(nMD + 0x14, 0x30420000);          // loaded: its block
+	constexpr uint32 MGR = 0x30600000;
+	memory_writeU32(HR::A::PARAM_MGR, MGR);
+	memory_writeU8(RB_NG_MODE_AT, HR_MODE_TRAINING);
+	auto item = [](const std::string& p, HR::Kind k, HR::When w, uint32 size) {
+		HR::Item it;
+		it.path = p, it.kind = k, it.when = w;
+		it.now.cmp = it.now.dec = size;
+		it.live = it.now;
+		it.data.assign(size, 0x5A);
+		return it;
+	};
+	{
+		std::unique_lock _l(s_hrMu);
+		s_hrPlan = HR::Plan();
+		s_hrPlan.items.push_back(item(FP, HR::Kind::FighterParam, HR::When::Reset, 48));
+		s_hrPlan.items.push_back(item(FC, HR::Kind::FighterParam, HR::When::Reset, 48));
+		s_hrPlan.items.push_back(item(MD, HR::Kind::Model, HR::When::NextLoad, 80));
+		s_hrPlanReady = true;
+		s_hrNodeWork.clear();
+		s_hrDeferred.clear();
+	}
+	PPCInterpreter_t cpu{};
+	cpu.gpr[1] = 0x10F00100;
+	s_testCurCpu = &cpu;
+	auto rebinds = [] {
+		std::lock_guard _l(g_cbMx);
+		return (uint32)std::count_if(g_cbCalls.begin(), g_cbCalls.end(), [](const std::pair<uint32, uint32>& c) {
+			return c.first == HR::A::PARAM_REBIND && c.second == MGR; });
+	};
+	auto noteHas = [](const std::string& s) {
+		return std::any_of(g_notes.begin(), g_notes.end(), [&](const std::string& n) { return n.find(s) != std::string::npos; });
+	};
+	g_cbCalls.clear();
+	g_cbRecord = true;
+	// the first reset: fighter_param.bin's node sized and the manager re-reads although fighter_param_common.bin's node is locked
+	HrSafePoint(true);
+	CHECK(rebinds() == 1);
+	CHECK(memory_readU32(nFP + 0x24) == 48 && memory_readU32(nFC + 0x24) == 32 && memory_readU32(nMD + 0x24) == 64);
+	CHECK(noteHas("reloaded 1: fighter/fighter_param.bin; in use: loads when the training starts again 1: c00/model.nud; tried again at the "
+		"next reset 1: fighter/fighter_param_common.bin"));
+	t = hrText();
+	CHECK(t.find("0272: params: FighterParamManager 0x30600000 read fighter_param*.bin again at the training reset (1 file(s) new") !=
+		std::string::npos);
+	CHECK(t.find("0272: params: data/param/fighter/fighter_param_common.bin: not read at this training reset (") != std::string::npos &&
+		t.find("tried again at the next one") != std::string::npos);
+	{
+		std::unique_lock _l(s_hrMu);
+		CHECK(!s_hrNodeWork.count(FP) && s_hrNodeWork.count(FC) && s_hrNodeWork.count(MD));
+	}
+	// the second and third resets: the locked one tried again (no re-read: nothing new took), then named for a restart
+	g_notes.clear();
+	HrSafePoint(true);
+	CHECK(rebinds() == 1 && memory_readU32(nFC + 0x24) == 32 && noteHas("in use: loads when the training starts again 1: c00/model.nud"));
+	HrSafePoint(true);
+	CHECK(rebinds() == 1 && noteHas("needs a restart 1: fighter/fighter_param_common.bin"));
+	CHECK(hrText().find("0272: params: data/param/fighter/fighter_param_common.bin: not read at 3 training reset(s) (") != std::string::npos);
+	{
+		std::unique_lock _l(s_hrMu);
+		CHECK(!s_hrNodeWork.count(FC) && s_hrNodeWork.count(MD));
+	}
+	// the training started again (a battle's set-up: the match's files let go of): the model's node brought to the new file
+	memory_writeU16(nMD + 0x10, 0x100);
+	memory_writeU32(nMD + 0x14, 0);
+	g_notes.clear();
+	HrSafePoint(false);
+	CHECK(memory_readU32(nMD + 0x24) == 80 && noteHas("loaded 1: c00/model.nud"));
+	{
+		std::unique_lock _l(s_hrMu);
+		CHECK(s_hrNodeWork.empty());
+	}
+	// nothing says "next match"
+	t = hrText();
+	CHECK(t.find("next match") == std::string::npos && !noteHas("next match") && !noteHas("for this match"));
+	g_cbRecord = false;
+	g_cbCalls.clear();
+	s_testCurCpu = nullptr;
+	HrStop();
+	memory_writeU32(HR_RESET, HR_RESET_WORD);
+	memory_writeU32(HR_SETUP, HR_SETUP_WORD);
+	memory_writeU32(HR::A::PARAM_MGR, 0);
+	memory_writeU8(RB_NG_MODE_AT, 0);
+	s_hrPlaced = false;
+	for (const char* e : envs)
+		unsetenv(e);
+	for (auto& [k, v] : envWas)
+		setenv(k.c_str(), v.c_str(), 1);
+	s_rbMode = rbMode0;
+	s_rbSession = session0;
+	s_session = det0;
+	s_npAtRoom = atRoom0;
+	g_notes.clear();
+	printf("0272: the training reset is where every reload is asked for: CEMU_SMASH4_HOTRELOAD_PARAMS no longer read; fighter_param*.bin "
+		"re-read by the manager at a reset when one took, another (locked) tried at each reset and after 3 named for a restart; a model the "
+		"match holds said in use until the training starts again, its node brought at the set-up; no \"next match\"\n");
+}
+#endif
+
+
 static void TestHotReload0246()
 {
 	const auto cfg0 = s_netCfg;
@@ -45009,6 +45177,9 @@ int main()
 #endif
 #ifdef SMASH4_HOTRELOAD_0263
 	TestHotReload0263();                                 // 0263: every hot-reloaded file set aside for netplay
+#endif
+#ifdef SMASH4_HOTRELOAD_0272
+	TestHotReload0272();                                 // 0272: the training reset is where every reload is asked for (no "next match")
 #endif
 	TestBootOnline0250();                                // 0250: the boot to the Online menu after an update's restart, the rejoin
 	TestAutoRestart0260();                               // 0260: the automatic restart as soon as no match runs

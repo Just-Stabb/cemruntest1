@@ -17,6 +17,12 @@
 #include <zlib.h>
 
 namespace HR = Smash4HotReload;
+// 0272: no When::NextMatch (a file the running match holds is NextLoad); older trees' tests as they were
+#ifdef SMASH4_HOTRELOAD_0272
+#define HR_HELD HR::When::NextLoad
+#else
+#define HR_HELD HR::When::NextMatch
+#endif
 namespace fs = std::filesystem;
 
 static int s_fail = 0, s_ok = 0;
@@ -255,10 +261,20 @@ static void TestPlan()
 			w[it.path] = it.when;
 		CHECK(w["data/fighter/kirby/script/animcmd/body/game.bin"] == HR::When::Reset);
 		CHECK(w["data/param/fighter/fighter_param.bin"] == HR::When::Reset);
-		CHECK(w["data/fighter/kirby/script/msc/kirby.mscsb"] == HR::When::NextMatch);
-		CHECK(w["data/effect/ef_kirby.eff"] == HR::When::NextMatch);
+		CHECK(w["data/fighter/kirby/script/msc/kirby.mscsb"] == HR_HELD);
+		CHECK(w["data/effect/ef_kirby.eff"] == HR_HELD);
 		CHECK(p.Count(HR::When::Reset) == 2);
 		CHECK(p.Line().find("2 at the next training reset") != std::string::npos);
+#ifdef SMASH4_HOTRELOAD_0272
+		// 0272: no "next match" anywhere in the plan: the held files' reason says they're in use and load when the training starts again
+		CHECK(p.Line() == "4 file(s) changed, 2 at the next training reset, 2 when the game next loads them");
+		for (const auto& it : p.items)
+			CHECK(it.why.find("next match") == std::string::npos && std::string(HR::WhenName(it.when)) != "next match");
+		for (const auto& it : p.items)
+			if (it.kind == HR::Kind::Msc || it.kind == HR::Kind::Effect)
+				CHECK(it.why.find("in use by the running match, so a reset can't swap it") != std::string::npos &&
+					it.why.find("start the training again") != std::string::npos);
+#endif
 	}
 	// a longer file with the table updated: a size change, at the reset
 	{
@@ -1019,7 +1035,7 @@ static void TestDropPlan(const fs::path& out)
 		ig->redirectHost == dm[gp].disk.host && ig->vpath == gp && ig->nodeSet == HR::NODE_PATCH && !ig->inPack);
 	const HR::Item* ia = item(an);
 	CHECK(ia && ia->inPack && ia->package == "data/fighter/mario/" && ia->data.size() == 0x200 && ia->data[0x7F] == 9 && ia->data[0x80] == 0 &&
-		ia->when == HR::When::NextMatch && ia->nodeSet == (HR::NODE_OVERRIDE | HR::NODE_PATCH));
+		ia->when == HR_HELD && ia->nodeSet == (HR::NODE_OVERRIDE | HR::NODE_PATCH));
 	const HR::Item* in = item(nn);
 	CHECK(in && in->isNew && in->when == HR::When::NextLoad);
 	const HR::Item* id = item(dn);
@@ -1053,7 +1069,7 @@ static void TestDropPlan(const fs::path& out)
 	const HR::Item* ra = nullptr;
 	for (const HR::Item& i : p4.items)
 		(i.path == gp ? rg : ra) = &i;
-	CHECK(rg && rg->redirectRemove && rg->noData && rg->now.cmp == 64 && rg->nodeClear == (HR::NODE_PATCH | HR::NODE_OVERRIDE) && rg->when == HR::When::NextMatch);
+	CHECK(rg && rg->redirectRemove && rg->noData && rg->now.cmp == 64 && rg->nodeClear == (HR::NODE_PATCH | HR::NODE_OVERRIDE) && rg->when == HR_HELD);
 	CHECK(ra && ra->redirectRemove && ra->noData && ra->inPack && ra->now.cmp == 0x200 && ra->now.off == 0x100 && !(ra->now.flags & HR::RF_OVERRIDE));
 	// a refused file: reported when it changed, not at every batch
 	std::map<std::string, HR::DropEntry> dm5;
@@ -1579,17 +1595,17 @@ static void TestParams0261()
 	HR::Plan plan;
 	plan.items.push_back(ItemFor("data/param/item/item_common_param.bin", now));
 	plan.items.push_back(ItemFor("data/param/fighter/fighter_param.bin", now));
-	plan.items.back().when = HR::When::NextMatch;
+	plan.items.back().when = HR_HELD;
 	plan.items.push_back(ItemFor("data/param/ui/ui_button_sequence.bin", now));
 	plan.items.back().when = HR::When::Restart;
 	plan.items.push_back(ItemFor("data/fighter/kirby/model/body/c00/model.nud", now));
-	plan.items.back().when = HR::When::NextMatch;
+	plan.items.back().when = HR_HELD;
 	plan.items.push_back(ItemFor("data/param/item/item_gen_param.bin", HR::Bytes()));
 	HR::ParamsAtSafePoints(plan);
 	CHECK(plan.items[0].when == HR::When::Reset && plan.items[0].why.find("0261") != std::string::npos);
 	CHECK(plan.items[1].when == HR::When::Reset);
 	CHECK(plan.items[2].when == HR::When::Restart);
-	CHECK(plan.items[3].when == HR::When::NextMatch);
+	CHECK(plan.items[3].when == HR_HELD);
 	CHECK(plan.items[4].when == HR::When::NextLoad);  // (no bytes)
 }
 #endif

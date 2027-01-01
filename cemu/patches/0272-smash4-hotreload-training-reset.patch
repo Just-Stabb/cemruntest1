@@ -1,0 +1,503 @@
+diff --git a/src/Cafe/Smash4/Smash4HotReload.cpp b/src/Cafe/Smash4/Smash4HotReload.cpp
+index 4c110ea..22f2fd4 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.cpp
++++ b/src/Cafe/Smash4/Smash4HotReload.cpp
+@@ -289,7 +289,6 @@ namespace Smash4HotReload
+ 		switch (w)
+ 		{
+ 		case When::Reset: return "reset";
+-		case When::NextMatch: return "next match";
+ 		case When::NextLoad: return "next load";
+ 		case When::Restart: return "restart";
+ 		default: return "refused";
+@@ -444,11 +443,11 @@ namespace Smash4HotReload
+ 		if (fatal)
+ 			return "nothing loaded: " + fatalWhy;
+ 		std::string t = std::to_string(items.size()) + " file(s) changed";
+-		const size_t r = Count(When::Reset), m = Count(When::NextMatch) + Count(When::NextLoad), s = Count(When::Restart);
++		const size_t r = Count(When::Reset), m = Count(When::NextLoad), s = Count(When::Restart);
+ 		if (r)
+ 			t += ", " + std::to_string(r) + " at the next training reset";
+ 		if (m)
+-			t += ", " + std::to_string(m) + " at the next match";
++			t += ", " + std::to_string(m) + " when the game next loads them";   // 0272: no "next match"
+ 		if (s)
+ 			t += ", " + std::to_string(s) + " need a restart";
+ 		if (!refused.empty())
+@@ -546,14 +545,10 @@ namespace Smash4HotReload
+ 				it.when = When::NextLoad;
+ 			else if (it.kind == Kind::Acmd && !it.data.empty())
+ 				it.when = When::Reset;
+-			else if (it.kind == Kind::FighterParam && !it.data.empty() && !it.inPack)
+-				it.when = When::Reset;
+-			else if (it.kind == Kind::Msc || it.kind == Kind::Vl || it.kind == Kind::Motion || it.kind == Kind::Model ||
+-				it.kind == Kind::Effect || it.kind == Kind::Sound || it.kind == Kind::Stage || it.kind == Kind::Acmd ||
+-				it.kind == Kind::FighterParam)
+-				it.when = When::NextMatch;
++			else if (it.kind == Kind::FighterParam && !it.data.empty())
++				it.when = When::Reset;                // 0272: a packed one too (0261's bytes over the game's copy, then FighterParamManager)
+ 			else
+-				it.when = When::NextLoad;
++				it.when = When::NextLoad;             // 0272: (was NextMatch for the fighters' and the stage's files) the game loads it fresh
+ 			return true;
+ 		}
+ 	}
+@@ -696,7 +691,8 @@ namespace Smash4HotReload
+ 			else if (it.kind == Kind::Acmd)
+ 			{
+ 				it.when = When::Reset;
+-				it.why = "swapped at the training reset (the fighters' and weapons' script sets), and loaded fresh at the next match";
++				it.why = "swapped at the training reset (the fighters' and weapons' script sets; a fighter or weapon not in the match loads it "
++					"when it's next loaded)";
+ 			}
+ 			else if (it.kind == Kind::FighterParam)
+ 			{
+@@ -706,9 +702,10 @@ namespace Smash4HotReload
+ 			else if (it.kind == Kind::Msc || it.kind == Kind::Vl || it.kind == Kind::Motion || it.kind == Kind::Model ||
+ 				it.kind == Kind::Effect || it.kind == Kind::Sound || it.kind == Kind::Stage)
+ 			{
+-				it.when = When::NextMatch;
+-				it.why = std::string(KindName(it.kind)) + ": loaded fresh at the next match (a file the game keeps loaded the whole session "
+-					"needs a restart: the log says which)";
++				it.when = When::NextLoad;             // 0272: (was NextMatch)
++				it.why = std::string(KindName(it.kind)) + ": in use by the running match, so a reset can't swap it: the game loads the new "
++					"file the next time it loads it (start the training again; a file the game keeps loaded the whole session needs a restart: "
++					"the log says which)";
+ 			}
+ 			else
+ 			{
+@@ -1348,7 +1345,8 @@ namespace Smash4HotReload
+ 				if (scratch)
+ 					g.Call(A::DEL, { scratch });
+ 				r.failed++;
+-				r.lines.push_back(path + ": no memory for its " + std::to_string(size) + " bytes: left as it is (loaded at the next match)");
++				r.lines.push_back(path + ": no memory for its " + std::to_string(size) + " bytes: left as it is (loaded the next time the game "
++					"loads it)");
+ 				continue;
+ 			}
+ 			g.Write(buf, it.data.data(), size);
+@@ -2786,10 +2784,10 @@ namespace Smash4HotReload
+ 			if (IsParamFile(it.path))
+ 			{
+ 				it.when = When::Reset;
+-				it.why = "read again by the game's own parse at the next training reset or match's set-up (0261), when only its values "
++				it.why = "read again by the game's own parse at the next training reset (0261), when only its values "
+ 					"changed (the same groups, entries and texts)";
+ 			}
+-			else if (it.kind == Kind::FighterParam && it.when == When::NextMatch)
++			else if (it.kind == Kind::FighterParam && it.when == When::NextLoad)
+ 			{
+ 				it.when = When::Reset;
+ 				it.why = "read and parsed again at the training reset (FighterParamManager; 0261: a packed one's new values written over "
+diff --git a/src/Cafe/Smash4/Smash4HotReload.h b/src/Cafe/Smash4/Smash4HotReload.h
+index 0b75ddc..a407dbb 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.h
++++ b/src/Cafe/Smash4/Smash4HotReload.h
+@@ -1,7 +1,7 @@
+ #pragma once
+ // Patch 0243: hot reload of mod files for local testing (docs/hot-reload-research.md). Cemu-free (std and zlib): the resource table
+ // (the RF file Sm4shExplorer writes), what changed on disk against what the running game was told (the "live" table), the plan of what can
+-// be loaded at a training reset, at the next match, or only after a restart, the debounced watcher of the mod folders, and the guest-side
++// be loaded at a training reset, the next time the game loads it, or only after a restart (0272: no "next match"), the debounced watcher of the mod folders, and the guest-side
+ // steps (a resource node's data and sizes, the ACMD swap in the fighter and weapon holders, the game's own table refresh) over a Guest
+ // interface, so the tests can run them on fake memory. The probe's side (Smash4HotReload.inl, patch 0244) implements Guest on Cemu's
+ // memory and PPCCoreCallback and places the two hooks.
+@@ -22,6 +22,10 @@
+ // Patch 0263: netplay sets aside every hot-reloaded file (a parameter file the game holds or parsed put back in place, by the game's own
+ // parse, with the modpack's bytes); the tests check SMASH4_HOTRELOAD_0263.
+ #define SMASH4_HOTRELOAD_0263 1
++// Patch 0272: the training reset is where every reload is asked for: no "next match" (When::NextMatch gone: a file the running match holds
++// is NextLoad, said as in use until the training starts again), every fighter_param*.bin (a packed one too) read again at the reset; the
++// tests check SMASH4_HOTRELOAD_0272.
++#define SMASH4_HOTRELOAD_0272 1
+ #include <cstdint>
+ #include <filesystem>
+ #include <functional>
+@@ -69,7 +73,7 @@ namespace Smash4HotReload
+ 	enum class Kind { Acmd, FighterParam, Vl, Msc, Effect, Model, Motion, Sound, Stage, Ui, Table, Other };
+ 	Kind KindOf(const std::string& path);
+ 	const char* KindName(Kind k);
+-	enum class When { Reset, NextMatch, NextLoad, Restart, Refused };
++	enum class When { Reset, NextLoad, Restart, Refused };   // 0272: NextMatch gone (its files are NextLoad: the game loads them fresh)
+ 	const char* WhenName(When w);
+ 
+ 	// rf_diff.py's classification of two tables
+@@ -456,7 +460,7 @@ namespace Smash4HotReload
+ 	// (+0x20) or a refused callback -> the new bytes written over the node's copy and every object parsed again by the game's own calls; the
+ 	// node's sizes, flags and block untouched. parseObjects false: the bytes only (fighter_param*.bin: 0244 calls FighterParamManager)
+ 	ParamReload ReloadParamFile(Guest& g, uint32_t ctx, const std::string& path, const Bytes& now, bool parseObjects);
+-	// (the watcher's thread) a plan's parameter files timed for the next safe point (a training reset or a match's set-up) and said so
++	// (the watcher's thread) a plan's parameter files timed for the next training reset and said so
+ 	void ParamsAtSafePoints(Plan& plan);
+ 
+ 	// ---- patch 0263: netplay sets aside every hot-reloaded file (docs/hot-reload-research.md 13) ----
+diff --git a/src/Cafe/Smash4/Smash4HotReload.inl b/src/Cafe/Smash4/Smash4HotReload.inl
+index 9778da8..d33ae50 100644
+--- a/src/Cafe/Smash4/Smash4HotReload.inl
++++ b/src/Cafe/Smash4/Smash4HotReload.inl
+@@ -54,6 +54,17 @@
+ // file whose layout isn't the modpack's (a group's count, a text), a parameter file the game parsed and no longer has loaded, one with a
+ // step after its parse or a reader not read, a loaded file of the game's own archives (no modpack bytes on the PC), a file of another kind
+ // the game read this run. CEMU_SMASH4_HOTRELOAD_NETREVERT=off: as 0262.
++// patch 0272: (the user: "Allow next match Quick Reloads to be used from training mode reset if possible (ex. fighter_param.bin changes),
++// I'd like "next match" gone as a whole and to just use training mode reset") the training reset is the one place a reload is asked for:
++// every fighter_param*.bin is read again there, always (CEMU_SMASH4_HOTRELOAD_PARAMS and its "match" gone), a packed one or the hot
++// reload folder's too (0261's bytes over the game's copy), and FighterParamManager re-reads them for every file that took even when
++// another didn't (0244 waited for all of them and else said "next match" for every one); a file a reset can't read yet (its node
++// locked or being reloaded) is tried again at each reset, and after 3 named for a restart with the reason. Nothing is planned "for the
++// next match" any more: a file the running match holds (MSC, a model, motion, an effect, a sound, the stage) can't be swapped under
++// the fighters using it, so it is said as in use, loaded when the training starts again (the game loads it fresh then: 0244's set-up
++// step still brings its node to the new file), and a file not loaded now is brought to it at the reset (the game reads the new one the
++// next time it loads it). The screen after a reset: "reloaded N / ready for its next load N / in use: loads when the training starts
++// again N / needs a restart N". Netplay unchanged (the gate, the pause and 0263's revert as they were).
+ 
+ namespace HR = Smash4HotReload;
+ 
+@@ -108,7 +119,7 @@ static const RbF2Word s_hrP2Words[] = {
+ 
+ enum HrMode : uint32 { HR_OFF = 0, HR_ON = 1, HR_LOG = 2 };
+ static uint32 s_hrMode = HR_OFF;
+-static bool s_hrNewGame = true, s_hrParamsAtReset = true, s_hrReplaceLoaded = true;
++static bool s_hrNewGame = true, s_hrReplaceLoaded = true;     // (0272: no s_hrParamsAtReset: fighter params at every reset)
+ static bool s_hrP2On = true;                      // 0261: CEMU_SMASH4_HOTRELOAD_PARAMS2 (and its words as read)
+ static std::set<std::string> s_hrP2Applied;       // 0261 (s_hrMu): the game paths read again this run (held for netplay)
+ static uint32 s_hrPollMs = 500, s_hrSettleMs = 1500;
+@@ -834,7 +845,7 @@ static void HrBatch(HR::Watcher& w, const std::set<std::string>& changed, const
+ 	HrViewSetMod(modListing, s_hrRoots);             // 0254: 0147's hash: the modpack's files as they are now
+ 	HR::Plan plan = HR::MakePlan(s_hrLive, now.get(), modListing, s_hrChanged, HrReadFile, s_hrNewGame, dm.empty() ? nullptr : &dm);
+ 	if (s_hrP2On)
+-		HR::ParamsAtSafePoints(plan);                 // 0261: the parameter files at the next training reset or match's set-up
++		HR::ParamsAtSafePoints(plan);                 // 0261: the parameter files at the next training reset
+ 	w.Accept(listing);
+ 	plan.tableName = s_hrLiveName;
+ 	s_hrTableRaw = std::move(nowRaw);
+@@ -854,15 +865,15 @@ static void HrBatch(HR::Watcher& w, const std::set<std::string>& changed, const
+ 	std::string gate;
+ 	if (HrAllowedNow(gate))
+ 		HrOsd(plan.fatal ? "can't load the changes: " + plan.fatalWhy : plan.Line() + (s_hrMode == HR_LOG ? " (logged only)" :
+-			": reset the training (or start a match) to load them"), 8000);
++			": reset the training to load them"), 8000);
+ 	else
+ 	{
+ 		// 0246: said, not silent: the plan waits until it's over (each safe point checks again)
+-		HrLogF("0246: batch {}: not loaded now: {} (kept: the first training reset or match after it loads it)", s_hrPlanId + 1, gate);
++		HrLogF("0246: batch {}: not loaded now: {} (kept: the first training reset after it loads it)", s_hrPlanId + 1, gate);
+ 		if (s_hrWaitShown != gate)
+ 		{
+ 			s_hrWaitShown = gate;
+-			HrOsd(fmt::format("{} seen, not loaded while {} (after it: a training reset or a match loads them)", plan.Line(), gate), 9000);
++			HrOsd(fmt::format("{} seen, not loaded while {} (after it: a training reset loads them)", plan.Line(), gate), 9000);
+ 		}
+ 	}
+ 	s_hrPlan = std::move(plan);
+@@ -1273,7 +1284,7 @@ static void HrNodeWorkLocked(HrGuest& g, uint32 ctx, bool between, std::vector<s
+ 		const HR::NodeInfo before = HR::ReadNode(g, node);
+ 		if (node && !between && before.loaded())
+ 		{
+-			++it;                                     // a reset: a loaded copy may be in use: the next match's set-up
++			++it;                                     // a reset: a loaded copy may be in use (0272: said so; the training's next start loads it)
+ 			continue;
+ 		}
+ 		if (node && before.loaded() && !s_hrReplaceLoaded)
+@@ -1414,6 +1425,76 @@ static bool HrNewFilesLocked(HrGuest& g, uint32 ctx, const std::vector<const HR:
+ 	return true;
+ }
+ 
++// 0272 (s_hrMu, a training reset): every fighter_param*.bin waiting (the plan's, put in the node work by HrSafePoint, or one an earlier
++// reset couldn't read yet) read again here: its node refreshed (released after each read: not locked; a loaded one the game keeps: 0261's
++// new values over its copy), then FighterParamManager re-reads and re-binds every fighter_param*.bin (0x02EA5BC0, the set-up's own call)
++// when at least one took. One a reset can't read (its node locked, a reload pending, no node, a layout 0261 doesn't take) stays for the
++// next reset and, after 3, is named for a restart with the reason (a set-up reads the same node: it would do no better)
++static void HrFighterParamsAtResetLocked(HrGuest& g, uint32 ctx, std::vector<std::string>& reloaded, std::vector<std::string>& ready,
++	std::vector<std::string>& retry, std::vector<std::string>& restart)
++{
++	std::vector<HR::Item> items;
++	for (const auto& [p, it] : s_hrNodeWork)
++		if (it.kind == HR::Kind::FighterParam && !it.data.empty())
++			items.push_back(it);
++	if (items.empty())
++		return;
++	HrCtxLock lock(g, ctx);
++	std::vector<std::string> took;
++	for (const HR::Item& it : items)
++	{
++		const uint32 node = HR::FindNode(g, ctx, it.path);
++		std::string w;
++		HR::NodeResult r = node ? HR::RefreshNode(g, ctx, node, it, w) : HR::NodeResult::NoNode;
++		HrLogF("0244: params: {}: {}{}", it.path, HR::NodeResultName(r), w.empty() ? std::string() : " (" + w + ")");
++		std::string w2;
++		if (r == HR::NodeResult::Deferred && s_hrP2On && HrParams2Locked(g, ctx, it, "the training reset", false, w2) == HrP2::NextLoad)
++			r = HR::NodeResult::Same;                 // 0261: a packed one (param/ kept loaded): its new values over the game's copy
++		if (r == HR::NodeResult::Sized || r == HR::NodeResult::Replaced || r == HR::NodeResult::Same)
++		{
++			HrDropSwitchedLocked(it);
++			s_hrNodeWork.erase(it.path);
++			s_hrDeferred.erase(it.path);
++			HR::Plan one;
++			one.items.push_back(it);
++			HR::ApplyToLive(s_hrLive, one, { it.path });
++			took.push_back(it.path);
++			continue;
++		}
++		const std::string why = !w2.empty() ? w2 : !w.empty() ? w : std::string(HR::NodeResultName(r));
++		const uint32 n = ++s_hrDeferred[it.path];
++		if (n >= 3 || r == HR::NodeResult::NoNode || r == HR::NodeResult::Failed)
++		{
++			HrLogF("0272: params: {}: not read at {} training reset(s) ({}): needs a restart", it.path, n, why);
++			s_hrNodeWork.erase(it.path);
++			s_hrDeferred.erase(it.path);
++			restart.push_back(it.path);
++		}
++		else
++		{
++			HrLogF("0272: params: {}: not read at this training reset ({}): tried again at the next one", it.path, why);
++			retry.push_back(it.path);
++		}
++	}
++	if (took.empty())
++		return;
++	const uint32 mgr = RbFp4Mapped(HR::A::PARAM_MGR) ? memory_readU32(HR::A::PARAM_MGR) : 0;
++	if (mgr && RbFp4Mapped(mgr, 0x40B0))
++	{
++		const double t0 = (double)NowNs() / 1e6;
++		g.Call(HR::A::PARAM_REBIND, { mgr });
++		HrLogF("0272: params: FighterParamManager 0x{:08x} read fighter_param*.bin again at the training reset ({} file(s) new; {:.1f} ms); "
++			"a value a fighter copied when it was made keeps the old one until the fighter is made again (the training started again)", mgr,
++			took.size(), (double)NowNs() / 1e6 - t0);
++		reloaded.insert(reloaded.end(), took.begin(), took.end());
++	}
++	else
++	{
++		HrLogF("0272: params: no FighterParamManager (0x{:08x}): {} file(s) ready, read when the game next reads its params", mgr, took.size());
++		ready.insert(ready.end(), took.begin(), took.end());
++	}
++}
++
+ // a safe point (the game's thread, inside the hooked function's first word): reset true = the training reset, else a battle's set-up
+ static void HrSafePoint(bool reset)
+ {
+@@ -1439,7 +1520,7 @@ static void HrSafePoint(bool reset)
+ 		else
+ 			HrLogF("0244: {}: our ACMD buffers kept ({})", where, why);
+ 	}
+-	std::vector<std::string> reloaded, nextMatch, restart, refused;
++	std::vector<std::string> reloaded, ready, held, retry, restart, refused;   // 0272: no "next match"; ready / held / retry said apart
+ 	if (s_hrPlanReady)
+ 	{
+ 		HR::Plan plan = std::move(s_hrPlan);
+@@ -1463,7 +1544,7 @@ static void HrSafePoint(bool reset)
+ 		s_hrApplied++;
+ 		HrCtxLock lock(g, ctx);
+ 		std::map<std::string, const HR::Item*> acmd;
+-		std::vector<const HR::Item*> params, news, params2;
++		std::vector<const HR::Item*> news, params2;
+ 		for (const HR::Item& it : plan.items)
+ 		{
+ 			if (it.when == HR::When::Restart || it.when == HR::When::Refused)
+@@ -1485,9 +1566,8 @@ static void HrSafePoint(bool reset)
+ 			}
+ 			if (it.kind == HR::Kind::Acmd && reset)
+ 				acmd[it.path] = &it;
+-			if (it.kind == HR::Kind::FighterParam && reset && s_hrParamsAtReset)
+-				params.push_back(&it);
+-			s_hrNodeWork[it.path] = it;               // the node: now (not loaded, or a set-up) or at the next set-up
++			s_hrNodeWork[it.path] = it;               // the node: now (not loaded, or a set-up) or at the next set-up (0272: fighter_param*.bin
++			                                          // at the reset below)
+ 		}
+ 		refused = plan.refused;
+ 		if (!acmd.empty())
+@@ -1495,56 +1575,19 @@ static void HrSafePoint(bool reset)
+ 			const HR::SwapResult sr = HR::SwapAcmd(g, ctx, acmd, s_hrOurs);
+ 			for (const std::string& l : sr.lines)
+ 				HrLogF("0244: ACMD: {}", l);
+-			HrLogF("0244: ACMD at {}: {} file(s) swapped ({} set nodes), {} failed; {} not in this match's sets (the next match loads them)",
++			HrLogF("0244: ACMD at {}: {} file(s) swapped ({} set nodes), {} failed; {} not in the running fighters' sets (0272: their node "
++				"brought to the new file: loaded when their fighter or weapon next loads)",
+ 				where, sr.swapped, sr.setNodes, sr.failed, acmd.size() - sr.swapped - sr.failed);
+ 			for (const std::string& p : sr.paths)
+ 				reloaded.push_back(p);
+ 		}
+-		if (!params.empty())
+-		{
+-			// their nodes first (released after each read: not locked), then the manager reads them again
+-			bool all = true;
+-			for (const HR::Item* it : params)
+-			{
+-				const uint32 node = HR::FindNode(g, ctx, it->path);
+-				std::string w;
+-				HR::NodeResult r = node ? HR::RefreshNode(g, ctx, node, *it, w) : HR::NodeResult::NoNode;
+-				HrLogF("0244: params: {}: {}{}", it->path, HR::NodeResultName(r), w.empty() ? std::string() : " (" + w + ")");
+-				std::string w2;
+-				if (r == HR::NodeResult::Deferred && s_hrP2On && HrParams2Locked(g, ctx, *it, where, false, w2) == HrP2::NextLoad)
+-					r = HR::NodeResult::Same;                 // 0261: a packed one (param/ kept loaded): its new values over the game's copy
+-				if (r == HR::NodeResult::Sized || r == HR::NodeResult::Replaced || r == HR::NodeResult::Same)
+-				{
+-					HrDropSwitchedLocked(*it);
+-					s_hrNodeWork.erase(it->path);
+-					HR::Plan one;
+-					one.items.push_back(*it);
+-					HR::ApplyToLive(s_hrLive, one, { it->path });
+-				}
+-				else
+-					all = false;
+-			}
+-			const uint32 mgr = memory_readU32(HR::A::PARAM_MGR);
+-			if (all && mgr && RbFp4Mapped(mgr, 0x40B0))
+-			{
+-				const double t0 = (double)NowNs() / 1e6;
+-				g.Call(HR::A::PARAM_REBIND, { mgr });
+-				HrLogF("0244: params: FighterParamManager 0x{:08x} read fighter_param*.bin again ({:.1f} ms); a value a fighter copied when it was "
+-					"made keeps the old one until the next match", mgr, (double)NowNs() / 1e6 - t0);
+-				for (const HR::Item* it : params)
+-					reloaded.push_back(it->path);
+-			}
+-			else
+-				for (const HR::Item* it : params)
+-					nextMatch.push_back(it->path);
+-		}
+ 		for (const HR::Item* it : params2)
+ 		{
+ 			std::string w;
+ 			switch (HrParams2Locked(g, ctx, *it, where, true, w))
+ 			{
+ 			case HrP2::Reloaded: reloaded.push_back(it->path); break;
+-			case HrP2::NextLoad: nextMatch.push_back(it->path); break;
++			case HrP2::NextLoad: ready.push_back(it->path); break;
+ 			case HrP2::NodeWork: s_hrNodeWork[it->path] = *it; break;
+ 			case HrP2::Restart: restart.push_back(it->path); break;
+ 			}
+@@ -1555,7 +1598,7 @@ static void HrSafePoint(bool reset)
+ 			{
+ 				std::set<std::string> paths;
+ 				for (const HR::Item* it : news)
+-					paths.insert(it->path), nextMatch.push_back(it->path);
++					paths.insert(it->path), ready.push_back(it->path);   // (added: the game reads it the first time it asks)
+ 				HR::ApplyToLive(s_hrLive, plan, paths);
+ 			}
+ 			else
+@@ -1566,24 +1609,27 @@ static void HrSafePoint(bool reset)
+ 			}
+ 		}
+ 	}
++	if (reset)
++		HrFighterParamsAtResetLocked(g, ctx, reloaded, ready, retry, restart);   // 0272: every fighter_param*.bin waiting, at every reset
+ 	std::vector<std::string> done, late;
+ 	{
+ 		HrCtxLock lock(g, ctx);
+ 		HrNodeWorkLocked(g, ctx, !reset, done, late);
+ 	}
++	auto in = [](const std::vector<std::string>& v, const std::string& p) { return std::find(v.begin(), v.end(), p) != v.end(); };
+ 	for (const std::string& p : done)
+-		if (std::find(reloaded.begin(), reloaded.end(), p) == reloaded.end() && std::find(nextMatch.begin(), nextMatch.end(), p) == nextMatch.end())
+-			(reset ? nextMatch : reloaded).push_back(p);
++		if (!in(reloaded, p) && !in(ready, p))
++			(reset ? ready : reloaded).push_back(p);          // 0272: at a reset a node not loaded: the game reads the new file next time
+ 	for (auto& [p, it] : s_hrNodeWork)
+-		if (std::find(reloaded.begin(), reloaded.end(), p) == reloaded.end() && std::find(late.begin(), late.end(), p) == late.end())
+-			nextMatch.push_back(p);
++		if (!in(reloaded, p) && !in(ready, p) && !in(late, p) && !in(restart, p) && !in(retry, p))
++			held.push_back(p);                                 // 0272: in use by the match (was "next match")
+ 	for (const std::string& p : late)
+ 		restart.push_back(p);
+ 	auto uniq = [](std::vector<std::string>& v) {
+ 		std::sort(v.begin(), v.end());
+ 		v.erase(std::unique(v.begin(), v.end()), v.end());
+ 	};
+-	uniq(reloaded), uniq(nextMatch), uniq(restart);
++	uniq(reloaded), uniq(ready), uniq(held), uniq(retry), uniq(restart);
+ 	auto names = [](const std::vector<std::string>& v) {
+ 		std::string t;
+ 		for (size_t k = 0; k < v.size() && k < 3; k++)
+@@ -1596,9 +1642,14 @@ static void HrSafePoint(bool reset)
+ 	};
+ 	std::string line;
+ 	if (!reloaded.empty())
+-		line += fmt::format("{} {}: {}", reset ? "reloaded" : "loaded for this match", reloaded.size(), names(reloaded));
+-	if (!nextMatch.empty())
+-		line += fmt::format("{}next match {}: {}", line.empty() ? "" : "; ", nextMatch.size(), names(nextMatch));
++		line += fmt::format("{} {}: {}", reset ? "reloaded" : "loaded", reloaded.size(), names(reloaded));
++	if (!ready.empty())
++		line += fmt::format("{}ready for its next load {}: {}", line.empty() ? "" : "; ", ready.size(), names(ready));
++	if (!held.empty())
++		line += fmt::format("{}{} {}: {}", line.empty() ? "" : "; ", reset ? "in use: loads when the training starts again" : "still in use",
++			held.size(), names(held));
++	if (!retry.empty())
++		line += fmt::format("{}tried again at the next reset {}: {}", line.empty() ? "" : "; ", retry.size(), names(retry));
+ 	if (!restart.empty())
+ 		line += fmt::format("{}needs a restart {}: {}", line.empty() ? "" : "; ", restart.size(), names(restart));
+ 	if (!refused.empty())
+@@ -1820,11 +1871,11 @@ static void HrResume()
+ 	s_hrAside = HA_ACTIVE;
+ 	s_hrRetake = true;
+ 	HrLogF("0254: Hot reload resumed (the room / netplay is over; {} file(s) had been set aside): the hot reload folder's files are taken "
+-		"again, loaded at the next training reset or match", done);
++		"again, loaded at the next training reset", done);
+ 	if (shown || s_hrServing.load() || done)
+ 	{
+-		HrLog("on screen: Hot reload resumed: its folder's files load at the next training reset or match");
+-		RbOsd("Hot reload resumed: its folder's files load at the next training reset or match", 8000, false);
++		HrLog("on screen: Hot reload resumed: its folder's files load at the next training reset");
++		RbOsd("Hot reload resumed: its folder's files load at the next training reset", 8000, false);
+ 	}
+ }
+ 
+@@ -1923,8 +1974,6 @@ static void HrInstall()
+ 	s_hrMode = !m || !*m || IEq(m, "on") || IEq(m, "auto") || !strcmp(m, "1") ? HR_ON : IEq(m, "log") ? HR_LOG : HR_OFF;
+ 	const char* nw = Setting("CEMU_SMASH4_HOTRELOAD_NEW");
+ 	s_hrNewGame = !(nw && IEq(nw, "restart"));
+-	const char* pm = Setting("CEMU_SMASH4_HOTRELOAD_PARAMS");
+-	s_hrParamsAtReset = !(pm && IEq(pm, "match"));
+ 	const char* p2 = Setting("CEMU_SMASH4_HOTRELOAD_PARAMS2");
+ 	s_hrP2On = !(p2 && (IEq(p2, "off") || !strcmp(p2, "0")));
+ 	const char* nr = Setting("CEMU_SMASH4_HOTRELOAD_NETREVERT");       // 0263
+@@ -1943,6 +1992,11 @@ static void HrInstall()
+ 	HrLogF("0246: the install: {}; the settings file {}", PresetOn() ? "the settings preset on (normal play)" :
+ 		"the settings preset off (a bat's run, or CEMU_SMASH4_PRESET / CEMU_SMASH4_FRIENDS off)", s_settingsFile.empty() ? std::string("none") :
+ 		std::string("smash4_rollback.ini"));
++	// 0272: CEMU_SMASH4_HOTRELOAD_PARAMS (reset / match) is gone: fighter_param*.bin are read again at every training reset; a value set is
++	// said in the log and otherwise ignored
++	if (const char* pm = Setting("CEMU_SMASH4_HOTRELOAD_PARAMS"); pm && *pm)
++		HrLogF("0272: CEMU_SMASH4_HOTRELOAD_PARAMS={} ({}) is no longer read: fighter_param*.bin are read again at the training reset", pm,
++			HrSettingFrom("CEMU_SMASH4_HOTRELOAD_PARAMS"));
+ 	if (!LatteOverlay_notificationsDrawn())
+ 		HrLog("0246: Cemu's notifications are off (Options > General settings > Overlay: Notifications position Disabled): no on-screen line "
+ 			"of hot reload's shows, only this log");
+@@ -2020,23 +2074,24 @@ static void HrInstall()
+ 		}
+ 		else
+ 			HrLogF("0261: parameter files read again by the game's parse: on ({} words as read): a data/param/ file whose values only changed "
+-				"(the same groups, entry counts and texts) is read again at the next training reset or match's set-up, every param object "
++				"(the same groups, entry counts and texts) is read again at the next training reset, every param object "
+ 				"parsed from it (CEMU_SMASH4_HOTRELOAD_PARAMS2=off: a restart, as before)", std::size(s_hrP2Words));
+ 	}
+ 	HrLogF("0251: the mutex calls as loaded: OSLockMutex's {}, OSUnlockMutex's {}", HrCallText(HR::A::CALL_LOCK),
+ 		HrCallText(HR::A::CALL_UNLOCK));
+ 	HrLog("0254: netplay ignores the hot reload folder: in a With Friends room, a room match or a netplay session hot reload pauses and the "
+ 		"files the game has from the folder go back to the modpack's (in the room's menus, before any match); the room's hashes are the "
+-		"modpack's files; out of the room it resumes and the folder's files load at the next training reset or match");
++		"modpack's files; out of the room it resumes and the folder's files load at the next training reset");
+ 	HrLogF("0263: every hot-reloaded file set aside for netplay: {}", s_hrRevertOn ? std::string("on (a parameter file the game holds or parsed is "
+ 		"put back in place with the modpack's bytes, read again by the game's parse; CEMU_SMASH4_HOTRELOAD_NETREVERT=off: as 0262)") :
+ 		fmt::format("off (CEMU_SMASH4_HOTRELOAD_NETREVERT={} in {}): a file the game holds or parsed refuses the room until a restart, as 0262",
+ 		nr ? nr : "off", HrSettingFrom("CEMU_SMASH4_HOTRELOAD_NETREVERT")));
+ 	HrLogF("0244: install: hot reload {} (local play only: never in a room, a netplay session or a rollback mode); R 0x{:08x} the training "
+-		"reset, M 0x{:08x} a battle's set-up; {} words as read; new files: {} (CEMU_SMASH4_HOTRELOAD_NEW); fighter params at a reset: {} "
+-		"(CEMU_SMASH4_HOTRELOAD_PARAMS); a file the game has loaded: {} (CEMU_SMASH4_HOTRELOAD_LOADED)", s_hrMode == HR_LOG ?
++		"reset (0272: where every reload is asked for), M 0x{:08x} a battle's set-up (a file in use at a reset gets its node there, as the "
++		"training starts again); {} words as read; new files: {} (CEMU_SMASH4_HOTRELOAD_NEW); fighter_param*.bin: at every training reset "
++		"(0272); a file the game has loaded: {} (CEMU_SMASH4_HOTRELOAD_LOADED)", s_hrMode == HR_LOG ?
+ 		"logging only (CEMU_SMASH4_HOTRELOAD=log)" : "on", HR_RESET, HR_SETUP, std::size(s_hrWords), s_hrNewGame ?
+-		"the game's own refresh (game)" : "need a restart (restart)", s_hrParamsAtReset ? "yes" : "no (match)", s_hrReplaceLoaded ?
++		"the game's own refresh (game)" : "need a restart (restart)", s_hrReplaceLoaded ?
+ 		"its copy replaced at a set-up (replace)" : "kept: a restart (keep)");
+ 	HrMaybeStart();
+ }
+@@ -2076,7 +2131,7 @@ static void HrBootOverlay(const std::vector<HR::Root>& roots)
+ 	{
+ 		HrLogF("0245: the hot reload folder: {}", why.empty() ? std::string("empty at the game's start: nothing given to the game") + (s_hrMode ==
+ 			HR_OFF ? std::string(" (hot reload off: files put there later wait for a restart)") : std::string(" (files put there while it runs "
+-			"are taken at the next training reset or match)")) : why);
++			"are taken at the next training reset)")) : why);
+ 		return;
+ 	}
+ 	HrLogF("0246: the boot overlay: {} file(s) the game could take in the hot reload folder(s)", dl.size());
