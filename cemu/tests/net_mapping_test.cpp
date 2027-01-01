@@ -42,6 +42,8 @@
 // the linger's 300 ms and 19 polls, the same match and recording as End's own linger; a Start, CutLinger, FinishLinger and the destructor
 // during a linger
 // Build and run: cemu/tests/run_net_mapping_test.sh CEMU_TREE GEKKONET_DIR (RB_TEST_ASAN=1: AddressSanitizer and UBSan)
+// 0274: TestDelayCap0274 (a session's delay cap: the delays asked for above it start at it in GekkoNet, the same states); 0275: TestEdges0275
+// (the edge coding's cases, GekkoNet's repeat over 6000 frames of pad reads, two sessions edges off / on, the recording played back decoded).
 #include "Cafe/Smash4/Smash4Net.h"
 #include "gekkonet.h"
 #include "input.h"                               // 0143: GekkoNet's InputBuffer (include/private), the mirror's reference
@@ -539,8 +541,45 @@ static void TestScripted()
 // its local input at the boundary after frame k is its player's record for frame k + 1 + delay (the probe looks ahead in its tape
 // the same way). Both sides must end in the same state as a straight run of both players' records (GekkoNet's delay frames:
 // zeros), through the simulated link's latency, jitter and losses (corrections), with no desync.
+// 0275: the records a real pad gives (TestEdges0275): a VPAD read's hold held for a few frames at a time, trig / release the hold's change
+// from the frame before (as the pad library makes them), a stick that stays put for a while (its floats exact), no frame tag (as
+// CEMU_SMASH4_NET_TAG=input sends them: GekkoNet compares the input alone)
+static bool s_pressRecords = false;
+static uint32_t PressHold(int port, int f)
+{
+	if (f < 0)
+		return 0;
+	const uint64_t v = Mix(0x48554C44ull * (uint64_t)(port + 1) + (uint64_t)(f / 7) * 7919);   // a new hold every 7 frames
+	return (v & 3) == 0 ? 0u : (uint32_t)(1u << ((v >> 2) % 6)) | ((v >> 8) & 1 ? 0x8000u : 0u);   // 1 - 2 buttons, or none
+}
+static std::vector<uint8_t> PressRecord(int port, int f)
+{
+	std::vector<uint8_t> r(PAD_RECORD_SIZE, 0);
+	if (f < 0)
+		return r;
+	const uint32_t h = PressHold(port, f), ph = PressHold(port, f - 1);
+	r[0] = PAD_VPAD;
+	r[1] = PADF_SAMPLE;
+	r[2] = 0xC0;
+	r[3] = 0xFF;
+	auto be = [&](int at, uint32_t x) { r[at] = (uint8_t)(x >> 24); r[at + 1] = (uint8_t)(x >> 16); r[at + 2] = (uint8_t)(x >> 8); r[at + 3] = (uint8_t)x; };
+	be(4, h);
+	be(8, h & ~ph);
+	be(12, ph & ~h);
+	const uint64_t sv = Mix(0x5354ull * (uint64_t)(port + 1) + (uint64_t)(f / 23) * 31);   // the stick: a new exact value every 23 frames
+	float x = (float)((int)(sv % 65535) - 32767) / 32767.f, y = 0.f;
+	uint32_t xb, yb;
+	memcpy(&xb, &x, 4);
+	memcpy(&yb, &y, 4);
+	be(16, xb);
+	be(20, yb);
+	return r;
+}
+
 static std::vector<uint8_t> RecordOf(int port, int f)
 {
+	if (s_pressRecords)
+		return PressRecord(port, f);
 	std::vector<uint8_t> r(PAD_RECORD_SIZE, 0);
 	if (f < 0)
 		return r;
@@ -555,6 +594,8 @@ static std::vector<uint8_t> RecordOf(int port, int f)
 
 static bool Predicted(const FrameInput& in)
 {
+	if (s_pressRecords)
+		return false;                                 // 0275: untagged: every run counts as real (Final: the last run of each frame had the real inputs)
 	return InputPredicted(in.bytes.data(), in.frame, 2) || InputPredicted(in.bytes.data() + PAD_RECORD_SIZE, in.frame, 2);
 }
 
@@ -3994,6 +4035,162 @@ static void TestRoomCheck0239()
 		"controller that isn't a Pro Controller (or none) shown, an older 'V' not compared\n");
 }
 
+// 0274: the session's delay cap (Smash Run's 4): a delay above it asked for starts at the cap, the hold's decision is clamped
+static void TestDelayCap0274()
+{
+	CHECK(CapDelay(6, 4) == 4 && CapDelay(4, 4) == 4 && CapDelay(3, 4) == 3 && CapDelay(8, 0) == 8 && SMASHRUN_DELAY_CAP == 4);
+	PeerRun r;
+	const std::string desc = "g=00112233\nf0=aa\nf1=bb\n~v0=f0 kind=1\n";
+	SimLink sim;
+	sim.latencyMs = 10;
+	sim.jitterMs = 4;
+	Config c0 = PeerConfig(Kind::Host, Hello("host", "vpad0"), desc, sim, ""), c1 = PeerConfig(Kind::Join, Hello("join", "kpad0"), desc, sim, "");
+	c0.delay = 3;                                       // (the fake game's fillers are a prediction from frame 2: the cap 2 here)
+	c1.delay = 5;
+	c0.delayCap = c1.delayCap = 2;
+	for (int p = 0; p < 2; p++)
+	{
+		r.g[p].s = &r.s[p];
+		r.g[p].port = p;
+		r.g[p].delay = 2;                               // what both sessions run with: the cap
+	}
+	std::thread t[2];
+	for (int p = 0; p < 2; p++)
+		t[p] = std::thread([&r, p, &c0, &c1] {
+			r.started[p] = r.s[p].Start(p ? c1 : c0, &r.g[p]);
+			if (r.started[p])
+				r.ran[p] = r.g[p].Run(200);
+		});
+	for (auto& x : t)
+		x.join();
+	s_portBase += 2;
+	for (int p = 0; p < 2; p++)
+	{
+		CHECK(r.started[p] && r.ran[p] == 200 && r.s[p].GekkoLocalDelay() == 2);
+		CHECK(r.g[p].Final(190) && r.g[p].desyncFrame == -99);
+	}
+	CHECK(r.g[0].Logged("[net] 0274: input delay 3 asked for, at most 2 in this session (Smash Run): 2") &&
+		r.g[1].Logged("[net] 0274: input delay 5 asked for, at most 2 in this session (Smash Run): 2"));
+	// a session not started: a raise does nothing (a started one's is clamped: RaiseLocalDelay, the store test's SrdCapRaise)
+	{
+		Session s;
+		CHECK(!s.RaiseLocalDelay(6));
+	}
+	printf("0274: the delay cap: 3 / 5 asked for with a cap of 2, both sessions at 2 (GekkoNet's delay), the same states; CapDelay\n");
+}
+
+// 0275: the button edges coded as the hold's change
+static void TestEdges0275()
+{
+	// A. the coding: a press, a hold, a release; a read without a sample, a filler and an edge that isn't the hold's change untouched / kept
+	auto rec = [](uint32_t hold, uint32_t trig, uint32_t rel, uint8_t kind = PAD_VPAD, uint8_t flags = PADF_SAMPLE) {
+		std::vector<uint8_t> r(PAD_RECORD_SIZE, 0);
+		r[0] = kind;
+		r[1] = flags;
+		auto be = [&](int at, uint32_t x) { r[at] = (uint8_t)(x >> 24); r[at + 1] = (uint8_t)(x >> 16); r[at + 2] = (uint8_t)(x >> 8); r[at + 3] = (uint8_t)x; };
+		be(4, hold);
+		be(8, trig);
+		be(12, rel);
+		r[16] = 0x3F;                                   // a stick value (untouched)
+		r[19] = 0x01;
+		return r;
+	};
+	auto press = rec(0x8000, 0x8000, 0), held = rec(0x8000, 0, 0), release = rec(0, 0, 0x8000);
+	auto c = press;
+	CHECK(EdgePrevHold(nullptr) == 0 && EdgePrevHold(held.data()) == 0x8000 && EdgeCode(c.data(), 0) && c == held && !EdgeResidual(c.data()));
+	CHECK(EdgeCode(c.data(), 0) && c == press);        // its own inverse
+	c = held;
+	CHECK(!EdgeCode(c.data(), 0x8000) && c == held);   // held: nothing to code
+	c = release;
+	CHECK(EdgeCode(c.data(), 0x8000) && c == rec(0, 0, 0) && EdgeCode(c.data(), 0x8000) && c == release);
+	auto odd = rec(0x8000, 0x8000, 0);                 // a press where the hold was already down (not the hold's change): kept exactly
+	c = odd;
+	CHECK(!EdgeCode(c.data(), 0x8000) && EdgeResidual(c.data()) && c == odd);
+	auto ns = rec(0x8000, 0x8000, 0, PAD_VPAD, 0), fill = rec(0, 0, 0, PAD_FILLER, 0), kp = rec(0x10, 0x10, 0, PAD_KPAD);
+	c = ns;
+	CHECK(!EdgeCode(c.data(), 0) && c == ns && EdgePrevHold(ns.data()) == 0 && EdgePrevHold(fill.data()) == 0);
+	c = kp;
+	CHECK(EdgeCode(c.data(), 0) && c == rec(0x10, 0, 0, PAD_KPAD));
+	CHECK(!Compare("edges=on\n", "").empty());          // a mix refused at the hello
+
+	// B. GekkoNet's prediction (the last record repeated) against a pad's real records: mispredicted frames, as read and coded
+	uint64_t missRaw = 0, missCoded = 0, changes = 0;
+	std::vector<uint8_t> lastRaw = PressRecord(1, 0), lastCoded = lastRaw;
+	EdgeCode(lastCoded.data(), 0);
+	for (int f = 1; f < 6000; f++)
+	{
+		std::vector<uint8_t> r = PressRecord(1, f), cd = r;
+		EdgeCode(cd.data(), EdgePrevHold(PressRecord(1, f - 1).data()));
+		missRaw += r != lastRaw;
+		missCoded += cd != lastCoded;
+		changes += PressHold(1, f) != PressHold(1, f - 1);
+		// the coded one decodes to the read's bytes against the previous record
+		std::vector<uint8_t> back = cd;
+		EdgeCode(back.data(), EdgePrevHold(PressRecord(1, f - 1).data()));
+		CHECK(back == r);
+		lastRaw = r;
+		lastCoded = cd;
+	}
+	CHECK(missCoded < missRaw && missRaw - missCoded + 40 >= changes);   // a repeat after every hold change gone (a stick change the same frame aside)
+	printf("0275: repeat-last prediction over 6000 frames of a pad's reads (%llu hold changes): %llu frames mispredicted as read, %llu coded\n",
+		(unsigned long long)changes, (unsigned long long)missRaw, (unsigned long long)missCoded);
+
+	// C. two sessions over the simulated link with those records (untagged), edges off then on: the same final states as the straight run
+	// (every frame's last run with the read's own records), fewer corrections with the edges coded
+	s_pressRecords = true;
+	SimLink sim;
+	sim.latencyMs = 20;
+	sim.jitterMs = 8;
+	sim.lossPct = 3;
+	const std::string desc = "g=00112233\nf0=aa\nf1=bb\n~v0=f0 kind=1\n";
+	uint64_t loads[2] = {}, frames[2] = {};
+	for (int on = 0; on < 2; on++)
+	{
+		PeerRun r;
+		Config c0 = PeerConfig(Kind::Host, Hello("host", "vpad0") + (on ? "edges=on\n" : ""), desc, sim, on ? "net_test_edges_host.rec" : ""),
+			c1 = PeerConfig(Kind::Join, Hello("join", "kpad0") + (on ? "edges=on\n" : ""), desc, sim, "");
+		c0.edges = c1.edges = on != 0;
+		c0.window = c1.window = 8;
+		RunPeers(r, 600, c0, c1, 300);
+		for (int p = 0; p < 2; p++)
+		{
+			CHECK(r.started[p] && r.ran[p] == 600 && r.s[p].EdgesOn() == (on != 0));
+			CHECK(r.g[p].Final(590) && r.g[p].desyncFrame == -99 && r.g[p].tokensBad == 0);
+			loads[on] += r.s[p].GetStats().loads;
+			frames[on] += r.s[p].GetStats().rollingFrames;
+			if (on)
+				CHECK(r.s[p].GetEdgeStats().coded > 500 && r.s[p].GetEdgeStats().codedEdges > 50 && r.s[p].GetEdgeStats().codedResidual < 4 &&
+					r.s[p].GetEdgeStats().decoded >= 600 && r.s[p].GetEdgeStats().noHistory == 0);
+		}
+	}
+	printf("0275: two sessions, 600 frames over 20 ms +- 8, 3 %% lost, a pad's reads: GekkoNet's loads %llu (re-running %llu frames) as read, "
+		"%llu (%llu) with the edges coded; every frame's last run the read's own records on both sides\n", (unsigned long long)loads[0],
+		(unsigned long long)frames[0], (unsigned long long)loads[1], (unsigned long long)frames[1]);
+	CHECK(loads[1] < loads[0]);
+	// D. the recording made with the edges coded plays back decoded (the replay takes "edges=on" from its hello)
+	{
+		ReplayGame g;
+		Session s;
+		g.s = &s;
+		Config c;
+		c.kind = Kind::Replay;
+		c.hello = Hello("replay", "none");
+		c.descriptor = desc;
+		c.inputSize = PAD_RECORD_SIZE;
+		c.replay = ReadFile("net_test_edges_host.rec");
+		CHECK(!c.replay.empty());
+		const bool st = s.Start(c, &g);
+		if (!st)
+			for (auto& l : g.logs)
+				printf("  %s\n", l.c_str());
+		CHECK(st && s.EdgesOn());
+		g.Play(650);
+		CHECK(!s.Active() && g.desyncFrame == -99 && g.liveFrames >= 590 && g.Final(g.liveFrames - 1));
+		printf("0275: the recording made with the edges coded played back decoded: %d frames, the same states\n", g.liveFrames);
+	}
+	s_pressRecords = false;
+}
+
 int main()
 {
 	TestClock0186();                                     // 0186
@@ -4035,6 +4232,8 @@ int main()
 	TestLateBadSideChannel();
 	// 0145: the free countdown, the hold, the delay rule
 	TestDelayRule0145();
+	TestDelayCap0274();                              // 0274
+	TestEdges0275();                                 // 0275
 	{
 		SimLink none, near, far;
 		near.latencyMs = 40;

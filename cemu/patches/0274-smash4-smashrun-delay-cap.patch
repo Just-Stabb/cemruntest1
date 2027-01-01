@@ -1,0 +1,228 @@
+diff --git a/src/Cafe/Smash4/Smash4Net.cpp b/src/Cafe/Smash4/Smash4Net.cpp
+index 5f07d12..77e16d1 100644
+--- a/src/Cafe/Smash4/Smash4Net.cpp
++++ b/src/Cafe/Smash4/Smash4Net.cpp
+@@ -3392,6 +3392,12 @@ namespace Smash4Net
+ 		m_cfg = cfg;
+ 		if (!IsPeer(cfg.kind))
+ 			m_cfg.late = Late::Off;                 // 0143: the late input is a game session's (a replay or a stress session: 0142's)
++		if (m_cfg.delayCap && m_cfg.delay > m_cfg.delayCap)
++		{
++			// 0274: a delay above the cap is never handed to GekkoNet (the probe clamps its own first; this is the session's guard)
++			game->Log(Fmt("[net] 0274: input delay %u asked for, at most %u in this session (Smash Run): %u", m_cfg.delay, m_cfg.delayCap, m_cfg.delayCap));
++			m_cfg.delay = m_cfg.delayCap;
++		}
+ 		m_game = game;
+ 		m_mirror = LocalInputMirror();
+ 		m_lateChannel = false;
+@@ -3405,7 +3411,7 @@ namespace Smash4Net
+ 		m_adv.Reset(IsMesh(cfg) ? cfg.peerMuxes.size() : 0);   // 0220
+ 		m_peerDelay.assign(IsMesh(cfg) ? cfg.peerMuxes.size() : 0, 0);
+ 		if (cfg.localSlot >= 0 && cfg.localSlot < (int)m_peerDelay.size())
+-			m_peerDelay[cfg.localSlot] = cfg.delay;
++			m_peerDelay[cfg.localSlot] = m_cfg.delay;   // (0274: capped)
+ 		m_endNotice.clear();
+ 		m_endedBy.clear();
+ 		m_zSeen = std::chrono::steady_clock::time_point{};
+@@ -3818,6 +3824,11 @@ namespace Smash4Net
+ 
+ 	void Session::SetDelayBeforeStart(uint32_t d)
+ 	{
++		if (m_cfg.delayCap && d > m_cfg.delayCap)
++		{
++			m_game->Log(Fmt("[net] 0274: the hold's input delay %u, at most %u in this session (Smash Run): %u", d, m_cfg.delayCap, m_cfg.delayCap));
++			d = m_cfg.delayCap;
++		}
+ 		if (!d || d > 8 || d == m_cfg.delay)
+ 			return;
+ 		m_cfg.delay = d;
+@@ -3850,7 +3861,9 @@ namespace Smash4Net
+ 		auto decide = [&]() {
+ 			h.rttUsed = std::max(myMedian, h.peerMedian);
+ 			const uint32_t d = m_game->HoldDelay(h.rttUsed);
+-			delay = d && d <= 8 ? d : m_cfg.delay;
++			if (m_cfg.delayCap && d > m_cfg.delayCap)
++				m_game->Log(Fmt("[net] 0274: the hold's input delay %u, at most %u in this session (Smash Run): %u", d, m_cfg.delayCap, m_cfg.delayCap));
++			delay = CapDelay(d && d <= 8 ? d : m_cfg.delay, m_cfg.delayCap);   // 0274: within the cap (SetDelayBeforeStart logs it)
+ 			decided = true;
+ 			SetDelayBeforeStart(delay);
+ 			if (m_cfg.realFrom > (int)GekkoLocalDelay())
+@@ -4085,7 +4098,9 @@ namespace Smash4Net
+ 		auto decide = [&](uint32_t hostDelay) {
+ 			(void)hostDelay;
+ 			const uint32_t d = m_game->HoldDelay(myMedian);
+-			delay = d && d <= 8 ? d : m_cfg.delay;
++			if (m_cfg.delayCap && d > m_cfg.delayCap)
++				m_game->Log(Fmt("[net] 0274: the hold's input delay %u, at most %u in this session (Smash Run): %u", d, m_cfg.delayCap, m_cfg.delayCap));
++			delay = CapDelay(d && d <= 8 ? d : m_cfg.delay, m_cfg.delayCap);   // 0274: within the cap (SetDelayBeforeStart logs it)
+ 			decided = true;
+ 			SetDelayBeforeStart(delay);
+ 			if (m_cfg.realFrom > (int)GekkoLocalDelay())
+@@ -4788,6 +4803,12 @@ namespace Smash4Net
+ 
+ 	bool Session::RaiseLocalDelay(uint32_t d)
+ 	{
++		if (m_cfg.delayCap && d > m_cfg.delayCap)
++		{
++			if (m_game)
++				m_game->Log(Fmt("[net] 0274: a raise of the input delay to %u, at most %u in this session (Smash Run): %u", d, m_cfg.delayCap, m_cfg.delayCap));
++			d = m_cfg.delayCap;
++		}
+ 		if (!m_active || !m_started || !m_src || !IsPeer(m_cfg.kind) || d <= m_cfg.delay || d > 8)
+ 			return false;
+ 		const uint32_t g = GekkoDelay(d, m_cfg.late);  // 0143: GekkoNet's local delay (d - 1 with the late input)
+diff --git a/src/Cafe/Smash4/Smash4Net.h b/src/Cafe/Smash4/Smash4Net.h
+index 7cd6d13..90f61ce 100644
+--- a/src/Cafe/Smash4/Smash4Net.h
++++ b/src/Cafe/Smash4/Smash4Net.h
+@@ -284,6 +284,10 @@ namespace Smash4Net
+ 		std::string peer;               // the other side, "ip:port" (CEMU_SMASH4_NET_PEER; 127.0.0.1:7001 / :7000)
+ 		std::shared_ptr<Mux> mux;       // 0162: the iroh connection's channels (CEMU_SMASH4_NET_TRANSPORT=iroh): the link over it, no socket
+ 		uint32_t delay = 2;             // the local input delay in frames (CEMU_SMASH4_NET_DELAY)
++		// 0274 (the user: "I want the input delay for Smash Run to be at most no more than 4 frames"): the most frames the press-to-use
++		// delay may be in this session (0: no cap, 8 as before). Session clamps every delay it takes to it: the one it starts with, the
++		// hold's decision (Game::HoldDelay, a room's 'S'), RaiseLocalDelay (0137's raise); the probe sets 4 for a Smash Run field or final
++		uint32_t delayCap = 0;
+ 		SimLink sim;
+ 		uint32_t simSeed = 1;
+ 		uint32_t barrierTimeoutMs = 600000; // the frame-0 barrier: the agreement and GekkoNet's start (CEMU_SMASH4_NET_WAIT)
+@@ -512,6 +516,9 @@ namespace Smash4Net
+ 	// the fewest whole frames that leave at most `margin` frames of the one-way trip for rollbacks to cover; margin 1.75 there, 0 is
+ 	// 0137's rule)
+ 	uint32_t AutoDelay(float avgRttMs, uint32_t lo, uint32_t hi, float margin = 0.f);
++	// 0274: d within Config::delayCap (0: no cap)
++	inline uint32_t CapDelay(uint32_t d, uint32_t cap) { return cap && d > cap ? cap : d; }
++	constexpr uint32_t SMASHRUN_DELAY_CAP = 4;    // 0274: Smash Run's most frames (field and final)
+ 	// pressed buttons or a stick off centre (more than `dead`)
+ 	bool RecordActive(const uint8_t* rec, float dead = 0.25f);
+ 	// the first byte where `a` and `b` differ (n bytes), or -1
+diff --git a/src/Cafe/Smash4/Smash4Probe.cpp b/src/Cafe/Smash4/Smash4Probe.cpp
+index b3f4e14..04d6e36 100644
+--- a/src/Cafe/Smash4/Smash4Probe.cpp
++++ b/src/Cafe/Smash4/Smash4Probe.cpp
+@@ -187,6 +187,9 @@ namespace Smash4Probe
+ 	// patch 0267 (Smash4SmashRunFinal.inl, below): the room's Smash Run final, its own netplay session after the field's
+ 	static bool SrfSessionNow();                                          // this det session is the room final's
+ 	static void SrfSessionCfg(Smash4Net::Config& cfg);                    // its GekkoNet config: the key in the hello, the wait bounded
++	static void SrdSessionCfg(Smash4Net::Config& cfg);                    // patch 0274 (Smash4SmashRunDelay.inl): Smash Run's delay at most 4
++	static uint32 SrdCapRaise(uint32 want);
++	static void SrdSummary(std::ofstream& f);
+ 	static void SrfNotStarted(const std::string& why);                    // its session couldn't start: the notice, R1
+ 	static void SrfNetEnded(bool started, const std::string& why);        // its session ended
+ 	static void SrfReadSettings();
+@@ -24323,7 +24326,7 @@ namespace Smash4Probe
+ 			return;
+ 		}
+ 		const float rtt = Smash4Net::MedianMs(s_ndSamples);
+-		const uint32 want = Smash4Net::AutoDelay(rtt, from, std::max(from, s_netDelayMax), s_netRbMargin);
++		const uint32 want = SrdCapRaise(Smash4Net::AutoDelay(rtt, from, std::max(from, s_netDelayMax), s_netRbMargin));   // 0274
+ 		const bool raised = want > from && s_net.RaiseLocalDelay(want);
+ 		if (raised)
+ 			s_netCfg.delay = want;
+@@ -29773,6 +29776,7 @@ namespace Smash4Probe
+ 					const fs::path rp(cfg.recordPath);
+ 					cfg.recordPath = (rp.parent_path() / (rp.stem().string() + "_sudden_death" + rp.extension().string())).string();
+ 				}
++				SrdSessionCfg(cfg);                   // 0274: a Smash Run run's input delay at most 4 (before the hello's ~delay)
+ 				cfg.hello = RbNetHello();
+ 				RbRfNoticeClear("a new battle session");
+ 				s_rfTaken = false;                    // 0177: this battle session's take (the guest's, at the agreement)
+@@ -34270,6 +34274,7 @@ namespace Smash4Probe
+ 		SroSummary(f);                                // 0262
+ 		SrfSummary(f);                                // 0267
+ 		PfSummary(f);                                 // 0270
++		SrdSummary(f);                                // 0274
+ 		if (s_fpLevel >= 7)
+ 			DsSummary(f);                             // 0227
+ 		if (s_fpLevel >= 7)
+@@ -39179,6 +39184,7 @@ namespace Smash4Probe
+ #include "Cafe/Smash4/Smash4SmashRun.inl"         // patch 0259: Smash Run online, phase 1: this PC's own player for the Smash Run caves
+ #include "Cafe/Smash4/Smash4SmashRunRoom.inl"     // patch 0262: Smash Run online, phases 4 and 2: Smash Run as a room's battle type
+ #include "Cafe/Smash4/Smash4SmashRunFinal.inl"    // patch 0267: Smash Run online, phase 3: the final battle in a room
++#include "Cafe/Smash4/Smash4SmashRunDelay.inl"    // patch 0274: Smash Run's input delay at most 4 frames
+ #include "Cafe/Smash4/Smash4PassProfile.inl"      // patch 0270: the pass profile (the step's phases, the draw's parts)
+ #include "Cafe/Smash4/Smash4ModSync.inl"           // patch 0242: the room's modpack sync (the host's update offered when the files differ)
+ #include "Cafe/Smash4/Smash4BootOnline.inl"        // patch 0250: the boot to the Online menu after an update's restart, the room offered again
+diff --git a/src/Cafe/Smash4/Smash4SmashRunDelay.inl b/src/Cafe/Smash4/Smash4SmashRunDelay.inl
+new file mode 100644
+index 0000000..ef6d538
+--- /dev/null
++++ b/src/Cafe/Smash4/Smash4SmashRunDelay.inl
+@@ -0,0 +1,77 @@
++// ============================================================================================================================================
++// patch 0274 (included in Smash4Probe.cpp, namespace Smash4Probe): Smash Run's input delay at most 4 frames (the user: "I want the input
++// delay for Smash Run to be at most no more than 4 frames").
++// A battle session that is a Smash Run run (the room's field: the smashrun_online cave says this PC is in a room whose battle type is Smash
++// Run, or its run is set up; the room's final: 0267's session) gets Smash4Net::Config::delayCap = 4 (SMASHRUN_DELAY_CAP). Every path that
++// sets the press-to-use delay then stays at 4 or below:
++// - the delay the session starts with: CEMU_SMASH4_NET_DELAY (a bat, smash4_rollback.ini), the lobby's box (0227), the auto delay's floor
++//   (CEMU_SMASH4_NET_DELAY_MIN): clamped here, before the hello and GekkoNet's first delay;
++// - the hold's decision (0145's auto rule up to CEMU_SMASH4_NET_DELAY_MAX, a room's 'S' delay, 0220's per-PC delay of a room of 3 - 4):
++//   clamped by the session (Session::SetDelayBeforeStart and the hold's decide, the value sent to the other PCs too);
++// - 0137's raise before GO (RbNdDecide, Session::RaiseLocalDelay): clamped to the cap.
++// Each clamp logs one "[net] 0274:" line (the value asked for and the cap). Other modes (Stock, Time, Sudden Death) are as before.
++// Nothing is added to a battle frame: the cap is read once per battle session.
++// ============================================================================================================================================
++#define SMASH4_SR_DELAY_0274 1                       // (the store test's TestSmashRunDelay0274)
++
++static uint32 s_srdSessions = 0, s_srdClamped = 0;    // Smash Run sessions capped; of them with a delay above the cap asked for
++static uint32 s_srdAsked = 0;                         // the last one's delay before the cap
++
++// this battle session is a Smash Run run on the rollback session (the room's field or its final)
++static bool SrdIsSmashRun(std::string* why = nullptr)
++{
++	// the final: SrfSessionCfg's own test (it runs after the hello is made, so s_srfSession is still the last session's here)
++	if (SrfSessionNow() || (s_srfOn && s_rmmOn && s_rmmMark.load() && s_rmmArms >= 2 && s_srfGoHave && s_srfGoK == s_rmmAg.k))
++	{
++		if (why)
++			*why = "the room's Smash Run final (0267)";
++		return true;
++	}
++	const uint32 sro = s_sroOn ? SroFind() : 0;
++	if (!sro || memory_readU32(sro) != RB_SRO_CEMU || memory_readU8(sro + 4) != 1)
++		return false;
++	const bool type = memory_readU8(sro + 5) != 0, setUp = memory_readU32(sro + 0x14) == 1;
++	if (!type && !setUp)
++		return false;
++	if (why)
++		*why = type ? "the room's battle type is Smash Run (the smashrun_online cave's sro +5)" : "the room's run is set up (sro +0x14)";
++	return true;
++}
++
++// RbNetBoundary's config (before the hello: its ~delay the capped one; 0267's SrfSessionCfg comes after): the cap for a Smash Run session, none for any other
++static void SrdSessionCfg(Smash4Net::Config& cfg)
++{
++	std::string why;
++	const bool sr = Smash4Net::IsPeer(cfg.kind) && SrdIsSmashRun(&why);
++	cfg.delayCap = s_netCfg.delayCap = sr ? Smash4Net::SMASHRUN_DELAY_CAP : 0;
++	if (!sr)
++		return;
++	s_srdSessions++;
++	s_srdAsked = cfg.delay;
++	if (cfg.delay > cfg.delayCap)
++	{
++		s_srdClamped++;
++		Log("[net] 0274: input delay {} asked for ({}), at most {} in Smash Run: {}", cfg.delay, s_netDelayAuto ? "the auto delay's floor, "
++			"CEMU_SMASH4_NET_DELAY_MIN" : "CEMU_SMASH4_NET_DELAY or the lobby's box", cfg.delayCap, cfg.delayCap);
++		cfg.delay = s_netCfg.delay = cfg.delayCap;
++	}
++	Log("[net] 0274: session {} is a Smash Run run ({}): its input delay at most {} frames (now {}; {}); the hold's decision and any raise are "
++		"clamped to it", s_sessionIndex, why, cfg.delayCap, cfg.delay, s_netDelayAuto ? fmt::format("auto, {} - {}", s_netDelayMin,
++		std::min(std::max(s_netDelayMin, s_netDelayMax), cfg.delayCap)) : std::string("fixed"));
++}
++
++// 0137's raise before GO (RbNdDecide): within the session's cap
++static uint32 SrdCapRaise(uint32 want)
++{
++	if (!s_netCfg.delayCap || want <= s_netCfg.delayCap)
++		return want;
++	Log("[net] 0274: the auto delay's raise to {} at most {} in Smash Run: {}", want, s_netCfg.delayCap, s_netCfg.delayCap);
++	return s_netCfg.delayCap;
++}
++
++static void SrdSummary(std::ofstream& f)
++{
++	if (s_srdSessions)
++		f << fmt::format("0274 (Smash Run's input delay at most {}): {} Smash Run session(s), {} with a delay above it asked for (the last {})\n",
++			Smash4Net::SMASHRUN_DELAY_CAP, s_srdSessions, s_srdClamped, s_srdAsked);
++}

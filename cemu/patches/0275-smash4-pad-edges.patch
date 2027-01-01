@@ -1,0 +1,330 @@
+diff --git a/src/Cafe/Smash4/Smash4Net.cpp b/src/Cafe/Smash4/Smash4Net.cpp
+index 77e16d1..b9352e0 100644
+--- a/src/Cafe/Smash4/Smash4Net.cpp
++++ b/src/Cafe/Smash4/Smash4Net.cpp
+@@ -171,6 +171,14 @@ namespace Smash4Net
+ 		m_delay = delay;                              // lowered: the local inputs are left out until the frames catch up
+ 	}
+ 
++	bool LocalInputMirror::Put(int frame, const uint8_t* in)
++	{
++		if (m_frame.empty() || frame < 0 || frame > m_last || m_frame[(size_t)frame % SLOTS] != frame)
++			return false;
++		memcpy(m_rec.data() + ((size_t)frame % SLOTS) * m_size, in, m_size);
++		return true;
++	}
++
+ 	bool LocalInputMirror::Get(int frame, uint8_t* out) const
+ 	{
+ 		if (m_frame.empty() || frame < 0 || frame > m_last || m_frame[(size_t)frame % SLOTS] != frame)
+@@ -1594,6 +1602,31 @@ namespace Smash4Net
+ 		}
+ 	}
+ 
++	// ---- 0275: the button edges as the hold's change ----
++	uint32_t EdgePrevHold(const uint8_t* prev)
++	{
++		if (!prev || (prev[0] != PAD_VPAD && prev[0] != PAD_KPAD) || !(prev[1] & PADF_SAMPLE))
++			return 0;
++		return BeU32(prev + 4);
++	}
++
++	bool EdgeCode(uint8_t* rec, uint32_t prevHold)
++	{
++		if ((rec[0] != PAD_VPAD && rec[0] != PAD_KPAD) || !(rec[1] & PADF_SAMPLE))
++			return false;
++		const uint32_t hold = BeU32(rec + 4), down = hold & ~prevHold, up = prevHold & ~hold;
++		if (!down && !up)
++			return false;
++		PutBeU32(rec + 8, BeU32(rec + 8) ^ down);
++		PutBeU32(rec + 12, BeU32(rec + 12) ^ up);
++		return true;
++	}
++
++	bool EdgeResidual(const uint8_t* coded)
++	{
++		return (coded[0] == PAD_VPAD || coded[0] == PAD_KPAD) && (coded[1] & PADF_SAMPLE) && (BeU32(coded + 8) || BeU32(coded + 12));
++	}
++
+ 	void TagRecord(uint8_t* rec, int f)
+ 	{
+ 		if (rec[0] != PAD_FILLER)
+@@ -3408,6 +3441,9 @@ namespace Smash4Net
+ 		m_holdPending = m_holdDone = false;             // 0145
+ 		ForgetAbort();                                  // 0190: an earlier session's Abort forgotten
+ 		m_holdInfo = HoldInfo();
++		m_edgesOn = IsPeer(cfg.kind) && cfg.edges && cfg.inputSize == PAD_RECORD_SIZE;   // 0275 (a replay: its recording's, below)
++		m_edgeFrame.clear();
++		m_est = EdgeStats();
+ 		m_adv.Reset(IsMesh(cfg) ? cfg.peerMuxes.size() : 0);   // 0220
+ 		m_peerDelay.assign(IsMesh(cfg) ? cfg.peerMuxes.size() : 0, 0);
+ 		if (cfg.localSlot >= 0 && cfg.localSlot < (int)m_peerDelay.size())
+@@ -3517,7 +3553,8 @@ namespace Smash4Net
+ 				"pads", "standin",                     // 0147: the recording's controller mapping (the replay plays its ports on its own pads)
+ 				"slot", "players", "mesh",                     // 0220: a recording of 3 - 4 players (its host's slot and count; the ports come from it)
+ 				"~rerunskip",                                  // 0228: the re-run passes' skips (each PC's own)
+-				"looptop" };                                   // 0229: the loop-top order (the replay's checksums still checked)
++				"looptop",                                     // 0229: the loop-top order (the replay's checksums still checked)
++				"edges" };                                     // 0275: the recording's records decoded as it was made (below)
+ 			const std::string bd = Compare(OnlyKeys(cfg.hello, ReplayBuildKeys()), OnlyKeys(m_hello[0], ReplayBuildKeys()));
+ 			const std::string hd = Compare(cfg.hello, m_hello[0], skip);
+ 			skip.insert(skip.end(), ReplayBuildKeys().begin(), ReplayBuildKeys().end());
+@@ -3546,6 +3583,10 @@ namespace Smash4Net
+ 			}
+ 			else if (cfg.replayAnyBuild)
+ 				game->Log("[net] 0130: CEMU_SMASH4_NET_REPLAY_BUILD=any: the recording is from this build (patches and build the same): nothing let through");
++			{
++				const auto keys = ParseKeys(m_hello[0]);   // 0275: a recording made with the edges coded is decoded the same way
++				m_edgesOn = cfg.inputSize == PAD_RECORD_SIZE && keys.count("edges") && keys.at("edges") == "on";
++			}
+ 			m_src = std::move(source);
+ 			m_active = true;
+ 			game->Agreed(m_hello[0], m_hello[1]);
+@@ -4521,6 +4562,13 @@ namespace Smash4Net
+ 				End("the events don't follow the mapping: " + p.error);
+ 				return Result::Ended;
+ 			}
++			if (m_edgesOn)
++			{
++				for (FrameInput& in : p.rolling)       // 0275: the records as the game reads them, in GekkoNet's order (the re-run frames, the live one)
++					EdgeDecode(in);
++				if (p.live)
++					EdgeDecode(p.liveIn);
++			}
+ 			for (size_t i : p.held)
+ 			{
+ 				if (!AnswerHeld(events[i]))
+@@ -4812,9 +4860,25 @@ namespace Smash4Net
+ 		if (!m_active || !m_started || !m_src || !IsPeer(m_cfg.kind) || d <= m_cfg.delay || d > 8)
+ 			return false;
+ 		const uint32_t g = GekkoDelay(d, m_cfg.late);  // 0143: GekkoNet's local delay (d - 1 with the late input)
++		// 0275: GekkoNet repeats its last record, the coded one: decoded against itself its edges are the coded bytes, so the mirror's
++		// copies (the side channel's) are the last record with the edges it was sent with, not the read's own
++		std::vector<uint8_t> copy;
++		if (m_edgesOn && m_cfg.inputSize == PAD_RECORD_SIZE && m_mirror.Last() >= 0)
++		{
++			copy.assign(PAD_RECORD_SIZE, 0);
++			uint8_t prev[PAD_RECORD_SIZE];
++			const int last = m_mirror.Last();
++			if (m_mirror.Get(last, copy.data()))
++				EdgeCode(copy.data(), last > 0 && m_mirror.Get(last - 1, prev) ? EdgePrevHold(prev) : 0);
++			else
++				copy.clear();
++		}
+ 		m_src->SetLocalDelay(g);
+ 		std::vector<int> taken;
+ 		m_mirror.SetDelay(g, &taken);
++		if (!copy.empty())
++			for (int t : taken)
++				m_mirror.Put(t, copy.data());
+ 		m_cfg.delay = d;
+ 		SideSend(taken);                               // (the repeats are records GekkoNet sends too)
+ 		return true;
+@@ -4854,6 +4918,21 @@ namespace Smash4Net
+ 		}
+ 		std::vector<int> taken;
+ 		const int f = m_mirror.AddLocal(current, input, &taken);
++		std::vector<uint8_t> coded;
++		if (m_edgesOn && f >= 0 && m_cfg.inputSize == PAD_RECORD_SIZE)
++		{
++			// 0275: the record as GekkoNet carries it: its edges against the record GekkoNet took before it (the mirror's frame f - 1: the
++			// delay's fillers, or the last read). The mirror and the side channel keep the read's own bytes
++			uint8_t prev[PAD_RECORD_SIZE];
++			const bool have = f > 0 && m_mirror.Get(f - 1, prev);
++			coded.assign(input, input + PAD_RECORD_SIZE);
++			if (EdgeCode(coded.data(), have ? EdgePrevHold(prev) : 0))
++				m_est.codedEdges++;
++			if (EdgeResidual(coded.data()))
++				m_est.codedResidual++;
++			m_est.coded++;
++			input = coded.data();
++		}
+ 		m_src->AddLocalInput(input);
+ 		if (late)
+ 			(f >= 0 ? m_lst.addsRead : m_lst.addsReadLeft)++;
+@@ -4899,6 +4978,34 @@ namespace Smash4Net
+ 		}
+ 	}
+ 
++	// 0275: each player's record of frame in.frame decoded against that player's record of frame in.frame - 1 as GekkoNet last advanced it
++	// (kept here); GekkoNet re-runs every frame from the first one whose input changed, so that is always this timeline's
++	void Session::EdgeDecode(FrameInput& in)
++	{
++		const uint32_t n = m_cfg.inputSize ? (uint32_t)in.bytes.size() / PAD_RECORD_SIZE : 0;
++		if (m_cfg.inputSize != PAD_RECORD_SIZE || !n || in.frame < 0)
++			return;
++		if (m_edgeFrame.size() != (size_t)EDGE_RING)
++		{
++			m_edgeFrame.assign(EDGE_RING, -1);
++			m_edgeIn.assign((size_t)EDGE_RING * MAX_PLAYERS * PAD_RECORD_SIZE, 0);
++		}
++		const size_t stride = (size_t)MAX_PLAYERS * PAD_RECORD_SIZE;
++		const int pf = in.frame - 1;
++		const bool have = pf >= 0 && m_edgeFrame[(size_t)pf % EDGE_RING] == pf;
++		if (pf >= 0 && !have)
++			m_est.noHistory++;
++		const uint8_t* prev = have ? m_edgeIn.data() + ((size_t)pf % EDGE_RING) * stride : nullptr;
++		for (uint32_t i = 0; i < n && i < MAX_PLAYERS; i++)
++			if (EdgeCode(in.bytes.data() + i * PAD_RECORD_SIZE, prev ? EdgePrevHold(prev + i * PAD_RECORD_SIZE) : 0))
++				m_est.decodedEdges++;
++		m_est.decoded++;
++		const size_t at = ((size_t)in.frame % EDGE_RING) * stride;
++		memset(m_edgeIn.data() + at, 0, stride);
++		memcpy(m_edgeIn.data() + at, in.bytes.data(), std::min(in.bytes.size(), stride));
++		m_edgeFrame[(size_t)in.frame % EDGE_RING] = in.frame;
++	}
++
+ 	int Session::AddLocalLate(const uint8_t* input)
+ 	{
+ 		if (!m_active || !m_src || m_cfg.late != Late::On || m_liveFrame < 0 || m_lateAddedIn == m_liveFrame)
+diff --git a/src/Cafe/Smash4/Smash4Net.h b/src/Cafe/Smash4/Smash4Net.h
+index 90f61ce..e7b24a0 100644
+--- a/src/Cafe/Smash4/Smash4Net.h
++++ b/src/Cafe/Smash4/Smash4Net.h
+@@ -288,6 +288,10 @@ namespace Smash4Net
+ 		// delay may be in this session (0: no cap, 8 as before). Session clamps every delay it takes to it: the one it starts with, the
+ 		// hold's decision (Game::HoldDelay, a room's 'S'), RaiseLocalDelay (0137's raise); the probe sets 4 for a Smash Run field or final
+ 		uint32_t delayCap = 0;
++		// 0275: the records' button edges carried as the hold's change (EdgeCode): GekkoNet's repeat of the last record then predicts the
++		// buttons held and no new press or release (Host / Join; agreed in the hello's "edges=on", a mix refused; a replay takes its
++		// recording's). CEMU_SMASH4_NET_EDGES=on (default) / off
++		bool edges = false;
+ 		SimLink sim;
+ 		uint32_t simSeed = 1;
+ 		uint32_t barrierTimeoutMs = 600000; // the frame-0 barrier: the agreement and GekkoNet's start (CEMU_SMASH4_NET_WAIT)
+@@ -409,6 +413,7 @@ namespace Smash4Net
+ 		uint32_t Delay() const { return m_delay; }
+ 		int Last() const { return m_last; }          // the last frame taken (-1: none)
+ 		bool Get(int frame, uint8_t* out) const;     // the record taken for `frame` (false: none, or let go of)
++		bool Put(int frame, const uint8_t* in);        // 0275: a taken frame's record replaced (GekkoNet's copies of a coded record)
+ 	private:
+ 		bool Add(int frame, const uint8_t* input);
+ 		uint32_t m_size = 0, m_delay = 0;
+@@ -516,6 +521,17 @@ namespace Smash4Net
+ 	// the fewest whole frames that leave at most `margin` frames of the one-way trip for rollbacks to cover; margin 1.75 there, 0 is
+ 	// 0137's rule)
+ 	uint32_t AutoDelay(float avgRttMs, uint32_t lo, uint32_t hi, float margin = 0.f);
++	// 0275: the button edges of a pad record as sent to GekkoNet. A VPAD / KPAD record with a sample carries hold, trig and release
++	// ([4..16), big-endian); the game's pad library makes trig = hold & ~the last hold and release = the last hold & ~hold, so GekkoNet's
++	// prediction (the last record repeated) predicts a press or release again on every frame after it: a second correction each time.
++	// On the wire trig and release are XORed with what the hold's change gives against the same player's previous record in GekkoNet's
++	// buffer (prevHold, EdgePrevHold): 0 for every ordinary read, so a repeated record predicts the buttons held and no new edge. The
++	// same XOR decodes it (EdgeCode is its own inverse). The hold, the kind, the flags and the sticks are untouched: the bytes the game
++	// gets are exactly the read's (the stick values as read, nothing rounded). Both PCs decode the same bytes with the same history
++	// (a frame's previous record is always the confirmed one or a re-run redoes the frame), so the simulation is the same everywhere
++	uint32_t EdgePrevHold(const uint8_t* prev);          // the hold of a VPAD / KPAD record with a sample (0: none, a filler, no sample)
++	bool EdgeCode(uint8_t* rec, uint32_t prevHold);      // in place; true: the record's trig / release bytes changed (an edge)
++	bool EdgeResidual(const uint8_t* coded);             // a coded record whose trig / release aren't the hold's change (not 0)
+ 	// 0274: d within Config::delayCap (0: no cap)
+ 	inline uint32_t CapDelay(uint32_t d, uint32_t cap) { return cap && d > cap ? cap : d; }
+ 	constexpr uint32_t SMASHRUN_DELAY_CAP = 4;    // 0274: Smash Run's most frames (field and final)
+@@ -1271,6 +1287,10 @@ namespace Smash4Net
+ 		bool LateChannel() const { return m_lateChannel; }
+ 		int LiveFrame() const { return m_liveFrame; }   // 0143: the frame the last boundary made live (-1: none)
+ 		const LateStats& GetLateStats() const { return m_lst; }
++		// 0275: the edge coding's counts (records coded here, decoded from GekkoNet; residuals: edges not the hold's change)
++		struct EdgeStats { uint64_t coded = 0, codedEdges = 0, codedResidual = 0, decoded = 0, decodedEdges = 0, noHistory = 0; };
++		const EdgeStats& GetEdgeStats() const { return m_est; }
++		bool EdgesOn() const { return m_edgesOn; }
+ 		const LinkStats* GetLinkStats() const { const Link* l = FirstLink(); return l ? &l->Stats() : nullptr; }
+ 		uint32_t GekkoLocalDelay() const { return GekkoDelay(m_cfg.delay, m_cfg.late); }
+ 		// lingerMs: GekkoNet polled that long first (the other side's last inputs; the match's end); 0231: with cfg.lingerOnFrames the
+@@ -1384,6 +1404,14 @@ namespace Smash4Net
+ 		bool TakeAbort();
+ 		// 0143
+ 		LocalInputMirror m_mirror;
++		// 0275: the edge coding (m_edgesOn: this session's records coded); the decoded input of each frame GekkoNet advanced last (by
++		// frame % EDGE_RING), the history each frame's decode takes its players' previous records from
++		static constexpr int EDGE_RING = 128;
++		bool m_edgesOn = false;
++		std::vector<int> m_edgeFrame;
++		std::vector<uint8_t> m_edgeIn;
++		EdgeStats m_est;
++		void EdgeDecode(FrameInput& in);
+ 		bool m_lateChannel = false;
+ 		int m_liveFrame = -1;                           // the frame the last boundary made live (-1: the last boundary didn't)
+ 		int m_lateAddedIn = -1;                         // the live frame a late add was made in
+diff --git a/src/Cafe/Smash4/Smash4Probe.cpp b/src/Cafe/Smash4/Smash4Probe.cpp
+index 04d6e36..3f2f7d2 100644
+--- a/src/Cafe/Smash4/Smash4Probe.cpp
++++ b/src/Cafe/Smash4/Smash4Probe.cpp
+@@ -4539,6 +4539,22 @@ namespace Smash4Probe
+ 		uint64 gRetaken = 0, gDiffer = 0, depth[4] = {};
+ 	};
+ 	static RbNdStats s_ndSt;
++	// 0275: corrections whose records differ only in a press's or release's edge bytes (trig / release; the holds, sticks and flags the
++	// same): GekkoNet's repeat of a press or release; with the edges coded (CEMU_SMASH4_NET_EDGES=on) there should be none
++	static uint64 s_ndEdgeOnly = 0;
++	static bool RbNdEdgeOnly(const uint8* a, const uint8* b, uint32 players)
++	{
++		bool edge = false;
++		for (uint32 p = 0; p < players; p++)
++		{
++			const uint8* x = a + p * 32;
++			const uint8* y = b + p * 32;
++			if (x[0] != y[0] || memcmp(x + 2, y + 2, 6) != 0 || memcmp(x + 16, y + 16, 16) != 0)
++				return false;
++			edge = edge || memcmp(x + 8, y + 8, 8) != 0;
++		}
++		return edge;
++	}
+ 	static int s_ndCurKind = -1;                       // the latest correction's kind (-1: none)
+ 	static bool s_ndCurChanged = false;
+ 	static float RbNdBeF32(const uint8* p)
+@@ -22357,6 +22373,7 @@ namespace Smash4Probe
+ 		s_netGs = RbNetGameStats();
+ 		s_ntSt = RbNtStats();                         // 0136
+ 		s_ndSt = RbNdStats();                         // 0137
++		s_ndEdgeOnly = 0;                             // 0275
+ 		s_ndCurKind = -1;
+ 		s_ndCurChanged = false;
+ 		s_netDelayDecided = false;
+@@ -23149,6 +23166,7 @@ namespace Smash4Probe
+ 			GraphicPacksAllText(), s_netBuildId.empty() ? std::string() : "~build=" + s_netBuildId + "\n") +   // 0151; 0177: ~build
+ 			(s_netTagFrame ? "" : "tag=input\n") +   // 0136: the records untagged (CEMU_SMASH4_NET_TAG=frame: no line, as 0125 - 0135)
+ 			(Smash4Net::IsPeer(s_netCfg.kind) && !s_netTagFrame ? fmt::format("late={}\n", Smash4Net::LateName(s_netCfg.late)) : std::string()) + // 0143: a mix refused
++			(Smash4Net::IsPeer(s_netCfg.kind) && s_netCfg.edges ? "edges=on\n" : "") +   // 0275: a mix refused (a replay decodes as its recording)
+ 			(s_cdOn ? fmt::format("countdown=free:{}\n", s_cdControlAt) : std::string()) +  // 0145: a mix refused (a replay skips it)
+ 			fmt::format("~rerunskip={}\n", RbXsModeName()) +   // 0228: each PC's own (information: a re-run pass's skips change no state)
+ 			(s_lpApplied ? "looptop=on\n" : "") +    // 0229: a mix refused (a replay skips it)
+@@ -23948,7 +23966,11 @@ namespace Smash4Probe
+ 				{
+ 					const uint32 nb = RbNetInBytes();       // 0220: every port's (64 with two)
+ 					if (ndKind < 0 && RbHave(F) && RbRec(F).netInOk && in.bytes.size() >= nb)
++					{
+ 						ndKind = RbNdKind(RbRec(F).netIn, in.bytes.data());
++						if (ndKind == 0 && RbNdEdgeOnly(RbRec(F).netIn, in.bytes.data(), s_netPlayers))
++							s_ndEdgeOnly++;           // 0275
++					}
+ 					// 0127: both ports' records of the frame (the batch re-runs it with them)
+ 					const bool d = !RbHave(F) || !RbRec(F).netInOk || in.bytes.size() < nb || memcmp(RbRec(F).netIn, in.bytes.data(), nb) != 0;
+ 					differ = differ || d;
+@@ -24295,6 +24317,14 @@ namespace Smash4Probe
+ 				"auto, not decided yet", d.kind[0], d.kindChanged[0], d.kind[1], d.kindChanged[1], d.kind[2], d.kindChanged[2], d.kind[3],
+ 				d.kindChanged[3], d.kind[4], d.kindChanged[4], d.kind[5], d.gRetaken, d.gDiffer, s_netTagFrame ? " (none in frame mode: a re-run "
+ 				"is compared with its first run, the Q lines)" : "", d.depth[0], d.depth[1], d.depth[2], d.depth[3]);
++			{
++				const Smash4Net::Session::EdgeStats& e = s_net.GetEdgeStats();   // 0275
++				Log("[net] {} frame {}: 0275: the records' button edges {}; corrections by buttons {}, of them a press's or release's edge only (the "
++					"holds the same: GekkoNet's repeat of it) {}; this side's records coded {} (with an edge {}, not the hold's change {}), GekkoNet's "
++					"decoded {} (edges {}, no previous frame {})", when, s_frame, s_net.EdgesOn() ? "coded as the hold's change (CEMU_SMASH4_NET_EDGES=on)" :
++					"as read (CEMU_SMASH4_NET_EDGES=off, or a replay of a recording without them)", d.kind[0], s_ndEdgeOnly, e.coded, e.codedEdges,
++					e.codedResidual, e.decoded, e.decodedEdges, e.noHistory);
++			}
+ 			RbPuLog(when);                            // 0139
+ 			RbLtLog(when);                            // 0143
+ 			DpLog(when);                              // 0143
+@@ -30199,6 +30229,13 @@ namespace Smash4Probe
+ 				s_netCfg.delay = s_netDelayMin;       // 0139: auto starts at its floor and is raised before GO
+ 			}
+ 			s_netDelayBase = s_netCfg.delay + 1;
++			{
++				// 0275: the records' button edges as the hold's change on the wire (a press or release predicted once, not again every frame)
++				const char* ed = Setting("CEMU_SMASH4_NET_EDGES");
++				s_netCfg.edges = !(ed && *ed && (IEq(ed, "off") || !strcmp(ed, "0")));
++				if (ed && *ed && s_netCfg.edges && !IEq(ed, "on") && strcmp(ed, "1"))
++					Log("[net] CEMU_SMASH4_NET_EDGES={}: not on / off; on", ed);
++			}
+ 			if (ParseEnv("CEMU_SMASH4_NET_WINDOW", v))
+ 				s_netCfg.window = std::min<uint32>(v, 8);
+ 			if (const char* sm = Setting("CEMU_SMASH4_NET_SIM"); sm && *sm && !Smash4Net::SimLink::Parse(sm, s_netCfg.sim))

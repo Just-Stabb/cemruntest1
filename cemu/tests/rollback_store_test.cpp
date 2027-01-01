@@ -243,6 +243,11 @@
 // (again for 3 s), a key that differs or none in the wait refused; junk / not together / another match's messages not taken; the final's
 // session (the match's second arming seed): "srfinal=" in its hello, the agreement bounded, its notice's words, its end; the final's end
 // back to the room; not started; the S1 mask; the summary line).
+// 0274: Smash Run's input delay at most 4 (TestSmashRunDelay0274: the sro header modelled; a fixed 6 -> 4 with its line, 3 / 4 kept, the
+// run set up, not in a room / a replay / the cave off / another mode: no cap; the final's test; the auto floor; SrdCapRaise; the summary).
+// 0275: the pad records' edges as the hold's change (TestEdges0275: CEMU_SMASH4_NET_EDGES, the hello's edges=on and a mix refused, 0137's
+// edge-only count; the two processes over N4's link with the guest's taps and its pad's edges as KPADRead makes them (g_guestPadEdges),
+// the edges off and on: the same frames and records, no desync, no edge-only correction with them on; the recording played back).
 // Build and run against a Cemu tree with patches 0101-0236 applied (cemu/patches/0*.patch): cemu/tests/run_rollback_store_test.sh CEMU_TREE FMT_INCLUDE
 #include "Cafe/Smash4/Smash4Probe.cpp"
 #include "Cafe/Smash4/Smash4NetName.cpp"             // 0183: the player name setting
@@ -5174,15 +5179,27 @@ static uint16 g_gamePort = 0;
 static bool g_gameHost = true;
 static bool g_guestTaps = false;                     // 0136: a one-frame button press every 7 frames (a frame after a misprediction re-run with the same records)
 
+static bool g_guestPadEdges = false;                  // 0275: trig / release the hold's change from the frame before (as KPADRead makes them)
+static uint32 GuestHold(uint64 k)
+{
+	return ((k / 9) % 4 ? 1u << ((k / 9) % 4 + 3) : 0) | (g_guestTaps && k % 7 == 3 ? 1u << 12 : 0);
+}
 static void GuestKpad(uint64 k, uint8* buf)
 {
 	memset(buf, 0, KPAD_STATUS_SIZE);
 	buf[0x5C] = 31;                                   // a Pro Controller (Cemu's KPAD_DEV_PRO), its data format
 	buf[0x5F] = 1;
-	const uint32 hold = ((k / 9) % 4 ? 1u << ((k / 9) % 4 + 3) : 0) | (g_guestTaps && k % 7 == 3 ? 1u << 12 : 0);
+	const uint32 hold = GuestHold(k);
 	auto be32 = [&](uint32 at, uint32 v) { buf[at] = (uint8)(v >> 24); buf[at + 1] = (uint8)(v >> 16); buf[at + 2] = (uint8)(v >> 8); buf[at + 3] = (uint8)v; };
 	be32(0x60, hold);
-	be32(0x64, k % 9 == 0 ? hold : 0);
+	if (g_guestPadEdges)
+	{
+		const uint32 ph = k ? GuestHold(k - 1) : 0;
+		be32(0x64, hold & ~ph);
+		be32(0x68, ph & ~hold);
+	}
+	else
+		be32(0x64, k % 9 == 0 ? hold : 0);
 	const float x = ((sint32)((k / 11) % 3) - 1) * 0.5f;
 	uint32 xb;
 	memcpy(&xb, &x, 4);
@@ -5457,6 +5474,7 @@ static bool g_gameTagFrame = true;                    // 0136: TestGame0127 - 01
 static bool g_gameDelayAuto = false;                  // 0137: CEMU_SMASH4_NET_DELAY=auto (TestGame0137 only)
 static float g_gameMargin = 0.f;                      // 0139: CEMU_SMASH4_NET_ROLLBACK_MARGIN (0: 0137's rule; TestGame0139 1.75)
 static Smash4Net::Late g_gameLate = Smash4Net::Late::Off;   // 0143: CEMU_SMASH4_NET_LATE (the tests before 0143's with 0142's input path)
+static bool g_gameEdges = false;                      // 0275: CEMU_SMASH4_NET_EDGES (the tests before 0275's with the records as read)
 
 static void GameSetup(Smash4Net::Kind kind, uint64 frames, const Smash4Net::SimLink& sim, const std::string& rec)
 {
@@ -5485,6 +5503,7 @@ static void GameSetup(Smash4Net::Kind kind, uint64 frames, const Smash4Net::SimL
 	s_netRbMargin = g_gameMargin;
 	s_netDelayBase = 0;
 	s_netCfg.late = g_gameLate;                       // 0143
+	s_netCfg.edges = g_gameEdges;                     // 0275
 	s_ndFrom = 20;                                    // 0143: the decision's samples from frame 20 (one is enough), at 50 with what there is
 	s_ndBy = 50;
 	s_ndMinSamples = 1;
@@ -5535,6 +5554,11 @@ static std::string GameSideText()
 			"K ltNoopLoads {}\nK ltNoopFrames {}\nK ltSideSent {}\nK ltChannelAt {}\nK ltGekkoDelay {}\n", s_ltSt.readAdds, s_ltSt.readLeft, s_ltSt.stepAdds,
 			s_ltSt.stepLeft, s_ltSt.lcLines, s_ltSt.lnLines, s_ltSt.lnFrames, l.addsBoundary, l.catches, l.wouldCatch, l.looked, l.sideMissing, l.sideSame,
 			l.confirmed, l.differed, l.unconfirmed, l.noopLoads, l.noopFrames, l.sideSent, s_netLateChannelAt, Smash4Net::GekkoDelay(s_netCfg.delay, s_netCfg.late));
+	}
+	{
+		const auto& e = s_net.GetEdgeStats();         // 0275
+		t += fmt::format("K edgesOn {}\nK edgeCoded {}\nK edgeCodedEdges {}\nK edgeResidual {}\nK edgeDecoded {}\nK edgeDecodedEdges {}\nK edgeNoHistory {}\n"
+			"K ndEdgeOnly {}\n", s_net.EdgesOn() ? 1 : 0, e.coded, e.codedEdges, e.codedResidual, e.decoded, e.decodedEdges, e.noHistory, s_ndEdgeOnly);
 	}
 	for (auto& [f, h] : g_ran)
 		t += fmt::format("L {} {:08x} {:08x}\n", f, h.first, h.second);
@@ -44514,6 +44538,263 @@ static void TestPassProfile0270()
 	printf("0270 the pass profile: ok\n");
 }
 
+// 0275: the records' button edges on the wire as the hold's change (CEMU_SMASH4_NET_EDGES, on by default): the setting and the hello,
+// 0137's corrections of an edge only (RbNdEdgeOnly), then the two processes over N4's link with the guest's taps, the edges off and on:
+// the same frames and records on both sides, no desync, the coded records decoded with their previous frame's; the recording played back
+static void TestEdges0275()
+{
+	using Smash4Net::Kind;
+	// the setting, the hello
+	setenv("CEMU_SMASH4_NET", "host", 1);
+	unsetenv("CEMU_SMASH4_NET_EDGES");
+	RbNetReadSettings();
+	CHECK(s_netCfg.edges);
+	s_netHashes = "rpx=0\n";
+	const std::string hOn = RbNetHello();
+	setenv("CEMU_SMASH4_NET_EDGES", "off", 1);
+	RbNetReadSettings();
+	CHECK(!s_netCfg.edges);
+	const std::string hOff = RbNetHello();
+	setenv("CEMU_SMASH4_NET_EDGES", "1", 1);
+	RbNetReadSettings();
+	CHECK(s_netCfg.edges);
+	unsetenv("CEMU_SMASH4_NET_EDGES");
+	unsetenv("CEMU_SMASH4_NET");
+	CHECK(hOn.find("\nedges=on\n") != std::string::npos && hOff.find("edges=") == std::string::npos);
+	CHECK(Smash4Net::Compare(hOn, hOff).find("edges") != std::string::npos);
+	// an edge-only correction: the trig / release bytes alone (a port's); a hold or a stick too: not
+	{
+		uint8 a[64] = {}, b[64] = {};
+		a[0] = b[0] = a[32] = b[32] = 1;
+		a[7] = b[7] = 0x10;
+		a[11] = 0x10;
+		CHECK(RbNdEdgeOnly(a, b, 2) && RbNdKind(a, b) == 0);
+		b[7] = 0;
+		CHECK(!RbNdEdgeOnly(a, b, 2));
+		b[7] = 0x10;
+		a[40] = 0x40;
+		a[32 + 16] = 0x3F;
+		CHECK(!RbNdEdgeOnly(a, b, 2));
+		CHECK(!RbNdEdgeOnly(b, b, 2));
+	}
+	g_fakeFiles = { { "/internal/current_title/code/cross_f.rpx", std::string(5000, 'r') }, { "/internal/current_title/code/app.xml", "<app/>" },
+		{ "/vol/content/patch/data/fighter/donkey.bin", std::string(300, 'd') }, { "/vol/content/patch/data/stage.bin", "stage" } };
+	s_netHashes.clear();
+	PPCInterpreter_t cpu{};
+	const uint64 N = 220, M = N - 30;
+	std::error_code ec;
+	const std::string rec = ActiveSettings::GetUserDataPath("rbtest_0275_edges.bin").string();
+	Smash4Net::SimLink sim;
+	CHECK(Smash4Net::SimLink::Parse("50,10,1", sim));
+	GameSide g[2][2];                                 // [edges off, on][host, guest]
+	g_gameTagFrame = false;
+	g_guestTaps = true;
+	g_guestPadEdges = true;                           // the guest's pad as KPADRead makes it (the host's tape: any bytes, coded all the same)
+	g_gameDelayAuto = false;
+	const uint32 from0 = s_rbFrom;
+	for (int on = 0; on < 2; on++)
+	{
+		g_gamePort = (uint16)(49400 + (getpid() % 1000) * 8 + on * 2);
+		g_gameEdges = on != 0;
+		fs::remove(rec, ec);
+		ForkSides([&](bool host) {
+			GameSetup(host ? Kind::Host : Kind::Join, N, sim, on ? rec : "");
+			s_rbFrom = 60;
+			GameRun(cpu, 1, N, 16);
+			RbNetEnd("the match ended");
+		}, g[on]);
+		const uint64 same = SameFrames(g[on][0], g[on][1], 3, M), tsame = TakenSame(g[on][0], g[on][1], 3, M);
+		CHECK(same == M - 2 && tsame == M - 2);
+		for (int p = 0; p < 2; p++)
+		{
+			GameSide& s = g[on][p];
+			CHECK(s.k.at("started") == 1 && s.k.at("desyncs") == 0 && s.k.at("tokenBad") == 0 && s.k.at("declinedNeeded") == 0);
+			CHECK(s.k.at("closeMismatch") == 0 && s.result.find("with no desync") != std::string::npos);
+			CHECK(s.k["edgesOn"] == on && (on ? s.k["edgeCoded"] >= (sint64)N - 10 && s.k["edgeDecoded"] >= (sint64)N - 10 && s.k["edgeNoHistory"] == 0 :
+				s.k["edgeCoded"] == 0 && s.k["edgeDecoded"] == 0));
+			// the records each frame ran with: the same on both sides
+			uint64 rs = 0;
+			for (uint64 f = 3; f <= M; f++)
+				rs += g[on][0].ran[0].count(f) && g[on][1].ran[0].count(f) && g[on][0].ran[0][f] == g[on][1].ran[0][f] && g[on][0].ran[1][f] == g[on][1].ran[1][f];
+			CHECK(rs == M - 2);
+		}
+		// the host's corrections of the guest's records: with the edges coded never an edge alone (a press or release GekkoNet repeated)
+		CHECK(on ? g[on][0].k["ndEdgeOnly"] == 0 && g[on][0].k["edgeDecodedEdges"] > 20 : g[on][0].k["ndEdgeOnly"] > 0);
+		CHECK(!on || g[on][1].k["edgeResidual"] == 0);  // (the guest's reads: every edge the hold's change)
+		printf("game (0275): CEMU_SMASH4_NET_EDGES=%s over %s: %llu frames the same on both sides; loads %lld / %lld; corrections by buttons %lld / %lld "
+			"(an edge only %lld / %lld); records coded %lld / %lld (with an edge %lld / %lld, not the hold's change %lld / %lld), decoded %lld / %lld\n",
+			on ? "on" : "off", sim.Text().c_str(), (unsigned long long)same, (long long)g[on][0].k["loads"], (long long)g[on][1].k["loads"],
+			(long long)g[on][0].k["ndButtons"], (long long)g[on][1].k["ndButtons"], (long long)g[on][0].k["ndEdgeOnly"], (long long)g[on][1].k["ndEdgeOnly"],
+			(long long)g[on][0].k["edgeCoded"], (long long)g[on][1].k["edgeCoded"], (long long)g[on][0].k["edgeCodedEdges"],
+			(long long)g[on][1].k["edgeCodedEdges"], (long long)g[on][0].k["edgeResidual"], (long long)g[on][1].k["edgeResidual"],
+			(long long)g[on][0].k["edgeDecoded"], (long long)g[on][1].k["edgeDecoded"]);
+	}
+	// the same game either way (the inputs the game read are the same records)
+	{
+		uint64 both = 0;
+		for (uint64 f = 3; f <= M; f++)
+			both += g[0][0].ran[1].count(f) && g[1][0].ran[1].count(f) && g[0][0].ran[1][f] == g[1][0].ran[1][f];
+		CHECK(both == M - 2);
+	}
+	// the recording with the edges coded played back (decoded as its hello says)
+	g_gameEdges = false;
+	GameSetup(Kind::Replay, N, Smash4Net::SimLink(), rec);
+	GameRun(cpu, 1, N);
+	RbNetEnd("the match ended");
+	{
+		GameSide rp = ParseGameSide(GameSideText());
+		CHECK(SameFrames(g[1][0], rp, 3, M) == M - 2 && TakenSame(g[1][0], rp, 3, M) == M - 2 && s_netSt.desyncs == 0 && rp.k["started"] == 1);
+		CHECK(rp.k["edgesOn"] == 1 && s_netResult.find("ended") == 0 && s_netResult.find("differs") == std::string::npos);
+		printf("game (0275): the recording with the edges coded played back: \"%s\"\n", s_netResult.c_str());
+	}
+	s_rbFrom = from0;
+	g_guestTaps = false;
+	g_guestPadEdges = false;
+	g_gameTagFrame = true;
+	fs::remove(rec, ec);
+	for (int si = 1; si <= 9; si++)
+		for (uint64 f = 0; f <= N; f++)
+			fs::remove(ActiveSettings::GetUserDataPath(fmt::format("smash4_dump_s{}_f{}.bin", si, f)), ec);
+	fs::remove(ActiveSettings::GetUserDataPath("smash4_net_result.txt"), ec);
+	s_netChecksumFn = nullptr;
+	s_rbMode = RB_OFF;
+	s_tapeMode = 0;
+	s_replayOn = false;
+	s_active = false;
+	s_session = false;
+	s_frame = 0;
+	s_matchOver = false;
+	s_netTagFrame = false;
+	s_netCfg = Smash4Net::Config();
+	printf("0275 the records' button edges as the hold's change: ok\n");
+}
+
+// 0274: Smash Run's input delay at most 4 (the room's field: the smashrun_online cave's sro +5 / +0x14; the final: 0267's session)
+static void TestSmashRunDelay0274()
+{
+	const std::string lp = ActiveSettings::GetUserDataPath("rbtest_0274_srd.log").string();
+	if (s_log.is_open())
+		s_log.close();
+	s_log.open(lp, std::ios::trunc);
+	auto has = [&](const std::string& what) {
+		s_log.flush();
+		std::ifstream f(lp);
+		return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()).find(what) != std::string::npos;
+	};
+	const Smash4Net::Config cfg0 = s_netCfg;
+	const bool auto0 = s_netDelayAuto, on0 = s_sroOn;
+	const uint32 at0 = s_sroAt;
+	const uint32 head = RB_SRO_HEAD, sro = 0x04E44DE0, dg = 0x04E44C90, mk = 0x04E44D10;
+	for (uint32 a = head; a < head + 0x1000; a += 4)
+		memory_writeU32(a, 0);
+	memory_writeU32(head, RB_SRO_MAGIC);
+	memory_writeU32(head + 4, 1);
+	memory_writeU32(head + 8, sro);
+	memory_writeU32(head + 0xC, dg);
+	memory_writeU32(head + 0x10, 1);
+	memory_writeU32(head + 0x14, mk);
+	memory_writeU32(head + 0x18, 1);
+	memory_writeU32(head + 0x1C, RB_SRO_SIZE);
+	memory_writeU32(dg, sro + 5), memory_writeU32(dg + 4, 2);
+	memory_writeU32(mk, sro), memory_writeU32(mk + 4, 5);
+	s_sroOn = true;
+	s_sroAt = 0;
+	s_sroNoCaveSaid = false;
+	CHECK(SroFind() == sro);
+	memory_writeU32(sro, RB_SRO_CEMU);
+	memory_writeU8(sro + 4, 1);                          // in a room
+	auto run = [&](Smash4Net::Kind kind, uint32 delay) {
+		s_netCfg.kind = kind;
+		s_netCfg.delay = delay;
+		s_netCfg.delayCap = 0;
+		Smash4Net::Config cfg = s_netCfg;
+		SrdSessionCfg(cfg);
+		return cfg;
+	};
+	// 1. the room's battle type is Smash Run (sro +5): a fixed 6 (a bat / the lobby's box) is 4, in the config and the probe's own
+	s_netDelayAuto = false;
+	memory_writeU8(sro + 5, 1);
+	memory_writeU32(sro + 0x14, 0);
+	Smash4Net::Config c = run(Smash4Net::Kind::Host, 6);
+	CHECK(c.delay == 4 && c.delayCap == 4 && s_netCfg.delay == 4 && s_netCfg.delayCap == 4);
+	CHECK(has("[net] 0274: input delay 6 asked for (CEMU_SMASH4_NET_DELAY or the lobby's box), at most 4 in Smash Run: 4") &&
+		has("is a Smash Run run (the room's battle type is Smash Run (the smashrun_online cave's sro +5)): its input delay at most 4 frames (now 4; fixed)"));
+	// 2. at or below the cap: kept (3, 4); the guest the same
+	c = run(Smash4Net::Kind::Join, 3);
+	CHECK(c.delay == 3 && c.delayCap == 4);
+	c = run(Smash4Net::Kind::Host, 4);
+	CHECK(c.delay == 4 && c.delayCap == 4);
+	// 3. the run set up (sro +0x14) with the type byte clear: capped; neither: no cap (Stock, Time: as before, 8 the most)
+	memory_writeU8(sro + 5, 0);
+	memory_writeU32(sro + 0x14, 1);
+	c = run(Smash4Net::Kind::Join, 8);
+	CHECK(c.delay == 4 && c.delayCap == 4 && has("(the room's run is set up (sro +0x14))"));
+	memory_writeU32(sro + 0x14, 0);
+	c = run(Smash4Net::Kind::Host, 6);
+	CHECK(c.delay == 6 && c.delayCap == 0 && s_netCfg.delay == 6 && s_netCfg.delayCap == 0);
+	// 4. not in a room (sro +4 0), a replay, the cave off: no cap
+	memory_writeU8(sro + 5, 1);
+	memory_writeU8(sro + 4, 0);
+	c = run(Smash4Net::Kind::Host, 6);
+	CHECK(c.delay == 6 && c.delayCap == 0);
+	memory_writeU8(sro + 4, 1);
+	c = run(Smash4Net::Kind::Replay, 6);
+	CHECK(c.delay == 6 && c.delayCap == 0);
+	s_sroOn = false;
+	c = run(Smash4Net::Kind::Host, 6);
+	CHECK(c.delay == 6 && c.delayCap == 0);
+	s_sroOn = true;
+	// 4b. the room's final (0267: its session's test, before SrfSessionCfg has run): capped, the cave's bytes aside
+	{
+		const bool rmmOn0 = s_rmmOn, mark0 = s_rmmMark.load(), goHave0 = s_srfGoHave, srfOn0 = s_srfOn;
+		const uint32 arms0 = s_rmmArms, goK0 = s_srfGoK;
+		s_sroOn = false;
+		s_srfOn = s_rmmOn = true;
+		s_rmmMark = true;
+		s_rmmArms = 2;
+		s_srfGoHave = true;
+		s_srfGoK = s_rmmAg.k;
+		c = run(Smash4Net::Kind::Join, 6);
+		CHECK(c.delay == 4 && c.delayCap == 4 && has("(the room's Smash Run final (0267))"));
+		s_srfGoK = s_rmmAg.k + 1;                       // another match's final
+		c = run(Smash4Net::Kind::Join, 6);
+		CHECK(c.delay == 6 && c.delayCap == 0);
+		s_rmmOn = rmmOn0;
+		s_rmmMark = mark0;
+		s_srfGoHave = goHave0;
+		s_srfOn = srfOn0;
+		s_rmmArms = arms0;
+		s_srfGoK = goK0;
+		s_sroOn = true;
+	}
+	// 5. the auto delay: its floor above the cap is clamped; 0137's raise (RbNdDecide) clamped by SrdCapRaise
+	s_netDelayAuto = true;
+	c = run(Smash4Net::Kind::Host, 5);
+	CHECK(c.delay == 4 && has("input delay 5 asked for (the auto delay's floor, CEMU_SMASH4_NET_DELAY_MIN), at most 4 in Smash Run: 4"));
+	CHECK(SrdCapRaise(6) == 4 && SrdCapRaise(3) == 3 && has("[net] 0274: the auto delay's raise to 6 at most 4 in Smash Run: 4"));
+	s_netCfg.delayCap = 0;
+	CHECK(SrdCapRaise(6) == 6);
+	// 6. the summary's line
+	{
+		const std::string sp = ActiveSettings::GetUserDataPath("rbtest_0274_summary.txt").string();
+		{
+			std::ofstream f(sp, std::ios::trunc);
+			SrdSummary(f);
+		}
+		std::ifstream f(sp);
+		const std::string t((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+		CHECK(t.find("0274 (Smash Run's input delay at most 4): ") == 0 && t.find("with a delay above it asked for") != std::string::npos);
+	}
+	for (uint32 a = head; a < head + 0x1000; a += 4)
+		memory_writeU32(a, 0);
+	s_netCfg = cfg0;
+	s_netDelayAuto = auto0;
+	s_sroOn = on0;
+	s_sroAt = at0;
+	s_log.close();
+	printf("0274 Smash Run's input delay at most 4: ok\n");
+}
+
 int main()
 {
 	memory_base = (uint8*)mmap(nullptr, 0x100000000ull, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -45165,6 +45446,8 @@ int main()
 #ifdef SMASH4_SR_FINAL_0267
 	TestSmashRunFinal0267();                             // 0267: the room's Smash Run final: the key's agreement, its own session
 	TestPassProfile0270();                               // 0270: the pass profile
+	TestSmashRunDelay0274();                             // 0274: Smash Run's input delay at most 4
+	TestEdges0275();                                     // 0275: the button edges as the hold's change
 #endif
 	TestHotReload0244();                                 // 0244
 	TestHotReload0245();                                 // 0245

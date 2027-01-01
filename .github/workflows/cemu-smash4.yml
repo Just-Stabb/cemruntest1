@@ -303,6 +303,22 @@ jobs:
                   assert s in b, s.decode() + " isn't in Cemu_release.exe"
               assert b"(CEMU_SMASH4_HOTRELOAD_PARAMS); a file the game has loaded" not in b, "0244's PARAMS install line is still in Cemu_release.exe"
               print("Cemu_release.exe: hot reload at the training reset only (0272) is in")
+          # 0274: Smash Run's input delay at most 4 frames (the field and the final; every path that sets the delay clamped)
+          if int(last) >= 274:
+              for s in (b"[net] 0274: session {} is a Smash Run run ({}): its input delay at most {} frames",
+                        b"[net] 0274: input delay %u asked for, at most %u in this session (Smash Run): %u",
+                        b"[net] 0274: the hold's input delay %u, at most %u in this session (Smash Run): %u",
+                        b"[net] 0274: the auto delay's raise to {} at most {} in Smash Run: {}",
+                        b"0274 (Smash Run's input delay at most {}): "):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              print("Cemu_release.exe: Smash Run's input delay at most 4 (0274) is in")
+          # 0275: the pad records' trig / release sent as the hold's change (GekkoNet's repeat predicts no second press / release)
+          if int(last) >= 275:
+              for s in (b"CEMU_SMASH4_NET_EDGES",
+                        b"edges=on\n",
+                        b"0275: the records' button edges {}; corrections by buttons {}, of them a press's or release's edge only"):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              print("Cemu_release.exe: the pad records' button edges as the hold's change (0275) are in")
           PY
 
       - name: Package
