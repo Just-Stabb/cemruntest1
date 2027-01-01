@@ -8867,8 +8867,45 @@ static void TestTeardown0142()
 		all.find("the release it calls isn't code (vtable word 0x10208200, slot +0x14 0x41858840)") != std::string::npos);
 	CHECK(all.find("not released at 0x0341f11c") != std::string::npos && all.find("it isn't readable") != std::string::npos);
 	CHECK(all.find("every 600 frames: session ") != std::string::npos && all.find("0142: the model destructors' vtable loads "
-		"(CEMU_SMASH4_RB_TEARDOWN_GUARD=on, 15 sites): checked 5, not released 4 (4 in the session)") != std::string::npos);
+		"(CEMU_SMASH4_RB_TEARDOWN_GUARD=on, 16 sites): checked 5, not released 4 (4 in the session)") != std::string::npos);
 	CHECK(cs.find("# 0142: member 0x41858840 of model 0x13a616c0 not released at 0x0341f188: vtable word 0x00000001, frame 2671\n") != std::string::npos);
+	// 0268: the 1229 room of 3's crash: the effect manager's node release 0x032F50C0 (its kill list) on a member the re-run freed (the
+	// quarantine's poison 0xDEADB10C in its word 0): not called, the member zeroed (0x032F5108); a member that is an object: the game's load
+	{
+		const size_t EN = RB_TG_N - 1;
+		CHECK(RB_TG_N == 16 && RB_TG_SITES[EN].site == 0x032F50F8 && RB_TG_SITES[EN].word == 0x81630000 && RB_TG_SITES[EN].reg == 11 &&
+			RB_TG_SITES[EN].slot == 0x14 && RB_TG_SITES[EN].modelReg == 27);
+		const uint32 NODE = 0x13DFB040, GONE = 0x41858A00;
+		memory_writeU32(GONE, 0xDEADB10C);
+		memory_writeU32(GONE + 4, 0xDEADB10C);
+		const uint64 sk0 = s_rbTgSkipped.load(), all0 = s_rbTgSkippedAll.load();
+		const uint32 logged0 = s_rbTgLogged.load();
+		PPCInterpreter_t e{};
+		e.gpr[3] = GONE;
+		e.gpr[27] = NODE;
+		e.gpr[11] = 0xCCCC;
+		HLE_RbTgGuard<15>(&e);
+		CHECK(e.instructionPointer == 0x032F5108 && e.gpr[11] == 0xCCCC && s_rbTgSkipped.load() == sk0 + 1);
+		e.gpr[3] = BINDER;
+		HLE_RbTgGuard<15>(&e);
+		CHECK(e.instructionPointer == 0x032F50FC && e.gpr[11] == VT && s_rbTgSkipped.load() == sk0 + 1);
+		// its word not as read (another exe): the 15 of 0142 placed, this one not
+		for (auto& st : RB_TG_SITES)
+			memory_writeU32(st.site, st.word);
+		memory_writeU32(RB_TG_SITES[EN].site, 0x60000000);
+		RbTgInstall();
+		CHECK(s_rbTgHooked && s_rbTgHookedN == RB_TG_N - 1 && memory_readU32(RB_TG_SITES[EN].site) == 0x60000000 &&
+			memory_readU32(RB_TG_SITES[0].site) == (1u << 26));
+		for (auto& st : RB_TG_SITES)
+			memory_writeU32(st.site, st.word);
+		RbTgInstall();
+		CHECK(s_rbTgHooked && s_rbTgHookedN == RB_TG_N);
+		memory_writeU32(GONE, 0);
+		memory_writeU32(GONE + 4, 0);
+		s_rbTgSkipped = sk0;                          // (the counts below as 0142's)
+		s_rbTgSkippedAll = all0;
+		s_rbTgLogged = logged0;
+	}
 	printf("0142: the guard's first line: %s\n", all.substr(0, all.find('\n')).c_str());
 	// at most 16 logged
 	for (int i = 0; i < 20; i++)
@@ -38520,6 +38557,147 @@ static void TestRoomN0237()
 			memset(memory_base + FE[i], 0, G_FE_SIZE);
 	}
 
+	// 10h. 0268: the 1229 room of 3 (a host and two guests): the same member order on every PC, and E1's swap rule between the two PCs'
+	//      own players only
+	{
+		// (1) the session block's members: each PC's view of the room (the host; its first guest A, the mesh slot 1; its second guest B,
+		//     the mesh slot 2), the station table (NETROOM +0x60, the host's and synced) [host, A, B] as the 1229 room had it. 0237 gave
+		//     B's PC [host, B, A] (its own second); now all three give the host's list
+		const uint32 H = 0x7E0000A1, A = 0x7E0000A2, B = 0x7E0000A3, NR = 0x41200000;
+		auto table = [&](std::initializer_list<uint32> ids) {
+			memset(memory_base + NR, 0, 0x140);
+			uint32 i = 0;
+			for (uint32 id : ids)
+			{
+				memory_writeU32(NR + 0x60 + i * 0x14, id);
+				memory_writeU32(NR + 0x60 + i * 0x14 + 4, id);
+				memory_writeU32(NR + 0x60 + i * 0x14 + 0xC, 2);
+				i++;
+			}
+		};
+		auto order = [&](std::vector<std::pair<uint32, int>> g, bool withTable) {
+			uint32 m[4] = {};
+			const uint32 n = RrMembersOrder(H, std::move(g), NR, withTable, m);
+			return fmt::format("{}:{:x},{:x},{:x},{:x}", n, m[0], m[1], m[2], m[3]);
+		};
+		const std::string want = fmt::format("3:{:x},{:x},{:x},0", H, A, B);
+		table({ H, A, B });
+		const std::string onHost = order({ { A, 1 }, { B, 2 } }, true);         // (remote 0 = A, then the extras)
+		const std::string onA = order({ { A, 1 }, { B, 2 } }, true);            // (its own first, then the other guest)
+		const std::string onB = order({ { B, 2 }, { A, 1 } }, true);            // (0237's [host, B, A])
+		CHECK(onHost == want && onA == want && onB == want);
+		// a guest that left and came back: the host's table [host, B, A] (B the first guest now, A at the mesh slot 1 again): that order
+		table({ H, B, A });
+		const std::string back = fmt::format("3:{:x},{:x},{:x},0", H, B, A);
+		CHECK(order({ { A, 1 }, { B, 2 } }, true) == back && order({ { B, 2 }, { A, 1 } }, true) == back);
+		// a guest the table doesn't have yet (its join on the way): after the ones it has, by its mesh slot; no table: the mesh slots
+		table({ H, B });
+		CHECK(order({ { A, 1 }, { B, 2 } }, true) == back && order({ { B, 2 }, { A, 1 } }, true) == back);
+		CHECK(order({ { B, 2 }, { A, 1 } }, false) == want && order({ { A, -1 }, { B, 2 } }, false) == fmt::format("3:{:x},{:x},{:x},0", H, B, A));
+		// RrMembersLocked itself on each guest (this PC's own mesh slot and the other guest as an extra), the table at NETROOM's pointer
+		{
+			std::unique_lock _l7(s_fp7Mu);
+			const uint32 st0 = s_fp7MyState, host0 = s_fp7RoomHost, pid0 = s_fp6Pid, nrp0 = memory_readU32(RB_FP_NETROOM_PTR);
+			const bool tc0 = s_rrTestConnsOn;
+			const int own0 = s_rrTestOwnSlot;
+			RrRemote saved[RB_RR_EXTRA];
+			for (uint32 i = 0; i < RB_RR_EXTRA; i++)
+				saved[i] = std::move(s_rrX[i]), s_rrX[i] = RrRemote();
+			table({ H, A, B });
+			memory_writeU32(RB_FP_NETROOM_PTR, NR);
+			auto guestView = [&](uint32 me, int mySlot, uint32 other, int otherSlot) {
+				s_fp7MyState = 2;
+				s_fp7RoomHost = H;
+				s_fp6Pid = me;
+				s_rrTestConnsOn = true;
+				s_rrTestOwnSlot = mySlot;
+				RrRemote& x = s_rrX[0];
+				x = RrRemote();
+				x.on = true;
+				x.slot = otherSlot;
+				x.p.hello = true;
+				x.p.pid = other;
+				x.p.state = 2;
+				x.p.roomHost = H;
+				uint32 m[4] = {};
+				const uint32 n = RrMembersLocked(m);
+				uint32 ownIndex = 9;
+				for (uint32 i = 0; i < 4; i++)
+					if (m[i] == me)
+						ownIndex = i;
+				return fmt::format("{}:{:x},{:x},{:x},{:x} own {}", n, m[0], m[1], m[2], m[3], ownIndex);
+			};
+			const std::string gA = guestView(A, 1, B, 2), gB = guestView(B, 2, A, 1);
+			CHECK(gA == want + " own 1" && gB == want + " own 2");             // (the block's +8: A 1, B 2, as the table's "this PC")
+			for (uint32 i = 0; i < RB_RR_EXTRA; i++)
+				s_rrX[i] = std::move(saved[i]);
+			memory_writeU32(RB_FP_NETROOM_PTR, nrp0);
+			s_fp7MyState = st0;
+			s_fp7RoomHost = host0;
+			s_fp6Pid = pid0;
+			s_rrTestConnsOn = tc0;
+			s_rrTestOwnSlot = own0;
+		}
+		memset(memory_base + NR, 0, 0x140);
+
+		// (2) E1 at the battle's first frame, the 1229 words: the host's e1 / e2 +0x13C 0x4C / 0, B's 0 / 0x4C (e0 the host's player, slot 0;
+		//     e1 A's, slot 1; e2 B's, slot 2): 0199's rule saw a swap; the host (its own e0 not in it) refused the match, B (its own e2 in it)
+		//     wrote its own value into e1. Now the other PC's own entry (its PLAYERINFO +0x54 bit 31) says it isn't the two PCs' players:
+		//     the host's words on both, the match plays
+		const uint32 FE[3] = { 0x41030000, 0x41040000, 0x41050000 };
+		for (uint32 i = 0; i < 3; i++)
+		{
+			memset(memory_base + FE[i], 0, G_FE_SIZE);
+			memory_writeU32(FE[i] + 4, i);                // (the entry's PLAYERINFO slot)
+		}
+		auto w = [&](uint32 i, uint32 off, uint32 v) { memory_writeU32(FE[i] + off, v); };
+		auto r = [&](uint32 i, uint32 off) { return memory_readU32(FE[i] + off); };
+		std::map<uint32, uint32> lists[8];
+		bool differs[8] = {};
+		std::vector<RcEtWrite> plan;
+		std::string why;
+		differs[1] = differs[2] = true;
+		// the host's side, B's descriptor: B's own entry e2
+		const auto kB = Smash4Net::ParseKeys("g=1\n~pi.P1=54:40000000\n~pi.P2=54:40010000\n~pi.P3=54:80020000\n");
+		const auto kH = Smash4Net::ParseKeys("g=1\n~pi.P1=54:80000000\n~pi.P2=54:40010000\n~pi.P3=54:40020000\n");
+		CHECK(RcEtTheirOwn(kB, FE, 3) == 2 && RcEtTheirOwn(kH, FE, 3) == 0);
+		CHECK(RcEtTheirOwn(Smash4Net::ParseKeys("g=1\n~pi.P1=54:80000000\n~pi.P3=54:80020000\n"), FE, 3) == -1 &&
+			RcEtTheirOwn(Smash4Net::ParseKeys("g=1\n~pi.P1=54:40000000\n"), FE, 3) == -1);   // (two "own" slots, or none: not known)
+		w(1, 0x13C, 0x4C);
+		w(2, 0x13C, 0);
+		lists[1][0x13C] = 0;
+		lists[2][0x13C] = 0x4C;
+		CHECK(!RcEtPlan(FE, 3, lists, differs, false, true, 0, plan, why, true, 3) && why.find("this PC's own player's entry isn't known") !=
+			std::string::npos);                          // (0199's rule: the 1229 refusal)
+		CHECK(RcEtPlan(FE, 3, lists, differs, false, true, 0, plan, why, true, 3, RcEtTheirOwn(kB, FE, 3)) && plan.empty());
+		// B's side (its own e2), the host's descriptor: the host's values written; 0199's rule would have left e2 0x4C (the host's 0)
+		w(1, 0x13C, 0);
+		w(2, 0x13C, 0x4C);
+		lists[1][0x13C] = 0x4C;
+		lists[2][0x13C] = 0;
+		CHECK(RcEtPlan(FE, 3, lists, differs, false, false, 2, plan, why, true, 3) && plan.size() == 2 && plan[0].entry == 1 && plan[0].swapped &&
+			plan[0].now == 0x4C && plan[1].entry == 0 && plan[1].now == 0x4C);   // (0199's: e1 := 0x4C, 0237's spread e0 := 0x4C, e2 kept 0x4C)
+		CHECK(RcEtPlan(FE, 3, lists, differs, false, false, 2, plan, why, true, 3, RcEtTheirOwn(kH, FE, 3)) && plan.size() == 2 &&
+			plan[0].entry == 1 && plan[0].now == 0x4C && !plan[0].swapped && plan[1].entry == 2 && plan[1].now == 0 && !plan[1].swapped);
+		for (const RcEtWrite& x : plan)
+			w(x.entry, x.off, x.now);
+		CHECK(r(0, 0x13C) == 0 && r(1, 0x13C) == 0x4C && r(2, 0x13C) == 0);   // (the host's record on B's PC)
+		// a real "local" mark between the two PCs' players (the host's e0 and B's e2) stays 0199's: this PC's own player's value in both
+		w(1, 0x13C, 0);
+		lists[1].clear();
+		differs[1] = false;
+		differs[0] = true;
+		w(0, 0x6C0, 0x01FF0101);
+		w(2, 0x6C0, 0x00FF0101);
+		lists[0][0x6C0] = 0x00FF0101;
+		lists[2].clear();
+		lists[2][0x6C0] = 0x01FF0101;
+		CHECK(RcEtPlan(FE, 3, lists, differs, false, true, 0, plan, why, true, 3, 2) && plan.size() == 1 && plan[0].entry == 2 && plan[0].swapped &&
+			plan[0].now == 0x01FF0101);
+		for (uint32 i = 0; i < 3; i++)
+			memset(memory_base + FE[i], 0, G_FE_SIZE);
+	}
+
 	// G. the guest's side: the host's word (its hello's flags), its 'X', the 'S' check
 	{
 		std::unique_lock _l7(s_fp7Mu);
@@ -44019,6 +44197,155 @@ static void TestSuddenDeath0240()
 		"(R1) on every PC; WARNINGs for what stays local; the watchdog; two Cemus: synced, no desync\n");
 }
 
+// 0270: the pass profile (TestPassProfile0270: the install (every word as read, a word not: not hooked, off: nothing), the phase
+// check's hook computes 0x02FEFDD0's result (the table word, i >= 9), the call sites branch as their words did (bl, bctrl), the spans
+// from mark to mark by live / re-run pass, named by the phase call after the check, the 600-frame line, the session's totals)
+static void TestPassProfile0270()
+{
+	const std::string lp = ActiveSettings::GetUserDataPath("rbtest_0270_pf.log").string();
+	if (s_log.is_open())
+		s_log.close();
+	s_log.open(lp, std::ios::trunc);
+	auto has = [&](const std::string& what) {
+		s_log.flush();
+		std::ifstream f(lp);
+		return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()).find(what) != std::string::npos;
+	};
+	const uint32 mode0 = s_rbMode, lt0 = s_logicThread;
+	const bool sess0 = s_rbSession, stop0 = s_rbStopped, rerun0 = s_rbRerun, det0 = s_session, on0 = s_pfOn;
+	auto words = [] {
+		for (size_t i = 0; i < std::size(RB_PF_PHASE_WORDS); i++)
+			memory_writeU32(RB_PF_PHASE_FN + (uint32)i * 4, RB_PF_PHASE_WORDS[i]);
+		for (const RbPfSite& s : RB_PF_SITES)
+			memory_writeU32(s.site, s.word);
+		memory_writeU32(0x02FF4E68, 0x48000001 | ((0x02E4F314 - 0x02FF4E68) & 0x03FFFFFC));   // the phase after the check 0x02FF4E54
+		memory_writeU32(0x02FF4E80, 0x48000001 | ((0x02C118C4 - 0x02FF4E80) & 0x03FFFFFC));   // after 0x02FF4E70
+	};
+	CHECK(RB_PF_NSITES == 15);
+	// 1. the install: every word as read: all hooked; one of the phase function's words not as read: it isn't; off: nothing
+	words();
+	s_pfOn = true;
+	PfInstall();
+	CHECK(s_pfPhaseHooked && s_pfSitesHooked == 0x7FFF && (memory_readU32(RB_PF_PHASE_FN) >> 26) == 1 && (memory_readU32(0x023A8164) >> 26) == 1);
+	CHECK(has("BattleApp's phase check 0x02fefdd0 hooked (its 11 words as read); the scene draw's call sites 15 of 15 hooked;"));
+	words();
+	memory_writeU32(RB_PF_PHASE_FN + 0x18, 0x7D8C002F);
+	memory_writeU32(0x033B9D14, 0x4E800420);
+	PfInstall();
+	CHECK(!s_pfPhaseHooked && s_pfSitesHooked == 0x3FFF && memory_readU32(RB_PF_PHASE_FN) == 0x2C030009 && memory_readU32(0x033B9D14) == 0x4E800420);
+	CHECK(has("NOT hooked (its words aren't the expected ones); the scene draw's call sites 14 of 15 hooked (the others' words aren't as read)"));
+	words();
+	s_pfOn = false;
+	PfInstall();
+	CHECK(!s_pfPhaseHooked && s_pfSitesHooked == 0 && memory_readU32(RB_PF_PHASE_FN) == 0x2C030009 && has("the pass profile off"));
+	s_pfOn = true;
+	words();
+	PfInstall();
+
+	// 2. the phase check's result: the table's word != 0 (r3 = r0), i >= 9: 0; back to the caller
+	memory_writeU32(RB_PF_PHASE_TABLE + 8, 0x12345678);
+	memory_writeU32(RB_PF_PHASE_TABLE + 12, 0);
+	PPCInterpreter_t h{};
+	h.gpr[3] = 2;
+	h.spr.LR = 0x02FF4E58;
+	HLE_PfPhase(&h);
+	CHECK(h.gpr[3] == 1 && h.gpr[0] == 1 && h.gpr[12] == 0x12345678 && h.instructionPointer == 0x02FF4E58);
+	h.gpr[3] = 3;
+	HLE_PfPhase(&h);
+	CHECK(h.gpr[3] == 0 && h.gpr[0] == 0 && h.gpr[12] == 0);
+	h.gpr[3] = 9;
+	h.gpr[12] = 77;
+	HLE_PfPhase(&h);
+	CHECK(h.gpr[3] == 0 && h.gpr[0] == 0 && h.gpr[12] == 77 && h.instructionPointer == 0x02FF4E58);
+	CHECK(s_pfSpans.size() == RBPS_N + RB_PF_NSITES);  // no session: no mark, no span made
+
+	// 3. the call sites: bl (LR = site + 4, the target) and bctrl (CTR)
+	h.spr.LR = 0;
+	HLE_PfSite<0>(&h);
+	CHECK(h.spr.LR == 0x023A8168 && h.instructionPointer == 0x023A7FE0);
+	HLE_PfSite<11>(&h);
+	CHECK(h.spr.LR == 0x02A686FC && h.instructionPointer == 0x033B9C98);
+	h.spr.CTR = 0x02FFA000;
+	HLE_PfSite<13>(&h);
+	CHECK(h.spr.LR == 0x033B9CFC && h.instructionPointer == 0x02FFA000 && s_pfVcTarget[1] == 0x02FFA000);
+
+	// 4. the spans: a live pass (the step, two phases, the step's return), then a re-run pass
+	s_rbMode = RB_SYNC;
+	s_rbSession = true;
+	s_rbStopped = false;
+	s_session = true;
+	s_logicThread = 0;                                   // the tests' thread
+	s_rbRerun = false;
+	PfOnPsMark(RBPS_STEP);
+	h.gpr[3] = 2;
+	h.spr.LR = 0x02FF4E58;
+	HLE_PfPhase(&h);
+	h.spr.LR = 0x02FF4E74;
+	HLE_PfPhase(&h);
+	PfOnPsMark(RBPS_STEPRET);
+	CHECK(s_pfPasses[0] == 1 && s_pfSpans.size() == RBPS_N + RB_PF_NSITES + 2);
+	const RbPfSpan& a = s_pfSpans[RBPS_N + RB_PF_NSITES];
+	CHECK(a.key == 0x02FF4E54 && a.name == "phase at 0x02ff4e54: 0x02e4f314" && a.n[0] == 1 && a.n[1] == 0);
+	CHECK(s_pfSpans[RBPS_N + RB_PF_NSITES + 1].name == "phase at 0x02ff4e70: 0x02c118c4" && s_pfSpans[RBPS_N + RB_PF_NSITES + 1].n[0] == 1);
+	CHECK(s_pfSpans[RBPS_STEP].n[0] == 1);             // the step's start to the first phase check
+	s_rbRerun = true;
+	PfOnPsMark(RBPS_STEP);                               // a re-run pass: the open span (a live one) isn't counted across the change
+	h.spr.LR = 0x02FF4E58;
+	HLE_PfPhase(&h);
+	PfOnPsMark(RBPS_STEPRET);
+	CHECK(s_pfPasses[1] == 1 && a.n[1] == 1 && a.n[0] == 1 && s_pfSpans[RBPS_STEPRET].n[0] == 0);
+	s_rbRerun = false;
+	PfOnPsMark(RBPS_STEP);
+	HLE_PfSite<0>(&h);                                   // the draw's sites are spans too
+	HLE_PfSite<1>(&h);
+	CHECK(s_pfSpans[RBPS_N + 0].n[0] == 1);
+	// 5. a thread other than the logic thread, or no session: no mark
+	s_logicThread = 0x12345678;
+	const uint64 marks = s_pfMarks;
+	HLE_PfPhase(&h);
+	PfOnPsMark(RBPS_SAVED);
+	CHECK(s_pfMarks == marks);
+	s_logicThread = 0;
+
+	// 6. the lines
+	PfLog("every 600 frames:");
+	CHECK(has("0270: the logic thread's time by span (from a mark to the next; marks ") && has("live passes (2 passes, ") &&
+		has("phase at 0x02ff4e54: 0x02e4f314 ") && has("re-run passes (1 passes, ") && has("0x033B9C98's virtual calls went to 0x00000000 / 0x02ffa000"));
+	CHECK(s_pfPasses[0] == 0 && a.n[0] == 0 && a.allN[0] == 1 && s_pfAllPasses[0] == 2);
+	PfSessionEnd();
+	CHECK(has("0270: the whole session's time by span: live passes (2 passes, ") && a.allN[0] == 0 && s_pfOpen == -1);
+	{
+		const std::string sp = ActiveSettings::GetUserDataPath("rbtest_0270_summary.txt").string();
+		{
+			std::ofstream f(sp, std::ios::trunc);
+			PfSummary(f);
+		}
+		std::ifstream f(sp);
+		const std::string t((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+		CHECK(t == "0270 (the pass profile): the phase check hooked, the draw's call sites 15 of 15 hooked; the \"[pf]\" lines\n");
+	}
+
+	// put back
+	for (size_t i = 0; i < std::size(RB_PF_PHASE_WORDS); i++)
+		memory_writeU32(RB_PF_PHASE_FN + (uint32)i * 4, 0);
+	for (const RbPfSite& s : RB_PF_SITES)
+		memory_writeU32(s.site, 0);
+	memory_writeU32(0x02FF4E68, 0);
+	memory_writeU32(0x02FF4E80, 0);
+	memory_writeU32(RB_PF_PHASE_TABLE + 8, 0);
+	s_pfSpans.clear();
+	s_pfByKey.clear();
+	s_pfOn = on0;
+	s_rbMode = mode0;
+	s_logicThread = lt0;
+	s_rbSession = sess0;
+	s_rbStopped = stop0;
+	s_rbRerun = rerun0;
+	s_session = det0;
+	s_log.close();
+	printf("0270 the pass profile: ok\n");
+}
+
 int main()
 {
 	memory_base = (uint8*)mmap(nullptr, 0x100000000ull, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -44669,6 +44996,7 @@ int main()
 #endif
 #ifdef SMASH4_SR_FINAL_0267
 	TestSmashRunFinal0267();                             // 0267: the room's Smash Run final: the key's agreement, its own session
+	TestPassProfile0270();                               // 0270: the pass profile
 #endif
 	TestHotReload0244();                                 // 0244
 	TestHotReload0245();                                 // 0245

@@ -275,6 +275,18 @@ jobs:
                         b"The Smash Run final isn't synced: "):
                   assert s in b, s.decode() + " isn't in Cemu_release.exe"
               print("Cemu_release.exe: the Smash Run final in a room (0267) is in")
+          # 0268: a room of 3 - 4: E1's swaps between the two PCs' own players only, the members in the host's order, the effect node guard
+          if int(last) >= 268:
+              for s in (b"0268 (the room's members in the host's order): the session block's members {}",
+                        b"0268: the other PC's own player's entry {}",
+                        b"rollback: an effect node's member release (0268)"):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              print("Cemu_release.exe: the room of 3 - 4's member order, E1's pair rule and the effect node guard (0268) are in")
+          # 0270: the pass profile (timestamps of the logic thread's phases, live and re-run passes apart)
+          if int(last) >= 270:
+              for s in (b"0270 (the pass profile): ", b"0270: BattleApp's phase check"):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              print("Cemu_release.exe: the pass profile (0270) is in")
           PY
 
       - name: Package

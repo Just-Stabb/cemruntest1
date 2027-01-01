@@ -1,0 +1,409 @@
+diff --git a/src/Cafe/CMakeLists.txt b/src/Cafe/CMakeLists.txt
+index fa2e7ea..ea964bf 100644
+--- a/src/Cafe/CMakeLists.txt
++++ b/src/Cafe/CMakeLists.txt
+@@ -43,6 +43,7 @@ add_library(CemuCafe
+   Smash4/Smash4SmashRun.inl
+   Smash4/Smash4SmashRunRoom.inl
+   Smash4/Smash4SmashRunFinal.inl
++  Smash4/Smash4PassProfile.inl
+   Smash4/Smash4RoomOf3.inl
+   Smash4/Smash4NetPads.h
+   Smash4/Smash4NetPads.inl
+diff --git a/src/Cafe/Smash4/Smash4PassProfile.inl b/src/Cafe/Smash4/Smash4PassProfile.inl
+new file mode 100644
+index 0000000..3ec7d13
+--- /dev/null
++++ b/src/Cafe/Smash4/Smash4PassProfile.inl
+@@ -0,0 +1,299 @@
++// patch 0270: the pass profile (diagnostics only): where a netplay match's main-loop pass spends the logic thread's time, by the
++// battle step's phases and the scene draw's parts, in live and re-run passes (the Smash4ModdingTests repo's
++// docs/smashrun-online.md, "Smash Run performance").
++//
++// The 1229 room runs (the host's logs 204704 / 222102 against its own 2-player matches 194748 / 221434) showed the time per
++// pass only in 0065's coarse marks: a room run's live pass costs the host 8.5 - 9 ms of the logic thread (the step 2.8 - 3.3,
++// the save 1.0 - 1.1, the draw side 2.5 - 3.0, the render wait 1.3 - 1.5) against 7.5 ms in a match, and a rollback 18 - 22 ms
++// against 13 - 14 ms (2.6 - 2.9 frames a rollback against 2.0). Which of the field's systems (the enemies, the generators, the
++// effects, the camera / HUD caves) takes that time is not in any log: this patch writes it, on every PC, so the next logs say
++// which part of the field to make cheaper, and whether the slower PC's time goes to the same parts.
++//
++// How (timestamps only; no game word is changed but the hooked ones, and each hook does exactly what its instruction did):
++//  - BattleApp's update (0x02FF4E00 - 0x02FF5400) asks 0x02FEFDD0(i) ("is phase i on": the word table 0x1056929C, i < 9)
++//    before each of its ~40 phases (the battle object world's phases 0x02BF2544 ... 0x02BF37D0, the stage, the camera, the
++//    effects, the mod's caves that replace a phase call ...). The function's 11 words are checked; its first is replaced by a
++//    hook that computes the same result (r3 = r0 = the table word != 0, r12 the word; i >= 9: 0) and returns. Each call is a
++//    mark: the time from one mark to the next is the phase after the earlier mark's call site (LR - 4), named by the call
++//    that follows it there (read at the install).
++//  - The scene draw (0x023A8150) and its halves: the calls at 0x023A8164 (0x023A7FE0, its 3D half), 0x023A816C (0x02A68694,
++//    the 2D half), the 3D half's eight (0x023A8020 ... 0x023A8138) and two of the 2D half's (0x02A686BC, 0x02A686F8, whose
++//    callee 0x033B9C98 makes three virtual calls 0x033B9CC4 / 0x033B9CF8 / 0x033B9D14, their targets logged): each call
++//    site's word (bl / bctrl, as read) is replaced by a hook that marks and then branches as the word did (LR = site + 4).
++//  - 0065's own marks (the restore, the save, the draw wait and its return, the kick, the step, its return, the late input
++//    catch, the loop-top vsync) are marks too, so a span never runs past the probe's work.
++// Only the logic thread's passes in a netplay session are measured (as 0065); elsewhere the hooks only do their instruction.
++// Every 600 frames: "[pf] ... 0270:" with each span's ms per pass (and its count) for live and re-run passes, the 20 biggest
++// first. At a session's end the session's totals (the same, over the whole session).
++//
++// CEMU_SMASH4_PASS_PROFILE = on (the default) / off (nothing hooked).
++
++constexpr uint32 RB_PF_PHASE_FN = 0x02FEFDD0, RB_PF_PHASE_TABLE = 0x1056929C;
++constexpr uint32 RB_PF_PHASE_WORDS[] = { 0x2C030009, 0x38000000, 0x4080001C, 0x3D801057, 0x5460103A, 0x398C929C, 0x7D8C002E, 0x300CFFFF,
++	0x7C006110, 0x7C030378, 0x4E800020 };
++struct RbPfSite { uint32 site, word; const char* what; };
++constexpr RbPfSite RB_PF_SITES[] = {
++	{ 0x023A8164, 0x4BFFFE7D, "the scene draw's 3D half (0x023A7FE0)" },
++	{ 0x023A8020, 0x48C54941, "3D half: 0x02FFC960" },
++	{ 0x023A8054, 0x48C53421, "3D half: 0x02FFB474" },
++	{ 0x023A808C, 0x48C55611, "3D half: 0x02FFD69C" },
++	{ 0x023A80B4, 0x48C57E99, "3D half: 0x02FFFF4C" },
++	{ 0x023A80D8, 0x48F588D9, "3D half: 0x033009B0 (1)" },
++	{ 0x023A8100, 0x48F588B1, "3D half: 0x033009B0 (2)" },
++	{ 0x023A811C, 0x48F58895, "3D half: 0x033009B0 (3)" },
++	{ 0x023A8138, 0x48F58879, "3D half: 0x033009B0 (4)" },
++	{ 0x023A816C, 0x486C0529, "the scene draw's 2D half (0x02A68694)" },
++	{ 0x02A686BC, 0x48633839, "2D half: 0x0309BEF4" },
++	{ 0x02A686F8, 0x489515A1, "2D half: 0x033B9C98" },
++	{ 0x033B9CC4, 0x4E800421, "0x033B9C98's virtual call 1" },
++	{ 0x033B9CF8, 0x4E800421, "0x033B9C98's virtual call 2" },
++	{ 0x033B9D14, 0x4E800421, "0x033B9C98's virtual call 3" },
++};
++constexpr size_t RB_PF_NSITES = std::size(RB_PF_SITES);
++constexpr size_t RB_PF_MAX = 160;                     // spans: 0065's marks, the sites, the phases' call sites seen
++static bool s_pfOn = true, s_pfPhaseHooked = false;
++static uint32 s_pfSitesHooked = 0;
++struct RbPfSpan { uint32 key; std::string name; uint64 ns[2], n[2], maxNs[2], allNs[2], allN[2]; };
++static std::vector<RbPfSpan> s_pfSpans;               // index 0 .. RBPS_N - 1: 0065's marks; then the sites; then phases as seen
++static std::unordered_map<uint32, uint32> s_pfByKey;  // a phase's call site -> its span
++static int s_pfOpen = -1, s_pfOpenKind = 0;
++static sint64 s_pfOpenT = 0;
++static uint64 s_pfPasses[2] = {}, s_pfAllPasses[2] = {}, s_pfMarks = 0, s_pfFull = 0;
++static uint32 s_pfVcTarget[3] = {};                   // the three virtual calls' last targets (the log's names)
++
++static void PfReadSettings()
++{
++	s_pfOn = true;
++	if (const char* v = Setting("CEMU_SMASH4_PASS_PROFILE"); v && *v)
++	{
++		if (IEq(v, "off") || !strcmp(v, "0"))
++			s_pfOn = false;
++		else if (!IEq(v, "on") && strcmp(v, "1"))
++			Log("[pf] 0270: CEMU_SMASH4_PASS_PROFILE={}: not on / off; on", v);
++	}
++}
++
++// the call that follows a phase check (the phase it guards), for its name
++static std::string PfPhaseName(uint32 check)
++{
++	for (uint32 a = check + 4; a <= check + 0x20; a += 4)
++	{
++		const uint32 w = memory_readU32(a);
++		if ((w & 0xFC000003) == 0x48000001)
++		{
++			const uint32 t = a + (uint32)((sint32)((w & 0x03FFFFFC) << 6) >> 6);
++			if (t != RB_PF_PHASE_FN && t != 0x02FEFD8C && t != 0x02FEFD98)
++				return fmt::format("phase at 0x{:08x}: 0x{:08x}", check, t);
++		}
++		else if (w == 0x4E800421)
++			return fmt::format("phase at 0x{:08x}: a virtual call", check);
++	}
++	return fmt::format("phase at 0x{:08x}", check);
++}
++
++static int PfSpan(uint32 key, bool phase)
++{
++	if (!phase)
++		return (int)key;
++	auto it = s_pfByKey.find(key);
++	if (it != s_pfByKey.end())
++		return (int)it->second;
++	if (s_pfSpans.size() >= RB_PF_MAX)
++	{
++		s_pfFull++;
++		return -1;
++	}
++	s_pfSpans.push_back({ key, PfPhaseName(key), {}, {}, {}, {}, {} });
++	s_pfByKey[key] = (uint32)(s_pfSpans.size() - 1);
++	return (int)(s_pfSpans.size() - 1);
++}
++
++// a mark on the logic thread: the open span ends, span `next` opens
++static void PfMark(int next)
++{
++	if (!s_pfOn || !s_session || !s_rbSession || CurThreadDet() != s_logicThread)
++		return;
++	const sint64 now = NowNs();
++	const int kind = s_rbRerun && RbActive() ? 1 : 0;
++	s_pfMarks++;
++	if (s_pfOpen >= 0 && s_pfOpenKind == kind && now >= s_pfOpenT)
++	{
++		RbPfSpan& s = s_pfSpans[(size_t)s_pfOpen];
++		const uint64 d = (uint64)(now - s_pfOpenT);
++		s.ns[kind] += d;
++		s.n[kind]++;
++		s.maxNs[kind] = std::max(s.maxNs[kind], d);
++	}
++	s_pfOpen = next;
++	s_pfOpenKind = kind;
++	s_pfOpenT = now;
++}
++
++// 0065's marks (RbPsMark): each also a mark here; the step's start counts the pass
++static void PfOnPsMark(int point)
++{
++	if (!s_pfOn || s_pfSpans.empty())
++		return;
++	if (point == RBPS_STEP && s_session && s_rbSession && CurThreadDet() == s_logicThread)
++		s_pfPasses[s_rbRerun && RbActive() ? 1 : 0]++;
++	PfMark(point);
++}
++
++// 0x02FEFDD0(i): the same result, then a mark for the phase after the call site
++static void HLE_PfPhase(PPCInterpreter_t* h)
++{
++	const sint32 i = (sint32)h->gpr[3];
++	uint32 r = 0;
++	if (i < 9)
++	{
++		const uint32 w = memory_readU32(RB_PF_PHASE_TABLE + ((uint32)i << 2));
++		h->gpr[12] = w;
++		r = w != 0;
++	}
++	h->gpr[0] = r;
++	h->gpr[3] = r;
++	h->instructionPointer = h->spr.LR;
++	if (s_pfOn && s_session && s_rbSession && CurThreadDet() == s_logicThread)
++		PfMark(PfSpan(h->spr.LR - 4, true));
++}
++
++// a call site: a mark, then the call as its word made it
++template <size_t I>
++static void HLE_PfSite(PPCInterpreter_t* h)
++{
++	const RbPfSite& s = RB_PF_SITES[I];
++	PfMark((int)(RBPS_N + I));
++	h->spr.LR = s.site + 4;
++	if (s.word == 0x4E800421)
++	{
++		h->instructionPointer = h->spr.CTR;
++		if (I >= RB_PF_NSITES - 3)
++			s_pfVcTarget[I - (RB_PF_NSITES - 3)] = h->spr.CTR;
++	}
++	else
++		h->instructionPointer = s.site + (uint32)((sint32)((s.word & 0x03FFFFFC) << 6) >> 6);
++}
++template <size_t... I>
++static void PfRegister(std::index_sequence<I...>)
++{
++	osLib_addFunction("smash4probe", "pfPhase", HLE_PfPhase);
++	(osLib_addFunction("smash4probe", fmt::format("pfSite{}", I).c_str(), HLE_PfSite<I>), ...);
++}
++template <size_t... I>
++static void PfHookSites(std::index_sequence<I...>)
++{
++	((s_pfSitesHooked |= HookExact(RB_PF_SITES[I].site, RB_PF_SITES[I].word, fmt::format("pfSite{}", I).c_str(), RB_PF_SITES[I].what) ?
++		(1u << I) : 0u), ...);
++}
++
++static int PfBits(uint32 v)
++{
++	int n = 0;
++	for (; v; v &= v - 1)
++		n++;
++	return n;
++}
++
++static void PfInstall()
++{
++	s_pfSpans.clear();
++	s_pfByKey.clear();
++	s_pfOpen = -1;
++	s_pfPhaseHooked = false;
++	s_pfSitesHooked = 0;
++	if (!s_pfOn)
++	{
++		Log("[pf] 0270: the pass profile off (CEMU_SMASH4_PASS_PROFILE=off): nothing hooked");
++		return;
++	}
++	for (int p = 0; p < RBPS_N; p++)
++		s_pfSpans.push_back({ (uint32)p, std::string("after 0065's ") + RBPS_NAMES[p], {}, {}, {}, {}, {} });
++	for (const RbPfSite& s : RB_PF_SITES)
++		s_pfSpans.push_back({ s.site, fmt::format("0x{:08x}: {}", s.site, s.what), {}, {}, {}, {}, {} });
++	bool same = true;
++	for (size_t i = 0; i < std::size(RB_PF_PHASE_WORDS); i++)
++		same = same && memory_readU32(RB_PF_PHASE_FN + (uint32)i * 4) == RB_PF_PHASE_WORDS[i];
++	if (same)
++		s_pfPhaseHooked = HookExact(RB_PF_PHASE_FN, RB_PF_PHASE_WORDS[0], "pfPhase", "0270: BattleApp's phase check");
++	PfHookSites(std::make_index_sequence<RB_PF_NSITES>{});
++	Log("[pf] 0270: the pass profile (CEMU_SMASH4_PASS_PROFILE=on; timestamps only): BattleApp's phase check 0x{:08x} {}; the scene draw's "
++		"call sites {} of {} hooked{}; 0065's marks; netplay sessions' logic-thread passes, every 600 frames and at a session's end",
++		RB_PF_PHASE_FN, s_pfPhaseHooked ? "hooked (its 11 words as read)" : "NOT hooked (its words aren't the expected ones)",
++		PfBits(s_pfSitesHooked), RB_PF_NSITES, PfBits(s_pfSitesHooked) == (int)RB_PF_NSITES ? "" : " (the others' words aren't as read)");
++}
++
++static std::string PfTable(int k, bool all)
++{
++	const uint64 passes = all ? s_pfAllPasses[k] : s_pfPasses[k];
++	std::vector<size_t> idx;
++	uint64 total = 0;
++	for (size_t i = 0; i < s_pfSpans.size(); i++)
++	{
++		const uint64 ns = all ? s_pfSpans[i].allNs[k] : s_pfSpans[i].ns[k];
++		if (ns)
++			idx.push_back(i), total += ns;
++	}
++	if (idx.empty() || !passes)
++		return ": none";
++	std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) {
++		return (all ? s_pfSpans[a].allNs[k] : s_pfSpans[a].ns[k]) > (all ? s_pfSpans[b].allNs[k] : s_pfSpans[b].ns[k]);
++	});
++	std::string out = fmt::format(" ({} passes, {:.3f} ms a pass measured)", passes, total / 1e6 / passes);
++	uint64 rest = 0, restN = 0;
++	for (size_t j = 0; j < idx.size(); j++)
++	{
++		const RbPfSpan& s = s_pfSpans[idx[j]];
++		const uint64 ns = all ? s.allNs[k] : s.ns[k], n = all ? s.allN[k] : s.n[k];
++		if (j >= 20)
++		{
++			rest += ns, restN++;
++			continue;
++		}
++		out += fmt::format("; {} {:.3f} ms a pass (x{}{})", s.name, ns / 1e6 / passes, n, all ? std::string() : fmt::format(", {:.3f} max",
++			s.maxNs[k] / 1e6));
++	}
++	if (restN)
++		out += fmt::format("; {} more {:.3f} ms a pass", restN, rest / 1e6 / passes);
++	return out;
++}
++
++static void PfLog(const char* when)
++{
++	if (!s_pfOn || s_pfSpans.empty())
++		return;
++	Log("[pf] {} session {} frame {}: 0270: the logic thread's time by span (from a mark to the next; marks {}{}): live passes{}; re-run passes{}; "
++		"0x033B9C98's virtual calls went to 0x{:08x} / 0x{:08x} / 0x{:08x}", when, s_sessionIndex, s_frame, s_pfMarks,
++		s_pfFull ? fmt::format(", phases not counted (the table full) {}", s_pfFull) : std::string(), PfTable(0, false), PfTable(1, false),
++		s_pfVcTarget[0], s_pfVcTarget[1], s_pfVcTarget[2]);
++	for (RbPfSpan& s : s_pfSpans)
++		for (int k = 0; k < 2; k++)
++		{
++			s.allNs[k] += s.ns[k];
++			s.allN[k] += s.n[k];
++			s.ns[k] = s.n[k] = s.maxNs[k] = 0;
++		}
++	for (int k = 0; k < 2; k++)
++		s_pfAllPasses[k] += s_pfPasses[k], s_pfPasses[k] = 0;
++	s_pfMarks = 0;
++}
++
++// the session's end: the rest of its frames, then the whole session's table
++static void PfSessionEnd()
++{
++	if (!s_pfOn || s_pfSpans.empty())
++		return;
++	PfLog("at the end of");
++	Log("[pf] session {}: 0270: the whole session's time by span: live passes{}; re-run passes{}", s_sessionIndex, PfTable(0, true), PfTable(1, true));
++	for (RbPfSpan& s : s_pfSpans)
++		for (int k = 0; k < 2; k++)
++			s.allNs[k] = s.allN[k] = 0;
++	s_pfAllPasses[0] = s_pfAllPasses[1] = 0;
++	s_pfOpen = -1;
++}
++
++static void PfSummary(std::ofstream& f)
++{
++	f << "0270 (the pass profile): " << (!s_pfOn ? std::string("off (CEMU_SMASH4_PASS_PROFILE=off)") : fmt::format("the phase check {}, the "
++		"draw's call sites {} of {} hooked; the \"[pf]\" lines", s_pfPhaseHooked ? "hooked" : "not hooked", PfBits(s_pfSitesHooked), RB_PF_NSITES))
++		<< "\n";
++}
+diff --git a/src/Cafe/Smash4/Smash4Probe.cpp b/src/Cafe/Smash4/Smash4Probe.cpp
+index 0754dd3..550af8a 100644
+--- a/src/Cafe/Smash4/Smash4Probe.cpp
++++ b/src/Cafe/Smash4/Smash4Probe.cpp
+@@ -176,6 +176,14 @@ namespace Smash4Probe
+ 	static void RbSdAtRoomEnd(const std::string& why);                    // the room match's end (RmmEndMatch)
+ 	static void RbSdBeat();                                               // each main-loop pass: the watchdog's heartbeat
+ 	static void RbSdDog();                                                // the watchdog thread: no main-loop pass since Sudden Death
++	// patch 0270 (Smash4PassProfile.inl, below): the pass profile: the logic thread's time by the step's phases and the draw's parts
++	static void PfReadSettings();
++	static void PfInstall();
++	static void PfOnPsMark(int point);                                    // each of 0065's marks
++	static void PfLog(const char* when);
++	static void PfSessionEnd();
++	static void PfSummary(std::ofstream& f);
++	template <size_t... I> static void PfRegister(std::index_sequence<I...>);
+ 	// patch 0267 (Smash4SmashRunFinal.inl, below): the room's Smash Run final, its own netplay session after the field's
+ 	static bool SrfSessionNow();                                          // this det session is the room final's
+ 	static void SrfSessionCfg(Smash4Net::Config& cfg);                    // its GekkoNet config: the key in the hello, the wait bounded
+@@ -1722,7 +1730,7 @@ namespace Smash4Probe
+ 		{ "CEMU_SMASH4_RB_BONE_REDO", "count" },
+ 		{ "CEMU_SMASH4_RB_FACE_WAIT", "count" },
+ 		{ "CEMU_SMASH4_RB_TEARDOWN_GUARD", "on" },
+-		{ "CEMU_SMASH4_RB_QUARANTINE", "on" },
++		{ "CEMU_SMASH4_RB_QUARANTINE", "keep" },           // 0270: not poisoned (the 1229 room run 222102's crash); was "on"
+ 		{ "CEMU_SMASH4_RB_QUARANTINE_MB", "16" },
+ 		{ "CEMU_SMASH4_RB_FACE_GPU", "on" },
+ 		{ "CEMU_SMASH4_RB_CM_KEEP", "0" },
+@@ -13771,6 +13779,7 @@ namespace Smash4Probe
+ 	static uint64 s_psMarks = 0;                      // the counter
+ 	static void RbPsMark(int point)
+ 	{
++		PfOnPsMark(point);                            // 0270: 0065's marks end the pass profile's spans too
+ 		if (!s_session || !s_rbSession || CurThreadDet() != s_logicThread)
+ 			return;
+ 		const sint64 now = NowNs();
+@@ -31304,6 +31313,7 @@ namespace Smash4Probe
+ 		RbGpuWriteLog("end of");                      // 0039
+ 		RbDrawWaitLog("end of");
+ 		RbXsLog("end of");                            // 0228
++		PfSessionEnd();                               // 0270
+ 		RbHaLog("end of");                            // 0234
+ 		RbPresentLog("end of");                       // 0040
+ 		RbFxBindLog("end of");
+@@ -31665,6 +31675,7 @@ namespace Smash4Probe
+ 			RbGpuWriteLog("every 600 frames:");      // 0039
+ 			RbDrawWaitLog("every 600 frames:");
+ 			RbXsLog("every 600 frames:");            // 0228
++			PfLog("every 600 frames:");             // 0270
+ 			RbHaLog("every 600 frames:");            // 0234
+ 			RbPresentLog("every 600 frames:");       // 0040
+ 			RbFxBindLog("every 600 frames:");
+@@ -31900,6 +31911,7 @@ namespace Smash4Probe
+ 		s_rbXsMode = !s_rbSkipRenderOn ? RB_XS_OFF : !Setting("CEMU_SMASH4_RB_SKIP_RENDER") ? RB_XS_ON :
+ 			IEq(Setting("CEMU_SMASH4_RB_SKIP_RENDER"), "scene") ? RB_XS_SCENE : IEq(Setting("CEMU_SMASH4_RB_SKIP_RENDER"), "all") ? RB_XS_ALL : RB_XS_ON;
+ 		s_rbXsCheck = SettingOn("CEMU_SMASH4_RB_SKIP_CHECK");   // 0228: a test, off by default
++		PfReadSettings();                             // 0270
+ 		s_rbDrawWaitOn = SettingOn("CEMU_SMASH4_RB_SKIP_DRAW_WAIT"); // 0025: off by default
+ 		s_rbExBlockOn = !Setting("CEMU_SMASH4_RB_EX_BLOCKS") || SettingOn("CEMU_SMASH4_RB_EX_BLOCKS");
+ 		s_rbDlSkipBadOn = !Setting("CEMU_SMASH4_RB_DL_SKIP_BAD") || SettingOn("CEMU_SMASH4_RB_DL_SKIP_BAD"); // 0026
+@@ -34233,6 +34245,7 @@ namespace Smash4Probe
+ 		SrSummary(f);                                 // 0259
+ 		SroSummary(f);                                // 0262
+ 		SrfSummary(f);                                // 0267
++		PfSummary(f);                                 // 0270
+ 		if (s_fpLevel >= 7)
+ 			DsSummary(f);                             // 0227
+ 		if (s_fpLevel >= 7)
+@@ -38001,6 +38014,7 @@ namespace Smash4Probe
+ 		s_rbSkipRenderHooked = s_rbSkipRenderOn && HookExact(RB_RENDER_CALL_SITE, RB_RENDER_CALL_WORD, "rbSceneRender", "rollback: the scene render thread's draw");
+ 		const bool kickHooked = HookExact(RB_KICK_SITE, RB_KICK_WORD, "rbRenderKick", "rollback: the main loop kicks the scene render"); // 0030
+ 		RbXsInstall();                                // 0228: more of the re-run passes' draw side skipped
++		PfInstall();                                  // 0270: the pass profile
+ 		RbCgInstall();                                // 0131: the command manager's nodes checked before it runs them
+ 		RbMkInstall();                                // 0146: the effect manager's end marker
+ 		RbRtInstall();                                // 0144: the update nodes' retires counted
+@@ -39137,6 +39151,7 @@ namespace Smash4Probe
+ #include "Cafe/Smash4/Smash4SmashRun.inl"         // patch 0259: Smash Run online, phase 1: this PC's own player for the Smash Run caves
+ #include "Cafe/Smash4/Smash4SmashRunRoom.inl"     // patch 0262: Smash Run online, phases 4 and 2: Smash Run as a room's battle type
+ #include "Cafe/Smash4/Smash4SmashRunFinal.inl"    // patch 0267: Smash Run online, phase 3: the final battle in a room
++#include "Cafe/Smash4/Smash4PassProfile.inl"      // patch 0270: the pass profile (the step's phases, the draw's parts)
+ #include "Cafe/Smash4/Smash4ModSync.inl"           // patch 0242: the room's modpack sync (the host's update offered when the files differ)
+ #include "Cafe/Smash4/Smash4BootOnline.inl"        // patch 0250: the boot to the Online menu after an update's restart, the room offered again
+ 
+@@ -41075,6 +41090,7 @@ namespace Smash4Probe
+ 		osLib_addFunction("smash4probe", "lpVsync", HLE_LpVsync);
+ 		osLib_addFunction("smash4probe", "lpMelee", HLE_LpMelee);
+ 		RbXsRegister(std::make_index_sequence<RB_XS_N>{});                   // 0228
++		PfRegister(std::make_index_sequence<RB_PF_NSITES>{});                // 0270
+ 		osLib_addFunction("smash4probe", RB_CG_SITES[0].hle, HLE_RbCmGuard<0>); // 0131
+ 		osLib_addFunction("smash4probe", RB_CG_SITES[1].hle, HLE_RbCmGuard<1>);
+ 		osLib_addFunction("smash4probe", RB_CG_SITES[2].hle, HLE_RbCmGuard<2>);

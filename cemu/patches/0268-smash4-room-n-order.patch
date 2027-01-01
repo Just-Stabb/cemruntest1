@@ -1,0 +1,250 @@
+diff --git a/src/Cafe/Smash4/Smash4Probe.cpp b/src/Cafe/Smash4/Smash4Probe.cpp
+index 0754dd3..5be8d2c 100644
+--- a/src/Cafe/Smash4/Smash4Probe.cpp
++++ b/src/Cafe/Smash4/Smash4Probe.cpp
+@@ -17707,8 +17707,17 @@ namespace Smash4Probe
+ 		{ 0x034298C4, 0x81830000, 12, 0x14, 30, "a model destructor 0x03429824", "its +0x868" },
+ 		{ 0x03429D90, 0x81830000, 12, 0x14, 28, "a model destructor 0x03429D44", "its +0x860 .. +0x868" },
+ 		{ 0x0342E374, 0x81830000, 12, 0x14, 28, "a model destructor 0x0342E328", "its +0x14880 (4 of them, 0x4040 apart)" },
++		// 0268: the 1229 room of 3's host crash at frame 4337 (re-running 4333 .. 4338, the draw side): the effect manager's frame
++		// (0x032EFD04 -> 0x032EFE6C) walks its kill list 0x032F9048 ([0x10423DC8] +0x14, each node's countdown +0xC8); at 0 0x032F88F0
++		// unlinks the node and 0x032F50C0(node, 3) releases its three members +0xAC / +0xB0 / +0xB4 (vt +0x14, then zeroed at 0x032F5108).
++		// The node (0x13DFB040, root heap) was in the snapshot; its member 0x680C2E00 (the rendering area, outside it) had been freed by the
++		// re-run's frame 4333 (the game's free, lr 0x03724C04) and held poisoned by the quarantine: the fault at 0xDEADB120 (vt +0x14 of
++		// 0xDEADB10C). The same guard: a member that isn't an object of the game's is left, not released
++		{ 0x032F50F8, 0x81630000, 11, 0x14, 27, "the effect manager's node release 0x032F50C0 (its kill list 0x032F9048)", "its +0xAC / +0xB0 / "
++			"+0xB4 (an effect's rendering objects)" },
+ 	};
+ 	constexpr size_t RB_TG_N = sizeof(RB_TG_SITES) / sizeof(RB_TG_SITES[0]);
++	constexpr size_t RB_TG_CORE = 15;                 // 0142's sites: all or none; past them (0268's) each on its own (its word as read)
+ 	constexpr uint32 RB_TG_SKIP = 0x10;               // from the load to the store after the bctrl
+ 	static bool s_rbTgOn = true, s_rbTgHooked = false;
+ 	static uint32 s_rbTgHookedN = 0;
+@@ -17790,20 +17799,35 @@ namespace Smash4Probe
+ 		if (!s_rbTgOn)
+ 			return;
+ 		bool all = true;
+-		for (auto& s : RB_TG_SITES)
+-			all = all && memory_readU32(s.site) == s.word;
++		for (size_t i = 0; i < RB_TG_CORE; i++)
++			all = all && memory_readU32(RB_TG_SITES[i].site) == RB_TG_SITES[i].word;
+ 		if (!all)
+ 		{
+-			for (auto& s : RB_TG_SITES)
++			for (size_t i = 0; i < RB_TG_CORE; i++)
++			{
++				const RbTgSite& s = RB_TG_SITES[i];
+ 				if (memory_readU32(s.site) != s.word)
+ 					Log("[det] 0142: no teardown guards: 0x{:08x} holds 0x{:08x}, expected 0x{:08x} ({}, {})", s.site, memory_readU32(s.site), s.word, s.fn,
+ 						s.member);
++			}
+ 			return;
+ 		}
++		uint32 core = 0;
+ 		for (size_t i = 0; i < RB_TG_N; i++)
+-			s_rbTgHookedN += HookExact(RB_TG_SITES[i].site, RB_TG_SITES[i].word, fmt::format("rbTgGuard{}", i).c_str(),
+-				"rollback: a model destructor's vtable load (0142)") ? 1 : 0;
+-		s_rbTgHooked = s_rbTgHookedN == RB_TG_N;
++		{
++			const RbTgSite& s = RB_TG_SITES[i];
++			if (i >= RB_TG_CORE && memory_readU32(s.site) != s.word)
++			{
++				Log("[det] 0268: no guard at 0x{:08x} ({}, {}): it holds 0x{:08x}, expected 0x{:08x}", s.site, s.fn, s.member, memory_readU32(s.site),
++					s.word);
++				continue;
++			}
++			const bool ok = HookExact(s.site, s.word, fmt::format("rbTgGuard{}", i).c_str(), i < RB_TG_CORE ?
++				"rollback: a model destructor's vtable load (0142)" : "rollback: an effect node's member release (0268)");
++			s_rbTgHookedN += ok ? 1 : 0;
++			core += ok && i < RB_TG_CORE ? 1 : 0;
++		}
++		s_rbTgHooked = core == RB_TG_CORE;
+ 	}
+ 
+ 	// ---- 0142: the rendering heap's frees quarantined (the lifetime fix and the stale writer's finder) ----
+@@ -35016,7 +35040,11 @@ namespace Smash4Probe
+ 			RrMembersLocked(members);                 // 0237: the room's other guests after them
+ 		RbFp6Put(0, 1);                               // in session (0x0339AD6C)
+ 		s_fp6Image[4] = guest ? 0 : 1;                // the host (0x0339AD80; 0x03399D38: own == host)
+-		RbFp6Put(8, guest ? 1 : 0);                   // its member's index (0x0339B27C's)
++		uint32 own = guest ? 1 : 0;                   // its member's index (0x0339B27C's: 0x0339B0F4 finds its own station in the members)
++		for (uint32 i = 0; i < 4; i++)
++			if (members[i] == s_fp6Pid)
++				own = i;                              // (0268: a room of 3 - 4's guest: its place in the host's order, RrMembersLocked)
++		RbFp6Put(8, own);
+ 		RbFp6Put(0xC, s_fp6Pid);                      // its station id (0x0339AD88; 0x03399D20)
+ 		RbFp6Put(0x10, host);                         // the host's (0x0339B15C's key; 0x03399D28)
+ 		RbFp6Put(0x14, 0xFFFFFFFF);                   // no station pending (0x0339B444 / 0x0339B474)
+diff --git a/src/Cafe/Smash4/Smash4RoomMatch.inl b/src/Cafe/Smash4/Smash4RoomMatch.inl
+index 78c67d1..a926169 100644
+--- a/src/Cafe/Smash4/Smash4RoomMatch.inl
++++ b/src/Cafe/Smash4/Smash4RoomMatch.inl
+@@ -3763,6 +3763,7 @@ static int s_etMode = RC_ET_FIRST;                   // CEMU_SMASH4_ROOM_ENTRIES
+ static int s_etState = RC_ET_WILL;                   // this battle session's
+ static std::string s_etFailed, s_etLast;
+ static uint32 s_etTakes = 0, s_etWords = 0, s_etSwapped = 0, s_etFails = 0, s_etNone = 0;
++static uint32 s_etNotMark = 0;                     // 0268: swaps between two entries not the two PCs' own players (the host's value)
+ 
+ static bool RcEtActive()
+ {
+@@ -3796,8 +3797,12 @@ struct RcEtWrite
+ // the targets from this side's records and the other's lists (theirsDone: the other side's take made, its words the targets)
+ // spread (0237, a room match of 3 - 4): a swapped word's value (this PC's own player's) written in every other entry that holds the value
+ // the swapped partner had here too (the room's other players, "remote" on both PCs), so every PC marks every player local (as 0199's two)
++// theirOwn (0268): the other PC's own player's entry (its PLAYERINFO +0x54 bit 31, RcEtTheirOwn; -1 not known): a word swapped between
++// two entries is a "local" mark only when the two are this PC's own player's and the other PC's (the two PCs' players, as 0199's two);
++// a swap between any other two (the 1229 room of 3: e1 / e2 +0x13C 0x4C here, 0 / 0x4C there, the host's own e0: the two guests'
++// leftovers from the waiting stage's practice) is an ordinary difference: the host's value (the match was refused at its first frame)
+ static bool RcEtPlan(const uint32* ent, uint32 n, const std::map<uint32, uint32>* theirs, const bool* differs, bool theirsDone, bool host,
+-	int ownEntry, std::vector<RcEtWrite>& out, std::string& why, bool spread = false, uint32 mapped = 0)
++	int ownEntry, std::vector<RcEtWrite>& out, std::string& why, bool spread = false, uint32 mapped = 0, int theirOwn = -1)
+ {
+ 	out.clear();
+ 	auto mine = [&](uint32 i, uint32 off) { return memory_readU32(ent[i] + off); };
+@@ -3819,6 +3824,12 @@ static bool RcEtPlan(const uint32* ent, uint32 n, const std::map<uint32, uint32>
+ 				for (uint32 j = 0; j < n; j++)
+ 					if (j != i && differs[j] && m == their(j, off) && mine(j, off) == t && m != mine(j, off))
+ 					{
++						if (theirOwn >= 0 && ownEntry >= 0 && theirOwn != ownEntry && !(((int)i == ownEntry && (int)j == theirOwn) ||
++							((int)i == theirOwn && (int)j == ownEntry)))
++						{
++							s_etNotMark++;
++							continue;                          // (0268: not the two PCs' own players: not a mark)
++						}
+ 						swapped = true;
+ 						if (ownEntry != (int)i && ownEntry != (int)j)
+ 						{
+@@ -3861,6 +3872,33 @@ static bool RcEtPlan(const uint32* ent, uint32 n, const std::map<uint32, uint32>
+ 	return true;
+ }
+ 
++// 0268: the other PC's own player's entry from its descriptor: the one PLAYERINFO slot whose +0x54 has bit 31 ("confirms here": the
++// console's own human, RB_RRES's read; the 1229 refusals: P1 here 0x80000000, there 0x40000000; P3 here 0x40020000, there 0x80020000),
++// the entry of that slot (its +4); -1: none or more than one such slot, or no entry of it
++static int RcEtTheirOwn(const std::map<std::string, std::string>& k, const uint32* ent, uint32 n)
++{
++	int slot = -1;
++	for (uint32 p = 0; p < 8; p++)
++	{
++		const auto it = k.find(fmt::format("~pi.P{}", p + 1));
++		std::map<uint32, uint32> w;
++		if (it == k.end() || !Smash4Net::RecordWordsParse(it->second, w))
++			continue;
++		const auto v = w.find(0x54);
++		if (v == w.end() || !(v->second & 0x80000000u))
++			continue;
++		if (slot >= 0)
++			return -1;
++		slot = (int)p;
++	}
++	if (slot < 0)
++		return -1;
++	for (uint32 i = 0; i < n && i < 8; i++)
++		if (ent[i] && GU32(ent[i] + 4) == (uint32)slot)
++			return (int)i;
++	return -1;
++}
++
+ static std::string RcEtTake(const std::string& theirs, const std::string& ours, const std::string& role)
+ {
+ 	// 0237: a room match of 3 - 4: the host takes from every guest's descriptor (each link's), a guest from the host's, again after its own
+@@ -3929,7 +3967,8 @@ static std::string RcEtTake(const std::string& theirs, const std::string& ours,
+ 	}
+ 	std::vector<RcEtWrite> plan;
+ 	std::string why;
+-	if (!RcEtPlan(ent, 8, lists, differs, ts == "done", host, ownEntry, plan, why, roomN, n))
++	const int theirOwn = RcEtTheirOwn(k, ent, n);      // 0268
++	if (!RcEtPlan(ent, 8, lists, differs, ts == "done", host, ownEntry, plan, why, roomN, n, theirOwn))
+ 		return fail(why);
+ 	const bool again = s_etState == RC_ET_DONE;      // (0237: a second link's take: its words, if any, on top of the first's)
+ 	if (again && plan.empty())
+@@ -3957,11 +3996,12 @@ static std::string RcEtTake(const std::string& theirs, const std::string& ours,
+ 	s_etLast = which.empty() ? std::string("the same on both PCs") : fmt::format("entries {}: {} words ({} swapped){}", which, plan.size(),
+ 		swapped, text.empty() ? std::string() : ": " + text);
+ 	Log("[rm] 0199 +{:.1f}: E1, the room match {}'s fighter entries at the battle's first frame (the agreement, F0's saved copy written too; "
+-		"this PC the {}, the other PC's {}){}: {}", RbFpSecs(), s_rmmAg.k, host ? "host" : "guest", ts == "done" ? "take made: its words taken" :
++		"this PC the {}, the other PC's {}){}: {}{}", RbFpSecs(), s_rmmAg.k, host ? "host" : "guest", ts == "done" ? "take made: its words taken" :
+ 		"words (the swapped ones this PC's own player's, the rest the host's)", roomN ? fmt::format(" (0237: a room match of {}{})", s_rmmAg.roomN,
+ 		again ? ", another link's take on top of the first" : "") : std::string(), which.empty() ? std::string("the records agree: nothing written") :
+ 		fmt::format("the records of entries {} differed: {} words written{}", which, plan.size(), text.empty() ? std::string(" (this PC's "
+-		"already the targets)") : ": " + text));
++		"already the targets)") : ": " + text), fmt::format("; 0268: the other PC's own player's entry {}", theirOwn >= 0 ? fmt::format("e{}",
++		theirOwn) : std::string("not known")));
+ 	return RbNetDescriptor();
+ }
+ 
+diff --git a/src/Cafe/Smash4/Smash4RoomN.inl b/src/Cafe/Smash4/Smash4RoomN.inl
+index 70f9200..d5d857d 100644
+--- a/src/Cafe/Smash4/Smash4RoomN.inl
++++ b/src/Cafe/Smash4/Smash4RoomN.inl
+@@ -199,22 +199,48 @@ static uint32 RrStationPidLocked(uint32 nr, uint32 station)
+ 			return x.p.pid;
+ 	return 0;
+ }
+-// the session block's members (RbFp6MakeImage): the host first; a guest's own second; then the room's other guests
++// the session block's members (RbFp6MakeImage): the host first, then the room's guests in ONE order, the same on every PC (0268). 0237
++// put a guest's own PC second and the other guests after it, so in a room of 3 each guest's block had its own member at index 1 (the
++// 1229 room's second guest: [host, itself, the first guest], the host's [host, first, second]) while the game's station table (NETROOM
++// +0x48, the host's and synced to the guests) has it at 2 (run3's guest logs: "this PC 2"). Now every PC orders the guests by the
++// station table's index (the host's join order, the same table on every PC), a guest not in the table yet by its mesh slot (the host's
++// roster, the 'S''s port order) after them; this PC's own member index (block +8) is its place in that list (RbFp6MakeImage, as the
++// game's 0x0339B0F4 gives it at 0x0339B27C: its own station looked up in the members)
++static int RrOwnSlotLocked();
++static uint32 RrMemberRank(uint32 nr, bool table, uint32 pid, int slot)
++{
++	const int st = table ? RbFp7TableIndex(nr, pid) : -1;
++	return st >= 0 ? (uint32)st : 4u + (slot >= 0 && slot < 16 ? (uint32)slot : 16u);
++}
++// (the tests: the station table and each PC's mesh slot given; nr 0: no table) the members ordered from the host's list
++static uint32 RrMembersOrder(uint32 host, std::vector<std::pair<uint32, int>> guests, uint32 nr, bool table, uint32 out[4])
++{
++	std::stable_sort(guests.begin(), guests.end(), [&](const std::pair<uint32, int>& a, const std::pair<uint32, int>& b) {
++		return RrMemberRank(nr, table, a.first, a.second) < RrMemberRank(nr, table, b.first, b.second);
++	});
++	uint32 n = 0;
++	out[n++] = host;
++	for (const auto& g : guests)
++		if (n < 4 && g.first && g.first != host && std::find(out, out + n, g.first) == out + n)
++			out[n++] = g.first;
++	for (uint32 i = n; i < 4; i++)
++		out[i] = 0;
++	return n;
++}
+ static uint32 RrMembersLocked(uint32 out[4])
+ {
+ 	const bool guest = s_fp7MyState == 2 && s_fp7RoomHost;
+-	uint32 n = 0;
+-	out[n++] = guest ? s_fp7RoomHost : s_fp6Pid;
++	std::vector<std::pair<uint32, int>> g;
+ 	if (guest)
+-		out[n++] = s_fp6Pid;
++		g.push_back({ s_fp6Pid, RrOwnSlotLocked() });
+ 	else if (RbFp7Together())
+-		out[n++] = s_fp7Peer.pid;
++		g.push_back({ s_fp7Peer.pid, s_rr0Slot >= 0 ? s_rr0Slot : 1 });
+ 	for (const RrRemote& x : s_rrX)
+-		if (n < 4 && RrTogetherX(x))
+-			out[n++] = x.p.pid;
+-	for (uint32 i = n; i < 4; i++)
+-		out[i] = 0;
+-	return n;
++		if (RrTogetherX(x))
++			g.push_back({ x.p.pid, x.slot });
++	const uint32 nr = RbFpRead32(RB_FP_NETROOM_PTR);
++	const bool table = RbFp4Mapped(nr, RB_FP_NETROOM_SIZE);
++	return RrMembersOrder(guest ? s_fp7RoomHost : s_fp6Pid, std::move(g), nr, table, out);
+ }
+ 
+ // ---- the hellos (s_fp7Mu held) ----
+@@ -1960,4 +1986,11 @@ static void RrSummary(std::ofstream& f)
+ 		s_rrMatches, s_rrStartsSent, s_rrRepliesGot, s_rrPadFixes, s_rrCGot, s_rrRelinks, s_rrPiSends, s_rrPiDone, s_rrPiGaveUp, s_rrPiIn,
+ 		s_rrPiCache, s_rrRvSent, s_rrRvGot, s_rrRvWarnings, s_rrAwayMost, s_rrRefusedEnds, s_rrLast.empty() ? std::string() : "; the last: " +
+ 		s_rrLast);
++	uint32 m[4] = {};
++	const uint32 n = s_rrOn ? RrMembersLocked(m) : 0;
++	std::string ms;
++	for (uint32 i = 0; i < n; i++)
++		ms += fmt::format("{}0x{:08x}{}", i ? ", " : "", m[i], m[i] == s_fp6Pid ? " (this PC)" : "");
++	f << fmt::format("0268 (the room's members in the host's order): the session block's members {}; E1's swaps between two entries that "
++		"aren't the two PCs' own players taken as the host's words {}\n", ms.empty() ? std::string("none") : ms, s_etNotMark);
+ }

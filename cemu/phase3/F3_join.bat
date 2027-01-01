@@ -132,7 +132,10 @@ set CEMU_SMASH4_RB_BONEBUF_SCAN=on
 set CEMU_SMASH4_RB_BONE_REDO=count
 set CEMU_SMASH4_RB_FACE_WAIT=count
 set CEMU_SMASH4_RB_TEARDOWN_GUARD=on
-set CEMU_SMASH4_RB_QUARANTINE=on
+rem 1230 (the 1229 room run 222102's crash at frame 4337): the freed memory held while rollbacks can reach it is kept as the
+rem game left it, not poisoned (keep, 0144's default for host / join sessions): the effect library's deferred list (0x032F9048)
+rem still reads an emitter set a re-run freed, as the first run did; poisoned (on) that read crashed. on is for a crash hunt only.
+set CEMU_SMASH4_RB_QUARANTINE=keep
 set CEMU_SMASH4_RB_QUARANTINE_MB=16
 set CEMU_SMASH4_RB_FACE_GPU=on
 set CEMU_SMASH4_RB_CM_KEEP=0
