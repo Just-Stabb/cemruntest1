@@ -338,6 +338,13 @@ jobs:
                         b"[rb] 0279: the live saves in a netplay session: {}"):
                   assert s in b, s.decode() + " isn't in Cemu_release.exe"
               print("Cemu_release.exe: sparse live saves (0279) are in")
+          # 0280: Mii Fighters on a PC without FFL's resources (their size / hat as an FFL PC's, from the Mii's own data through FFL's check)
+          if int(last) >= 280:
+              for s in (b"CEMU_SMASH4_MII_FALLBACK",
+                        b"[rm] 0280: {}",
+                        b"0280 (Mii Fighters without FFL): {} (CEMU_SMASH4_MII_FALLBACK={}); FFL {}; sizes: FFL's own {}, from the Mii's data {}, "):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              print("Cemu_release.exe: Mii Fighters without FFL (0280) are in")
           PY
 
       - name: Package

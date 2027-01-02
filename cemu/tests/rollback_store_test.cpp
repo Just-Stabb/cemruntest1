@@ -41376,6 +41376,224 @@ static void TestHotReload0263()
 // a code: go; none / no room / full: a message, the Online menu); the list's row pressed (A on the host's row, the cursor put back after);
 // one-shot; a word not as read: nothing placed; CEMU_SMASH4_MODSYNC_BOOT=menu / title, _REJOIN=off.
 static std::vector<std::pair<uint32, uint32>> s_boCalls;   // the guest calls 0250 made (the function, its second argument)
+#ifdef SMASH4_MII_NOFFL_0280
+// 0280: Mii Fighters on a PC without FFL's resources (TestMiiNoFfl0280). The user: "Mii heads being placed on the ground on netplay for
+// those who don't have Mii Maker files / Miis set up on their Cemu". Without FFL the game's 0x02E11B30 gives every Mii Fighter the default
+// size (64 / 64), an FFL PC its Mii's height / build: the same battle's fighters differ. FFL's conversion (0x03783C2C, source 4: the CRC,
+// the verify, the FFLiCharInfo) modelled here by its result and the four values it leaves (cemu/tests/mii_no_ffl_exe_test.py runs the
+// real one on the exe); the FFL PC modelled as the game's path (0x033F7F6C, the team check, 0x033F7F28).
+namespace Mn280
+{
+	constexpr uint32 TABLE_IMPL = 0x61000000, TABLE_ARR = 0x61000100, ENTRY = 0x61010000, FIGHTER = 0x61020000, REQ = 0x61030000;
+	constexpr uint32 STACK = 0x61100000;
+	static uint32 s_calls = 0, s_lastSp = 0, s_lastCi = 0, s_lastId = 0;
+	static PPCInterpreter_t* s_cpu = nullptr;
+	// a made-up Mii (never a real one): FFL's valid marks as the model's check wants them
+	static std::array<uint8, 0x60> Mii(uint8 height, uint8 build, uint8 face, uint8 hair, bool valid = true)
+	{
+		std::array<uint8, 0x60> m{};
+		m[0] = valid ? 3 : 0x7F;                        // (the model: version 3 = valid)
+		m[0x2E] = height;
+		m[0x2F] = build;
+		const uint16 f = (uint16)(face << 1);
+		m[0x30] = (uint8)f;                             // (little endian, as the store data is)
+		m[0x31] = (uint8)(f >> 8);
+		m[0x32] = hair;
+		return m;
+	}
+	static bool Valid(const uint8* m) { return m[0] == 3 && m[0x2E] <= 0x80 && m[0x2F] <= 0x80; }   // (FFLiVerifyCharInfo: <= 0x80)
+	// the guest call: 0x03783C2C(m, ci, 4, buffer, index) modelled
+	static uint32 Convert(uint32 fn, uint32 mgr, uint32 ci, uint32 src, uint32 arr, uint32 id)
+	{
+		s_calls++;
+		s_lastSp = s_cpu ? s_cpu->gpr[1] : 0;
+		s_lastCi = ci;
+		s_lastId = id;
+		if (fn != RB_MN_CONVERT || mgr != 0 || src != 4)
+			return 0xBAD;
+		const uint8* m = memory_base + arr + id * 0x60;
+		if (!Valid(m))
+			return 3;
+		memory_writeU32(ci + RB_MN_CI_HEIGHT, m[0x2E]);
+		memory_writeU32(ci + RB_MN_CI_BUILD, m[0x2F]);
+		memory_writeU32(ci + RB_MN_CI_FACELINE, ((m[0x30] | m[0x31] << 8) >> 1) & 0xF);
+		memory_writeU32(ci + RB_MN_CI_HAIR, m[0x32]);
+		return 0;
+	}
+	struct Vals { uint32 h, b, hair, face; bool operator==(const Vals& o) const { return h == o.h && b == o.b && hair == o.hair && face == o.face; } };
+	// an FFL PC's 0x02E11B30 for the entry's Mii: the game's own path
+	static Vals FflPc(uint32 kind, const uint8* m, uint32 id, uint32 count)
+	{
+		if (id >= count || !Valid(m) || MnTeamKind(kind))
+			return { 0x40, 0x40, 0, 0 };
+		return { std::min<uint32>(m[0x2E], 0x7F), std::min<uint32>(m[0x2F], 0x7F), m[0x32], ((m[0x30] | m[0x31] << 8) >> 1) & 0xFu };
+	}
+	static void Table(const std::vector<std::array<uint8, 0x60>>& miis)
+	{
+		memory_writeU32(RB_MN_TABLE, TABLE_IMPL - 0x40);
+		memory_writeU32(TABLE_IMPL - 0x40, TABLE_IMPL);
+		memory_writeU32(TABLE_IMPL + 0x10, TABLE_ARR);
+		memory_writeU32(TABLE_IMPL + 0x74, (uint32)miis.size());
+		for (size_t i = 0; i < miis.size(); i++)
+			memcpy(memory_base + TABLE_ARR + i * 0x60, miis[i].data(), 0x60);
+	}
+	// this PC's 0x02E11B30 at S: the registers as the game leaves them there; the fighter's values after 0x02E11C00's stores
+	static Vals RunS(PPCInterpreter_t& c, uint32 kind, uint32 id, uint32& ip, uint32& lr)
+	{
+		c = PPCInterpreter_t{};
+		s_cpu = &c;
+		memory_writeU16(ENTRY + 0x38, (uint16)id);
+		c.gpr[1] = STACK;
+		c.gpr[24] = ENTRY;
+		c.gpr[26] = kind;
+		c.gpr[27] = FIGHTER;
+		c.gpr[25] = RB_MN_TABLE;
+		c.gpr[28] = c.gpr[30] = 0x40;                   // (0x02E11B80 - 0x02E11B9C: the defaults)
+		c.gpr[29] = c.gpr[31] = 0;
+		c.gpr[3] = memory_readU32(RB_MN_TABLE);
+		c.gpr[14] = 0x1234ABCD;                         // (a register the guest call may change: put back)
+		c.instructionPointer = RB_MN_SIZE;
+		HLE_MnSize(&c);
+		ip = c.instructionPointer;
+		lr = c.spr.LR;
+		s_cpu = nullptr;
+		return { c.gpr[28], c.gpr[30], c.gpr[29], c.gpr[31] };
+	}
+}
+static void TestMiiNoFfl0280()
+{
+	using namespace Mn280;
+	const std::string lp = ActiveSettings::GetUserDataPath("smash4_test_0280.log").string();
+	if (s_log.is_open())
+		s_log.close();
+	s_log.open(lp, std::ios::out | std::ios::trunc);
+	auto logText = [&] {
+		s_log.flush();
+		std::ifstream f(lp);
+		return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+	};
+	auto has = [&](const std::string& what) { return logText().find(what) != std::string::npos; };
+	auto code = [] {
+		for (const RbF2Word& w : s_mnWords)
+			memory_writeU32(w.a, w.w);
+		memory_writeU32(RB_MN_SIZE, RB_MN_SIZE_WORD);
+		memory_writeU32(RB_MN_HAT, RB_MN_HAT_WORD);
+	};
+	const uint32 hle = 1u << 26;                         // (the test's osLib_getFunctionIndex: 0)
+	unsetenv("CEMU_SMASH4_MII_FALLBACK");
+	s_mnCall = Convert;
+	memory_writeU32(RB_MN_FFL, 0);                       // (this PC: FFL never started)
+
+	// 1. the install: a word not as read: nothing placed; the switch off: nothing; as read: the two hooks
+	code();
+	memory_writeU32(0x03783B50, 0x2C1E0004);
+	MnInstall();
+	CHECK(!s_mnOn && memory_readU32(RB_MN_SIZE) == RB_MN_SIZE_WORD && memory_readU32(RB_MN_HAT) == RB_MN_HAT_WORD);
+	CHECK(has("[rm] 0280: NOT placed (0x03783b50 is 0x2c1e0004, expected 0x2c1e0003"));
+	code();
+	setenv("CEMU_SMASH4_MII_FALLBACK", "0", 1);
+	MnInstall();
+	CHECK(!s_mnOn && memory_readU32(RB_MN_SIZE) == RB_MN_SIZE_WORD && has("[rm] 0280: CEMU_SMASH4_MII_FALLBACK=0: nothing placed"));
+	unsetenv("CEMU_SMASH4_MII_FALLBACK");
+	MnInstall();
+	CHECK(s_mnOn && memory_readU32(RB_MN_SIZE) == hle && memory_readU32(RB_MN_HAT) == hle);
+	CHECK(has(fmt::format("[rm] 0280: on (2 hooks: S 0x02E11BA0, H 0x030C02C8; {} words as read)", std::size(s_mnWords))));
+
+	// 2. the size: every case the same on this PC (no FFL) as on an FFL PC; without the fix the default size
+	const std::vector<std::array<uint8, 0x60>> miis = {
+		Mii(0x40, 0x40, 0, 0),                          // 0: the defaults' own values
+		Mii(0x7F, 0x05, 3, 0x21),                       // 1: tall, thin
+		Mii(0x00, 0x7F, 11, 131),                       // 2: short, wide
+		Mii(0x80, 0x80, 1, 7),                          // 3: 0x80: valid, clamped to 0x7F (0x0377DEE4)
+		Mii(0x81, 0x40, 2, 9),                          // 4: past 0x80: FFL's check refuses it
+		Mii(0x20, 0x60, 5, 50, false),                  // 5: a bad CRC (the model's not valid)
+	};
+	Table(miis);
+	PPCInterpreter_t cpu{};
+	uint32 ip = 0, lr = 0, diffs = 0, same = 0;
+	struct Case { uint32 kind, id; };
+	const Case cases[] = { { 0, 0 }, { 0, 1 }, { 1, 2 }, { 2, 3 }, { 0, 4 }, { 1, 5 }, { 0, 9 }, { 0x3E, 1 }, { 0x40, 2 } };
+	for (const Case& k : cases)
+	{
+		const uint32 calls0 = s_calls;
+		const Vals got = RunS(cpu, k.kind, k.id, ip, lr);
+		const Vals ffl = FflPc(k.kind, k.id < miis.size() ? miis[k.id].data() : miis[0].data(), k.id, (uint32)miis.size());
+		const bool ok = got == ffl && ip == RB_MN_SIZE_NEXT && cpu.gpr[1] == STACK && cpu.gpr[14] == 0x1234ABCD;
+		CHECK(ok);
+		same += ok;
+		if (!ok)
+			printf("  0280 S: kind %u id %u: %u %u %u %u, the FFL PC's %u %u %u %u, ip 0x%08x\n", k.kind, k.id, got.h, got.b, got.hair, got.face,
+				ffl.h, ffl.b, ffl.hair, ffl.face, ip);
+		CHECK(k.id >= miis.size() ? s_calls == calls0 : s_calls == calls0 + 1);   // (past the count: no FFL call, as 0x033F7F80)
+		if (s_calls != calls0)
+			CHECK(s_lastSp < STACK && s_lastCi > s_lastSp && s_lastCi + RB_MN_CI_SIZE <= STACK && memory_readU32(s_lastSp) == STACK &&
+				s_lastId == k.id);                      // (the FFLiCharInfo on the guest stack, below the hook's frame; the back chain)
+		diffs += !(ffl == Vals{ 0x40, 0x40, 0, 0 });    // (without the fix this PC's: the defaults)
+	}
+	CHECK(diffs == 3);                                  // (ids 1, 2, 3: an FFL PC's size differs from the base game's without FFL)
+	CHECK(has("[rm] 0280: FFL not started on this PC (no FFLResHigh.dat)"));
+	CHECK(has("[rm] 0280: the fighter (kind 0, Mii id 1): its size from the Mii's own data through FFL's check: height 127, build 5, hair type "
+		"33, faceline type 3 (an FFL PC's the same)"));
+	CHECK(has("[rm] 0280: the fighter (kind 2, Mii id 3): its size from the Mii's own data through FFL's check: height 127, build 127"));
+	CHECK(has("[rm] 0280: the fighter (kind 0, Mii id 4): FFL's check refuses the Mii (0x03783C2C's 3): the default size 64 / 64"));
+	CHECK(has("[rm] 0280: the fighter (kind 0, Mii id 9): FFL's check refuses the Mii (past the table's count)"));
+	CHECK(has("[rm] 0280: the fighter (kind 0x3e, the Fighting Mii Team's): the default size"));
+
+	// 3. FFL up on this PC: the game's own (the bl as it was: LR past it, on at 0x033F7C78), no guest call
+	memory_writeU32(RB_MN_FFL, 0x10500000);
+	{
+		const uint32 calls0 = s_calls;
+		const Vals got = RunS(cpu, 0, 1, ip, lr);
+		CHECK(ip == RB_MN_FFL_AVAIL && lr == RB_MN_SIZE + 4 && s_calls == calls0 && got == (Vals{ 0x40, 0x40, 0, 0 }));
+		CHECK(has("[rm] 0280: FFL up on this PC: the Mii Fighters' size and hat from FFL (the game's own)"));
+	}
+	memory_writeU32(RB_MN_FFL, 0);
+
+	// 4. H: the hat's model with the Mii's own hair type (r26), on at 0x030C0308; FFL up: the bl as it was
+	auto runH = [&](uint32 id, uint32& r26) {
+		cpu = PPCInterpreter_t{};
+		s_cpu = &cpu;
+		memory_writeU32(REQ, id);
+		memory_writeU32(REQ + 8, 5);
+		cpu.gpr[1] = STACK;
+		cpu.gpr[30] = REQ;
+		cpu.gpr[26] = 0;
+		cpu.gpr[25] = 5;
+		cpu.instructionPointer = RB_MN_HAT;
+		HLE_MnHat(&cpu);
+		s_cpu = nullptr;
+		r26 = cpu.gpr[26];
+		return cpu.instructionPointer;
+	};
+	uint32 r26 = 99;
+	CHECK(runH(1, r26) == RB_MN_HAT_NEXT && r26 == 0x21 && cpu.gpr[25] == 5);
+	CHECK(has("[rm] 0280: the hat 5 (Mii id 1): model/miihat/.../c33/ (the Mii's own hair type, as an FFL PC loads)"));
+	CHECK(runH(4, r26) == RB_MN_HAT_NEXT && r26 == 0);   // (refused: the hair type 0, as an FFL PC's)
+	memory_writeU32(RB_MN_FFL, 0x10500000);
+	CHECK(runH(1, r26) == RB_MN_FFL_AVAIL && cpu.spr.LR == RB_MN_HAT + 4 && r26 == 0);
+	memory_writeU32(RB_MN_FFL, 0);
+
+	// 5. the fix off: the bl as it was (the base game: the default size without FFL)
+	setenv("CEMU_SMASH4_MII_FALLBACK", "off", 1);
+	MnInstall();
+	CHECK(!s_mnOn && memory_readU32(RB_MN_SIZE) == RB_MN_SIZE_WORD && memory_readU32(RB_MN_HAT) == RB_MN_HAT_WORD);
+	{
+		const Vals got = RunS(cpu, 0, 1, ip, lr);
+		CHECK(ip == RB_MN_FFL_AVAIL && lr == RB_MN_SIZE + 4 && got == (Vals{ 0x40, 0x40, 0, 0 }));
+	}
+	unsetenv("CEMU_SMASH4_MII_FALLBACK");
+	{
+		std::ofstream sf(ActiveSettings::GetUserDataPath("smash4_test_0280_summary.txt"), std::ios::trunc);
+		MnSummary(sf);
+	}
+	s_mnCall = MnCallGuest;
+	s_log.close();
+	printf("0280: Mii Fighters without FFL: %u of %zu fighters' sizes as an FFL PC's (3 of them differ from the base game's default without "
+		"the fix: the desync); FFL up: the game's own; the hat with the Mii's hair; the switch off / a word not as read: nothing placed\n",
+		same, std::size(cases));
+}
+#endif
+
 static void TestBootOnline0250()
 {
 	const std::string lp = ActiveSettings::GetUserDataPath("smash4_test_0250.log").string();
@@ -45958,6 +46176,9 @@ int main()
 	TestHotReload0272();                                 // 0272: the training reset is where every reload is asked for (no "next match")
 #endif
 	TestBootOnline0250();                                // 0250: the boot to the Online menu after an update's restart, the rejoin
+#ifdef SMASH4_MII_NOFFL_0280
+	TestMiiNoFfl0280();                                  // 0280: Mii Fighters without FFL (their size as an FFL PC's)
+#endif
 	TestAutoRestart0260();                               // 0260: the automatic restart as soon as no match runs
 	printf(s_fail ? "%d FAILED\n" : "all passed\n", s_fail);
 	return s_fail ? 1 : 0;

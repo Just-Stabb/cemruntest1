@@ -1,0 +1,400 @@
+diff --git a/src/Cafe/Smash4/Smash4MiiNoFfl.inl b/src/Cafe/Smash4/Smash4MiiNoFfl.inl
+new file mode 100644
+index 0000000..5127d82
+--- /dev/null
++++ b/src/Cafe/Smash4/Smash4MiiNoFfl.inl
+@@ -0,0 +1,330 @@
++// ============================================================================================================================================
++// patch 0280: Mii Fighters on a PC without FFL's resources (the user: "Mii heads being placed on the ground on netplay for those who don't
++// have Mii Maker files / Miis set up on their Cemu"). Included by Smash4Probe.cpp inside namespace Smash4Probe, after
++// Smash4MiiFighters.inl (RbF2Word, RbNgWordsOk, HookExact, RbFp7Save / RbFp7Restore, RbFp4Mapped, Setting, IEq).
++// Read in cross_f (the Dark Sigma Gyro exe's base, Cemu hash 0xecac9404) and v288: every word in s_mnWords as below in both, none at an
++// import relocation (the hooks at none at all; 0x02E11B90 / 0x030C02B8 / 0x03785C9C carry the data section's ADDR16, the values as loaded).
++//  - FFL (Nintendo's face library 1.5.5, linked in at 0x0377C000 - 0x03792000) starts at the boot's 0x033F79EC: FFLGetResourcePath
++//    0x0378DC80, the game's open 0x032D15F4 of FFLResHigh.dat / FFLResMiddle.dat (system title 0005001B10056000); without the file
++//    FFLInitRes with no resource (0x033F7B90 -> 0x037863E0 -> 0x037862E4) makes its manager, its init fails (0x03785CAC: 0x12, the file
++//    not found) and FFL exits (0x037863BC -> 0x03786258: [0x1044D348] = 0 at 0x037862C4). Every FFL call then returns 4 (0x0377DC24 -
++//    0x0377DC40) and the game's FFLIsAvailable 0x033F7C78 says no
++//  - the heads: a Mii Fighter's head request 0x02E4DE10 returns before 0x030C03A4 without FFL (0x02E4DE78), the Fighting Mii Team's
++//    0x02825CA8 makes no head (0x02825D74) and 0x033052F4 returns 0 (0x03305324): no FFL head is made for any Mii on such a PC (the
++//    Fighting Mii Team's and the preset Miis are FFL data too: FFL's middle database, source 2 at 0x02826258; no FFL-free head path exists
++//    in the exe). The fighter's head attach 0x02E1484C needs it (fighter +0x753C, 0x02E13268) and is skipped
++//  - the size (a gameplay difference, not only the look): the fighter's init 0x02E12B3C calls 0x02E11B30, which for a Mii Fighter (not
++//    the Fighting Mii Team's kinds 0x3E - 0x40, 0x02E694E8) asks FFL for the Mii's FFLAdditionalInfo (0x033F7F6C its check, 0x033F7F28
++//    the info, both 0x0377DC00 with the Mii table [0x102F7350]'s entry for the fighter's Mii id, source 4 = store data). From it: the
++//    height (+0x48 >> 11 & 0x7F) and build (+0x48 >> 4 & 0x7F) -> the entry +0x628 / +0x624 and 0x02E692FC's scale (fighter +0x7674 -
++//    +0x767C, pushed into the fighter's module at 0x02E137E0; read by the Mii specializers 0x02F27BF4 - 0x02F2EA40), the hair type (+0x4D)
++//    -> +0x62C (the hat type 0x02943350), the faceline type (+0x4C) -> +0x62E. Without FFL the defaults (64 / 64 / 0 / 0): on an FFL PC
++//    and a PC without it the same Mii Fighter has two sizes (0235's "differs only in the head drawn" was wrong)
++//  - FFL's own conversion for source 4 needs no manager and no resource: 0x03783C2C(m, tmp, 4, buf, i) -> 0x03783B10 -> 0x03787FB0 (the
++//    CRC 0x0379048C over the 0x60 bytes, the swap 0x037881D4, the FFLiCharInfo 0x03787BF0: +0xAC height = byte 0x2E, +0xB0 build =
++//    byte 0x2F, +4 faceline type, +0x14 hair type), 0x03781348 (a create id not all zero), 0x0378EAD4 -> 0x0378DFBC (FFLiVerifyCharInfo:
++//    every part in range, height / build <= 0x80, the names, the birthday, the platform); m is read only for source 3 (0x03783B50), and
++//    0x0377DD7C clamps height / build to 0x7F (0x0377DEE0 - 0x0377DF2C). cemu/tests/mii_no_ffl_exe_test.py runs it on the exe: the same
++//    result as FFLGetAdditionalInfo with a manager for every Mii tried, the manager never read
++// The fix (no exe change, two hooks, all or none):
++//  - S 0x02E11BA0 `bl 0x033F7C78` (0x02E11B30's FFL check): FFL up (or CEMU_SMASH4_MII_FALLBACK=0): the bl as it was. FFL not started:
++//    the Mii's entry checked and converted by FFL's own 0x03783C2C on the guest stack (a guest call; deterministic, pure: it writes only
++//    below the stack pointer), then r28 / r30 / r29 / r31 = height / build / hair / faceline (or the defaults when FFL's check refuses
++//    it, as an FFL PC's 0x033F7F6C does; the Fighting Mii Team's kinds keep the defaults, as 0x02E11BC4) and on at 0x02E11C00: the
++//    same size as on an FFL PC, from the same synced bytes (0235's 'F': both PCs' tables hold the owner's Mii)
++//  - H 0x030C02C8 `bl 0x033F7C78` (the hat's model 0x030C0280: model/miihat/%s/body/c%02d/, c = the hair type): the same check, r26 the
++//    hair type, on at 0x030C0308: the hat model with the Mii's own hair (what an FFL PC loads; a missing file is the game's own c00
++//    fallback, 0x030C0340 - 0x030C0350). Presentation only
++// Not changed: no FFL head is drawn on such a PC (that needs FFL's resource, which players never have to dump or send); the skin colour
++// (0x02E12CC8) and the icons. CEMU_SMASH4_MII_FALLBACK=0: nothing placed (the base game: the default size without FFL)
++// ============================================================================================================================================
++#define SMASH4_MII_NOFFL_0280 1                      // (the store test's TestMiiNoFfl0280)
++constexpr uint32 RB_MN_SIZE = 0x02E11BA0, RB_MN_HAT = 0x030C02C8;   // S, H: `bl 0x033F7C78`
++constexpr uint32 RB_MN_SIZE_WORD = 0x485E60D9, RB_MN_HAT_WORD = 0x483379B1;
++constexpr uint32 RB_MN_FFL_AVAIL = 0x033F7C78;      // the game's FFLIsAvailable
++constexpr uint32 RB_MN_SIZE_NEXT = 0x02E11C00;      // 0x02E11B30's stores (+0x62E, +0x62C, +0x624, +0x628; the scale)
++constexpr uint32 RB_MN_HAT_NEXT = 0x030C0308;       // 0x030C0280's path build
++constexpr uint32 RB_MN_CONVERT = 0x03783C2C;        // FFL: (m, tmp, source, buffer, index) -> 0 valid (tmp the FFLiCharInfo)
++constexpr uint32 RB_MN_FFL = 0x1044D348;            // FFL's manager (0 when FFL never started)
++constexpr uint32 RB_MN_TABLE = 0x102F7350;          // the Mii table: [[p]] +0x10 the entries (0x60 bytes each), +0x74 their count
++constexpr uint32 RB_MN_CI_SIZE = 0x120, RB_MN_FRAME = 0x180;
++constexpr uint32 RB_MN_CI_FACELINE = 0x04, RB_MN_CI_HAIR = 0x14, RB_MN_CI_HEIGHT = 0xAC, RB_MN_CI_BUILD = 0xB0;
++static const RbF2Word s_mnWords[] = {
++	// S: 0x02E11B30 (r26 the kind, r24 the entry 0x02E4E55C made, r25 = 0x102F7350; the defaults set)
++	{ 0x02E11B54, 0x48057959, "bl 0x2e694ac: a Mii (the Fighting Mii Team's too)" },
++	{ 0x02E11B6C, 0x4803C9F1, "bl 0x2e4e55c: the entry" },
++	{ 0x02E11B80, 0x3BC00040, "li r30, 0x40: the default build" },
++	{ 0x02E11B88, 0x7C1D0378, "mr r29, r0: the default hair type 0" },
++	{ 0x02E11B8C, 0x7C781B78, "mr r24, r3: the entry" },
++	{ 0x02E11B90, 0x84797350, "lwzu r3, 0x7350(r25): the Mii table" },
++	{ 0x02E11B94, 0x7FBFEB78, "mr r31, r29: the default faceline type 0" },
++	{ 0x02E11B9C, 0x7FDCF378, "mr r28, r30: the default height" },
++	{ 0x02E11BA4, 0x2C030000, "cmpwi r3, 0: FFL up?" },
++	{ 0x02E11BA8, 0x41820058, "beq 0x2e11c00: no: the defaults" },
++	{ 0x02E11BB0, 0xA0980038, "lhz r4, 0x38(r24): the Mii id" },
++	{ 0x02E11BB4, 0x485E63B9, "bl 0x33f7f6c: FFL's check of the table's entry" },
++	{ 0x02E11BC0, 0x7F43D378, "mr r3, r26: the kind" },
++	{ 0x02E11BC4, 0x48057925, "bl 0x2e694e8: the Fighting Mii Team's?" },
++	{ 0x02E11BCC, 0x40820034, "bne 0x2e11c00: yes: the defaults" },
++	{ 0x02E11BE0, 0x485E6349, "bl 0x33f7f28: FFLGetAdditionalInfo" },
++	{ 0x02E11BEC, 0x8BA10061, "lbz r29, 0x61(r1): +0x4D the hair type" },
++	{ 0x02E11BF4, 0x541CAE7E, "rlwinm r28, r0, 21, 25, 31: the height" },
++	{ 0x02E11BF8, 0x541EE67E, "rlwinm r30, r0, 28, 25, 31: the build" },
++	{ 0x02E11BFC, 0x8BE10060, "lbz r31, 0x60(r1): +0x4C the faceline type" },
++	{ 0x02E11C00, 0xB3F8062E, "sth r31, 0x62e(r24)" },
++	{ 0x02E11C08, 0xB3B8062C, "sth r29, 0x62c(r24)" },
++	{ 0x02E11C10, 0x93D80624, "stw r30, 0x624(r24)" },
++	{ 0x02E11C24, 0x93980628, "stw r28, 0x628(r24)" },
++	{ 0x02E11C30, 0x480576CD, "bl 0x2e692fc: the scale" },
++	{ 0x02E694E8, 0x2C03003E, "cmpwi r3, 0x3e: 0x02E694E8: the Fighting Mii Team's kinds" },
++	{ 0x02E694F0, 0x2C03003F, "cmpwi r3, 0x3f" },
++	{ 0x02E694F8, 0x2C030040, "cmpwi r3, 0x40" },
++	// H: 0x030C0280 (r30 the request: +0 the Mii id, +8 the hat; r26 0 the default hair type)
++	{ 0x030C02B8, 0x847B7350, "lwzu r3, 0x7350(r27): the Mii table" },
++	{ 0x030C02C0, 0x7C1A0378, "mr r26, r0: the default hair type 0" },
++	{ 0x030C02C4, 0x833E0008, "lwz r25, 8(r30): the hat" },
++	{ 0x030C02D8, 0x809E0000, "lwz r4, 0(r30): the Mii id" },
++	{ 0x030C02DC, 0x48337C91, "bl 0x33f7f6c: FFL's check" },
++	{ 0x030C02F8, 0x48337C31, "bl 0x33f7f28: FFLGetAdditionalInfo" },
++	{ 0x030C0304, 0x8B410059, "lbz r26, 0x59(r1): +0x4D the hair type" },
++	{ 0x030C0308, 0x2C190000, "cmpwi r25, 0: a hat?" },
++	// the game's FFL calls and FFL's conversion (source 4)
++	{ 0x033F7C84, 0x4838E85D, "bl 0x37864e0: 0x033F7C78: FFLIsAvailable" },
++	{ 0x037864E0, 0x4BFFF7B8, "b 0x3785c98" },
++	{ 0x03785C9C, 0x818CD348, "lwz r12, -0x2cb8(r12): [0x1044D348] FFL's manager" },
++	{ 0x033F7F7C, 0x816C0074, "lwz r11, 0x74(r12): 0x033F7F6C: the table's count" },
++	{ 0x033F7F8C, 0x80AC0010, "lwz r5, 0x10(r12): its entries" },
++	{ 0x033F7F98, 0x38800004, "li r4, 4: source 4 (store data)" },
++	{ 0x033F7FA0, 0x48385C61, "bl 0x377dc00: FFLGetAdditionalInfo" },
++	{ 0x0377DC64, 0x48005FC9, "bl 0x3783c2c: 0x0377DC00: the conversion" },
++	{ 0x0377DC68, 0x7C7F1B79, "or. r31, r3, r3: its result is FFL's" },
++	{ 0x03783C2C, 0x9421FFD8, "stwu r1, -0x28(r1): 0x03783C2C" },
++	{ 0x03783C8C, 0x281E0005, "cmplwi r30, 5" },
++	{ 0x03783C90, 0x418000C4, "blt 0x3783d54: sources 3 / 4" },
++	{ 0x03783D68, 0x4BFFFDA9, "bl 0x3783b10: the store data's" },
++	{ 0x03783D84, 0x4BFFD5C5, "bl 0x3781348: the create id all zero?" },
++	{ 0x03783D98, 0x4800AD3D, "bl 0x378ead4: FFLiVerifyCharInfo" },
++	{ 0x03783B44, 0x4800446D, "bl 0x3787fb0: 0x03783B10: the CRC and the conversion" },
++	{ 0x03783B50, 0x2C1E0003, "cmpwi r30, 3: (the manager only for source 3)" },
++	{ 0x03787C18, 0x911C0004, "stw r8, 4(r28): 0x03787BF0: +4 the faceline type" },
++	{ 0x03787C3C, 0x913C0014, "stw r9, 0x14(r28): +0x14 the hair type" },
++	{ 0x03787E04, 0x915C00B0, "stw r10, 0xb0(r28): +0xB0 the build" },
++	{ 0x03787E0C, 0x913C00AC, "stw r9, 0xac(r28): +0xAC the height" },
++	{ 0x0377DF10, 0x891D00AF, "lbz r8, 0xaf(r29): 0x0377DD7C: the height (clamped to 0x7F)" },
++	{ 0x0377DF18, 0x881D00B3, "lbz r0, 0xb3(r29): the build" },
++	{ 0x0377DF64, 0x997C004C, "stb r11, 0x4c(r28): +0x4C the faceline type" },
++	{ 0x0377DF78, 0x999C004D, "stb r12, 0x4d(r28): +0x4D the hair type" },
++};
++
++static bool s_mnWanted = true;                       // CEMU_SMASH4_MII_FALLBACK=1 (the default) / 0
++static bool s_mnOn = false;
++static uint32 s_mnUp = 0, s_mnDown = 0, s_mnRefused = 0, s_mnTeam = 0, s_mnHats = 0, s_mnFailed = 0, s_mnLines = 0;
++static int s_mnLastFfl = -1;                         // (the FFL state last logged)
++static uint32 MnCallGuest(uint32 fn, uint32 a, uint32 b, uint32 c, uint32 d, uint32 e) { return PPCCoreCallback(fn, a, b, c, d, e); }
++static uint32 (*s_mnCall)(uint32, uint32, uint32, uint32, uint32, uint32) = MnCallGuest;   // the tests replace it
++
++static void MnLog(const std::string& s)
++{
++	if (s_mnLines++ < 120)
++		Log("[rm] 0280: {}", s);
++}
++static bool MnFflUp() { return memory_readU32(RB_MN_FFL) != 0; }
++static bool MnTeamKind(uint32 kind) { return kind == 0x3E || kind == 0x3F || kind == 0x40; }   // 0x02E694E8
++
++struct MnInfo
++{
++	uint32 height = 0x40, build = 0x40, hair = 0, faceline = 0;   // 0x02E11B30's defaults
++};
++// the Mii table's entry for id checked and converted by FFL's own code (0x03783C2C, source 4), as an FFL PC's FFLGetAdditionalInfo does;
++// 0 with the values, else why not ("" when FFL's check refused it: code its result)
++static std::string MnConvert(PPCInterpreter_t* h, uint32 id, MnInfo& out, uint32& code)
++{
++	code = 0;
++	const uint32 t = memory_readU32(RB_MN_TABLE);
++	const uint32 impl = RbFp4Mapped(t, 4) ? memory_readU32(t) : 0;
++	if (!RbFp4Mapped(impl, 0x78))
++		return fmt::format("the Mii table [0x{:08x}] isn't there ({})", RB_MN_TABLE, RbFp4Ptr(t));
++	const uint32 n = memory_readU32(impl + 0x74), arr = memory_readU32(impl + 0x10);
++	if (id >= n)
++	{
++		code = 0x100;                                // (0x033F7F80: not valid, no FFL call)
++		return std::string();
++	}
++	if (!RbFp4Mapped(arr + id * 0x60, 0x60))
++		return fmt::format("the Mii table's entries {}", RbFp4Ptr(arr));
++	const uint32 sp = h->gpr[1];
++	bool room;
++	if (s_mnCall != MnCallGuest)
++		room = RbFp4Mapped(sp - RB_MN_FRAME - 0x100, RB_MN_FRAME + 0x100);   // (the tests: their own stack)
++	else
++	{
++		OSThread_t* th = coreinit::OSGetCurrentThread();
++		const uint32 lo = th ? th->stackEnd.GetMPTR() : 0, hi = th ? th->stackBase.GetMPTR() : 0;
++		room = th && sp <= hi && sp > lo && sp - lo > RB_MN_FRAME + 0x4000;
++	}
++	if (!room)
++		return fmt::format("no room on the guest stack (r1 0x{:08x})", sp);
++	const uint32 frame = (sp - RB_MN_FRAME) & ~0xFu, ci = frame + 0x20;
++	RbFp7Regs r;
++	RbFp7Save(h, r);
++	memory_writeU32(frame, sp);                       // the back chain
++	h->gpr[1] = frame;
++	code = s_mnCall(RB_MN_CONVERT, 0, ci, 4, arr, id);
++	RbFp7Restore(h, r);
++	if (code)
++		return std::string();
++	out.height = std::min<uint32>(memory_readU32(ci + RB_MN_CI_HEIGHT), 0x7F);   // (0x0377DEE4 - 0x0377DF2C)
++	out.build = std::min<uint32>(memory_readU32(ci + RB_MN_CI_BUILD), 0x7F);
++	out.hair = memory_readU32(ci + RB_MN_CI_HAIR) & 0xFF;
++	out.faceline = memory_readU32(ci + RB_MN_CI_FACELINE) & 0xFF;
++	return std::string();
++}
++static std::string MnInfoText(const MnInfo& m)
++{
++	return fmt::format("height {}, build {}, hair type {}, faceline type {}", m.height, m.build, m.hair, m.faceline);
++}
++static void MnFflState(bool up)
++{
++	if (s_mnLastFfl == (int)up)
++		return;
++	s_mnLastFfl = up;
++	MnLog(up ? "FFL up on this PC: the Mii Fighters' size and hat from FFL (the game's own)" : "FFL not started on this PC (no FFLResHigh.dat): "
++		"the Mii Fighters' size and hat from the Mii's own data through FFL's own check (as an FFL PC's); no FFL head (it needs FFL's "
++		"resource)");
++}
++static void MnSkip(PPCInterpreter_t* h, uint32 site)
++{
++	h->spr.LR = site + 4;                              // the displaced bl 0x033F7C78
++	h->instructionPointer = RB_MN_FFL_AVAIL;
++}
++
++// S 0x02E11BA0 (r26 the kind, r24 the entry, r27 the fighter; r28 / r30 / r29 / r31 the defaults)
++static void HLE_MnSize(PPCInterpreter_t* h)
++{
++	const bool up = MnFflUp();
++	if (!s_mnOn || up)
++	{
++		if (s_mnOn)
++		{
++			MnFflState(true);
++			s_mnUp++;
++		}
++		MnSkip(h, RB_MN_SIZE);
++		return;
++	}
++	MnFflState(false);
++	h->instructionPointer = RB_MN_SIZE_NEXT;
++	const uint32 kind = h->gpr[26], entry = h->gpr[24];
++	const uint32 id = RbFp4Mapped(entry + 0x38, 2) ? memory_readU16(entry + 0x38) : 0xFFFF;
++	MnInfo m;
++	uint32 code = 0;
++	const std::string why = MnConvert(h, id, m, code);
++	if (!why.empty())
++	{
++		s_mnFailed++;
++		MnLog(fmt::format("the fighter (kind {}, Mii id {}): {}: the default size (an FFL PC's may differ)", kind, id, why));
++		return;
++	}
++	if (code)
++	{
++		s_mnRefused++;
++		MnLog(fmt::format("the fighter (kind {}, Mii id {}): FFL's check refuses the Mii ({}): the default size 64 / 64, as an FFL PC's",
++			kind, id, code == 0x100 ? std::string("past the table's count") : fmt::format("0x03783C2C's {}", code)));
++		return;
++	}
++	if (MnTeamKind(kind))
++	{
++		s_mnTeam++;
++		MnLog(fmt::format("the fighter (kind 0x{:x}, the Fighting Mii Team's): the default size, as an FFL PC's (0x02E11BC4)", kind));
++		return;
++	}
++	s_mnDown++;
++	h->gpr[28] = m.height;
++	h->gpr[30] = m.build;
++	h->gpr[29] = m.hair;
++	h->gpr[31] = m.faceline;
++	MnLog(fmt::format("the fighter (kind {}, Mii id {}): its size from the Mii's own data through FFL's check: {} (an FFL PC's the same)",
++		kind, id, MnInfoText(m)));
++}
++
++// H 0x030C02C8 (r30 the request: +0 the Mii id, +8 the hat; r26 the default hair type 0)
++static void HLE_MnHat(PPCInterpreter_t* h)
++{
++	if (!s_mnOn || MnFflUp())
++	{
++		MnSkip(h, RB_MN_HAT);
++		return;
++	}
++	h->instructionPointer = RB_MN_HAT_NEXT;
++	const uint32 req = h->gpr[30];
++	if (!RbFp4Mapped(req, 0xC))
++		return;
++	const uint32 id = memory_readU32(req), hat = memory_readU32(req + 8);
++	MnInfo m;
++	uint32 code = 0;
++	const std::string why = MnConvert(h, id, m, code);
++	if (!why.empty() || code)
++	{
++		MnLog(fmt::format("the hat {} (Mii id {}): {}: the hair type 0 (as an FFL PC's for such a Mii)", hat, id, !why.empty() ? why :
++			std::string("FFL's check refuses the Mii")));
++		return;
++	}
++	s_mnHats++;
++	h->gpr[26] = m.hair;
++	MnLog(fmt::format("the hat {} (Mii id {}): model/miihat/.../c{:02d}/ (the Mii's own hair type, as an FFL PC loads)", hat, id, m.hair));
++}
++
++static void MnRegisterHLE()
++{
++	osLib_addFunction("smash4probe", "mnSize", HLE_MnSize);
++	osLib_addFunction("smash4probe", "mnHat", HLE_MnHat);
++}
++
++static void MnInstall()
++{
++	if (s_mnOn)
++	{
++		memory_writeU32(RB_MN_SIZE, RB_MN_SIZE_WORD);   // (a second install: the words put back first)
++		memory_writeU32(RB_MN_HAT, RB_MN_HAT_WORD);
++	}
++	s_mnOn = false;
++	s_mnUp = s_mnDown = s_mnRefused = s_mnTeam = s_mnHats = s_mnFailed = s_mnLines = 0;
++	s_mnLastFfl = -1;
++	const char* v = Setting("CEMU_SMASH4_MII_FALLBACK");
++	s_mnWanted = !(v && (IEq(v, "0") || IEq(v, "off") || IEq(v, "no") || IEq(v, "game")));
++	if (!s_mnWanted)
++	{
++		MnLog(fmt::format("CEMU_SMASH4_MII_FALLBACK={}: nothing placed (the base game: without FFL a Mii Fighter has the default size, an FFL "
++			"PC's its Mii's)", v));
++		return;
++	}
++	std::string bad;
++	if (!RbNgWordsOk(s_mnWords, std::size(s_mnWords), bad))
++	{
++		MnLog(fmt::format("NOT placed ({}): without FFL a Mii Fighter has the default size (an FFL PC's its Mii's)", bad));
++		return;
++	}
++	if (!HookExact(RB_MN_SIZE, RB_MN_SIZE_WORD, "mnSize", "0x02E11B30's FFL check (0280 S)"))
++	{
++		MnLog("NOT placed (the hook at 0x02e11ba0)");
++		return;
++	}
++	if (!HookExact(RB_MN_HAT, RB_MN_HAT_WORD, "mnHat", "0x030C0280's FFL check (0280 H)"))
++	{
++		memory_writeU32(RB_MN_SIZE, RB_MN_SIZE_WORD);   // all or none
++		MnLog("NOT placed (the hook at 0x030c02c8)");
++		return;
++	}
++	s_mnOn = true;
++	MnLog(fmt::format("on (2 hooks: S 0x02E11BA0, H 0x030C02C8; {} words as read): on a PC without FFL a Mii Fighter's size (height / build) "
++		"and hat model come from its Mii's own data through FFL's own check (0x03783C2C), as on a PC with FFL; with FFL the game's own",
++		std::size(s_mnWords)));
++}
++
++static void MnSummary(std::ofstream& f)
++{
++	f << fmt::format("0280 (Mii Fighters without FFL): {} (CEMU_SMASH4_MII_FALLBACK={}); FFL {}; sizes: FFL's own {}, from the Mii's data {}, "
++		"refused by FFL's check {}, the Fighting Mii Team's {}, not read {}; hats with the Mii's hair {}\n", s_mnOn ? "on" : "OFF",
++		s_mnWanted ? 1 : 0, s_mnLastFfl < 0 ? "not asked yet" : s_mnLastFfl ? "up" : "not started", s_mnUp, s_mnDown, s_mnRefused, s_mnTeam,
++		s_mnFailed, s_mnHats);
++}
+diff --git a/src/Cafe/Smash4/Smash4Probe.cpp b/src/Cafe/Smash4/Smash4Probe.cpp
+index 8b0681a..171c527 100644
+--- a/src/Cafe/Smash4/Smash4Probe.cpp
++++ b/src/Cafe/Smash4/Smash4Probe.cpp
+@@ -220,6 +220,7 @@ namespace Smash4Probe
+ 	static bool BoBeforeBattle();                     // 0260: a scene between the select's confirm and the battle (Smash4BootOnline.inl)
+ 	static void MsSummary(std::ofstream& f);
+ 	static void BoSummary(std::ofstream& f);      // 0250 (Smash4BootOnline.inl)
++	static void MnSummary(std::ofstream& f);      // 0280 (Smash4MiiNoFfl.inl)
+ 	static bool HrDirty(std::string& why, bool strict = false);   // 0244: hot reload changed the mod files this run (Smash4HotReload.inl, below)
+ 	static void HrStop();
+ 	static void HrSceneStep(PPCInterpreter_t* hCPU);   // 0254: hot reload's pause for netplay (the main loop's scene step)
+@@ -39613,6 +39614,7 @@ namespace Smash4Probe
+ #include "Cafe/Smash4/Smash4LobbyDelay.inl"        // patch 0227: the friend lobby's input delay setting
+ #include "Cafe/Smash4/Smash4PeerGone.inl"          // patch 0232: a player who leaves never hangs the other PC
+ #include "Cafe/Smash4/Smash4MiiFighters.inl"       // patch 0235: Mii Fighters in the room's battles
++#include "Cafe/Smash4/Smash4MiiNoFfl.inl"          // patch 0280: Mii Fighters on a PC without FFL's resources (their size, their hat)
+ #include "Cafe/Smash4/Smash4RoomCheck.inl"         // patch 0236: the room's check before any match; a match rollback can't run on ended on both
+ #include "Cafe/Smash4/Smash4RoomN.inl"             // patch 0237: the With Friends room for 3 - 4 players
+ #include "Cafe/Smash4/Smash4RoomLoad.inl"          // patch 0258: a room match of 3 - 4's load: the start's room sync through its hold
+@@ -41517,6 +41519,7 @@ namespace Smash4Probe
+ 		AfaRegisterHLE();                                         // 0221: its data made on the files the game loads
+ 		HrRegisterHLE();                                          // 0244: hot reload's safe points
+ 		BoRegisterHLE();                                          // 0250: the boot to the Online menu after an update's restart
++		MnRegisterHLE();                                          // 0280: Mii Fighters without FFL
+ 		WpRegisterHLE();                                          // 0225: the waiting stage's plates
+ 		RmqRegisterHLE();                                         // 0187: the room's Quit, the waiting stage's probe
+ 		RmmRegisterHLE();                                         // 0189: the room's match on the rollback session
+@@ -41995,6 +41998,7 @@ namespace Smash4Probe
+ 			AfaInstall();                             // 0221: its data made on the files the game loads (after 0214's)
+ 			HrInstall();                              // 0244: hot reload of mod files (local play only)
+ 			BoInstall();                              // 0250: the boot to the Online menu after an update's restart
++			MnInstall();                              // 0280: Mii Fighters without FFL (their size as an FFL PC's)
+ 			return;
+ 		}
+ 		s_log.open(ActiveSettings::GetUserDataPath("smash4_probe.log"), std::ios::out | std::ios::trunc);
+@@ -42057,6 +42061,7 @@ namespace Smash4Probe
+ 			AfaInstall();                             // 0221: its data made on the files the game loads (after 0214's)
+ 			HrInstall();                              // 0244: hot reload of mod files (local play only)
+ 			BoInstall();                              // 0250: the boot to the Online menu after an update's restart
++			MnInstall();                              // 0280: Mii Fighters without FFL (their size as an FFL PC's)
+ 			return;
+ 		}
+ 		s_active = true;
+@@ -42076,6 +42081,7 @@ namespace Smash4Probe
+ 		AfaInstall();                             // 0221: its data made on the files the game loads (after 0214's)
+ 		HrInstall();                              // 0244: hot reload of mod files (local play only)
+ 		BoInstall();                              // 0250: the boot to the Online menu after an update's restart
++		MnInstall();                              // 0280: Mii Fighters without FFL (their size as an FFL PC's)
+ 	}
+ }
+ 
+diff --git a/src/Cafe/Smash4/Smash4RoomMatch.inl b/src/Cafe/Smash4/Smash4RoomMatch.inl
+index a926169..0a86c7b 100644
+--- a/src/Cafe/Smash4/Smash4RoomMatch.inl
++++ b/src/Cafe/Smash4/Smash4RoomMatch.inl
+@@ -1837,6 +1837,7 @@ static void RmmSummary(std::ofstream& f)
+ 	RvSummary(f);                                  // 0236
+ 	MsSummary(f);                                  // 0242
+ 	BoSummary(f);                                  // 0250
++	MnSummary(f);                                  // 0280
+ }
+ 
+ static void RmmOff()

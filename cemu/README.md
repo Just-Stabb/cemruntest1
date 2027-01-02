@@ -4,7 +4,7 @@ Rollback netplay for Smash 4 runs in Cemu (docs/rollback-netplay.md). The Cemu c
 as patches against one pinned Cemu commit; you build Cemu yourself.
 
 - Base: `cemu-project/Cemu` commit `29f2f1fae4631e2317977debd9eacd55cc28dd7d` (2026-10-22).
-- Patches, applied in order: every `patches/0*.patch` at the top level, 0101 - 0268, 0270 - 0272, 0274 - 0276, 0278 and 0279 (phase 3's fold, "The folded stack
+- Patches, applied in order: every `patches/0*.patch` at the top level, 0101 - 0268, 0270 - 0272, 0274 - 0276 and 0278 - 0280 (phase 3's fold, "The folded stack
   (0101 - 0119)" below, and GekkoNet, "GekkoNet (0120 - 0121)" below, with run 66's fix 0122, run 67's 0123 and run 68's 0124; stage 2's
   two Cemus, "Two Cemus (0125 - 0127)" below, with run 70's fix 0128, run 71's diagnostics 0129, run 72's replay fix 0130 and run 72's
   N4 crash fix 0131, with run 73's fix for its choppy picture, 0132, and run 74's fix for 0132's crash, 0133, and run 75's fix for its choppy tags and effects and its GPU crash, 0134, and run 76's fix for the fighters a frame behind after the 4-frame batches, 0135, and run 77's fix for its rollback rate (both fighters choppy on both sides), 0136, and run 78's input delay from the link (DK still choppy), 0137, and run 79's fixes to it with the N4K A/B (run 72's draw path), 0138, and run 82's lower delay (Orca's rule), the press-to-use probe and a cheaper heap check per rollback, 0139, and run 83's N7A crash fix (a model's per-bone buffers) with the head / face lag probe, 0140, and run 84's head lag measurement with a wait for the faces' palettes after a batch, 0141, and run 85's N9A crash fix (a model's member in the rendering area) with the rendering heap's frees quarantined and the faces measured on the GPU, 0142, and run 87's less delay (the local input taken at the game's read, the other side's late records caught off a side channel, the display path measured), 0143, and run 86's crash family's fix (run 72's draw path by default for host / join, NU's command manager's update nodes retired once, the faces' measurement at the DMA'd block), 0144, and run 88's countdown without lockstep (the start held until a stable round trip and agreed, the auto delay decided there), 0145, and run 89's N13C crash fix (the effect manager's end marker kept off the pending display lists, the GPU's indirect buffers checked, the GPU waits bounded), 0146, and the friend kit for run 91 (two PCs over a VPN: each side's own controller, the results screen confirming only the local player, the hello's exe and mod files check, run 90's bad GPU call cut at its list's end), 0147; 0148 - 0227 each in its own section below; and two optimizations ported from Cemu-Poyo (`AlephZeroChill/Cemu-Poyo`, MPL 2.0, credited in `THIRD_PARTY_NOTICES.txt`): more of a re-run pass's draw side skipped, 0228, and the main loop's loop-top order, 0229; and R229 run 3's fix for Sudden Death's lost effects (0182's net at a session's start skipped when the battle carries on), 0230; and the stutter at a match's start and end with the slow-pass diagnostic, 0231; and a player who leaves never hanging the other PC, 0232; and the game paced at an even 60 a second on any refresh rate, 0233; and Cemu-Poyo's AX hold stall breaker, 0234; and Mii Fighters the same on both PCs in a room's rollback battle, 0235; and Smash 4 forced onto the single-core recompiler, the two PCs' setups compared in the room before any match and a match whose rollback can't run on one PC ended on both, 0236; and the With Friends room for 3 - 4 players, 0237; and the texture table of 4095 (0196's profile picture and 0199's friend heart on a tex_slots exe), 0238; and only this PC's own controller in netplay (every other controller the user set in Cemu set aside for the session, the stand-ins always virtual and never saved), 0239; and Sudden Death in a With Friends room match played on its own netplay session (it was played on each PC alone), 0240; and the modpack and exe update / sharing system (the sync's core and its `smash4_modsync` tool, 0241; the room host's update offered when the room check finds the files differ, applied at a restart, 0242; `docs/modpack-sync.md`); and hot reload of mod files for local testing (its Cemu-free core, 0243; the
@@ -111,6 +111,7 @@ as patches against one pinned Cemu commit; you build Cemu yourself.
 | `patches/0276-smash4-vlines-lazy.patch` | (Smash Run netplay: less work per saved frame, live and re-run) Every save point's gameplay checksum (GFrame, which GekkoNet compares) also made the frame's V lines, the values of up to 64 objects formatted as text, for a desync's report. In a Smash Run field run (40 - 60 enemies, items, weapons) that text was most of the G line's cost: the user's logs 0.115 - 0.136 ms a G line against 0.032 ms in a 2-player match; the same formatting of 64 objects measured 0.125 - 0.135 ms here. Each save (the live one and every re-run frame's) now keeps the objects' values (`GVLines`: the world line, the objects' GObj copies, the fm / e lines) and formats them only when a line is written: a desync's report (V / VF), a reference mismatch, the sync check's W lines, the descriptor, the V lines every `CEMU_SMASH4_GAMEPLAY_VALUES` frames. The same lines in the same order; the checksum and everything compared unchanged (no hook, no game word, the hello and the wire unchanged). `[det] gameplay checksum: ... 0276: V lines formatted for N`. rollback_store_test TestGVLines0276 |
 | `patches/0278-smash4-save-same-pf-split.patch` | (Smash Run room run 0102c, the user: "We were holding 32-50fps"; a steady 60 on the field) Two parts. **The save:** the guest's field saves were 1.92 ms (1,419 pages: the write watch 0.87, the copies 0.72 - 0.85 at 0.0006 ms a page against 0.0002 in a match: past the last-level cache, bound by memory bandwidth), and 32 % of the written pages held the mirror's bytes. A written page equal to the mirror (the last save's bytes) is taken out of the save before its copies and its delta entry (no change to keep: a restore, RbWordAt, 0024 and the byte check find the same bytes without it; the mirror stays the last save's bytes); the check on the copy pool, the list's order kept. The pre-images (read back only by a restore) are written with non-temporal stores (SSE2, 16-byte aligned, fenced per job; else memcpy): the same bytes. `CEMU_SMASH4_RB_SAVE_SAME=skip` (default) / `copy`, `CEMU_SMASH4_RB_PRE_STREAM=on` (default) / `off`. The 0202 line adds `0278: the live saves' pages equal to the mirror taken out N of M a save (P %...), the check X ms avg`. **The pass profile (0270) split:** five more sites (each word checked; a tail `b` / `bctr` leaves LR): 0x04BFC518 / 0x04BFC63C (Cementoss's cave's tail branches into the game's ground manager update 0x02D48510 and pair pass 0x02C117F4: the field's "phase at 0x02ff4f04: 0x04cd80c4" 1.2 ms and "0x02ff5108: 0x04cd814c" 0.6 ms were those, not the pickel / Cementoss hooks, ~700 / ~790 instructions with no block), the stage update's two stage calls 0x03164E3C / 0x03164E5C (vtable +0x2C / +0x4C) and 0x02FBE65C, the tail `bctr` of 0x02FBE64C (the 2D half's virtual call 2's target, 3.9 ms on the field: a thunk to [[[r3 + 0x8C] + 0x37C] + 0x34], its target logged beside the virtual calls'). rollback_store_test TestSaveSame0278, TestPassProfile0270 |
 | `patches/0279-smash4-sparse-saves.patch` | (Smash Run room run 0102c: the field at 43 fps, the guest's live save 1.96 ms a frame at 1,419 pages: the write watch 0.87 and the copies ~0.8, both by the page; 15 rollbacks in 18,351 frames) **Sparse live saves** in a netplay session: a live save no correction is likely to go back to is skipped, its pages left with the write watch (the union since the last made save) and put into that save's delta at the next made one, the save points between marked merged (0063's re-run merge, now for live saves too). At most two in four (save points k % 4 == 2, 3; k % 4 == 0, 1 always made, so a save point of each half of NU's command buffer, 0123, lies within 3 frames of any frame). Made anyway: the first saves of a session and before RB_FROM + 4; 3 save points from one a restore can't cross (taken with a render thread busy, or a heap / file / loading / sound-stream change in the frame before: 0122, 0032 / 0033, 0054); and with `auto` when the frame before ran on a prediction or a batch came in the last 8 frames. A correction whose save point was skipped goes back to the nearest made one with the half in use (`RbSparsePick`, 1 - 4 frames further; the frames before GekkoNet's re-run with the records they ran with, their tokens kept, as 0123's added frame); the skipped save a restore starts from is made first, at the top of RbBegin (`RbSparseFlush`: no guest code ran on the logic thread since). The ring holds 2 more frames, and while it is on 0144's teardown reach and 0063's re-run merge reach grow by them (`RB_SPARSE_EXTRA`). `CEMU_SMASH4_RB_SAVE_EVERY=auto` (default) / `2` (the pattern always) / `1` (every save made: 0278's); unset, it is on in a Smash Run run's sessions only (0274's cap set: the field and the final), given, in every netplay session. Lines: `[rb] 0279: the live saves in a netplay session: ...` at the start; every 600 frames and at the session's end `0279: live saves N: made M (P pages avg), skipped S (...); made for: ...; skipped saves made at a restore ...; restores near a skipped save point ...: moved back ... (1 / 2 / 3 / 4 / 5+ frames), none with the half in use ..., none made ...`. rollback_store_test TestSparse0279 |
+| `patches/0280-smash4-mii-no-ffl.patch` | (The user: "Mii heads being placed on the ground on netplay for those who don't have Mii Maker files / Miis set up on their Cemu") **Mii Fighters on a PC without FFL's resources** (FFLResHigh.dat, a system title players never have to dump or send). Without it FFL never starts ([0x1044D348] 0), so no FFL head is made for any Mii (the player's, the Fighting Mii Team's, the preset Miis: all FFL data), and 0x02E11B30 gives every Mii Fighter the default size (height / build 64 / 64) where an FFL PC uses the Mii's own: **the same battle's fighter differs between the two PCs** (0235's "differs only in the head" was wrong). Two hooks (S 0x02E11BA0, H 0x030C02C8, both `bl 0x033F7C78`, all or none; 61 words checked, the same in v288 and the Dark Sigma Gyro exe, none at an import relocation): with FFL down the Mii's table entry (0235's synced bytes) goes through FFL's own store-data check and conversion 0x03783C2C (source 4: needs no manager or resource; a guest call on the guest stack) and the fighter gets the height / build / hair / faceline an FFL PC's FFLGetAdditionalInfo gives (the defaults when FFL's check refuses the Mii or for the Fighting Mii Team's kinds, as there); the hat's model `model/miihat/%s/body/c%02d/` with the Mii's own hair type, as an FFL PC loads. With FFL up: the game's own. No FFL head is drawn without FFL (the object on the ground not identified: see the section). `CEMU_SMASH4_MII_FALLBACK=1` (default) / `0`. Lines `[rm] 0280: ...`; the summary's `0280 (Mii Fighters without FFL): ...`. rollback_store_test TestMiiNoFfl0280; cemu/tests/mii_no_ffl_exe_test.py (the exe's own code in unicorn) |
 
 Phase 2's patches (0001 - 0070) are in `patches/phase2-history/` as text: the workflow doesn't apply them; 0101 - 0106 are the same
 tree. Each one's section below stays as its history:
@@ -12080,6 +12081,14 @@ judged from R229's restore timings first. (Judged in 0234's section: R229 run 3'
 - Not yet confirmed in game: the pause's timing in a real room's menus, a node the game holds when the room opens, the game reading
   the modpack's bytes after a put-back, a reload after the resume in the same run.
 
+### Build record: 0279 Actions build, in the build repository (sparse live saves in Smash Run netplay sessions)
+
+- The build repository's run 53279638032 (workflow_dispatch, to_release; the push run cancelled) succeeded and published
+  prerelease `cemu-build-0279-53279638032`; sent as `cemu-smash4-0279.zip` 37,280,555 bytes (sha1 0852ca54...) and
+  `cemu-smash4-friend-kit-0279.zip` 35,776,894 bytes (sha1 d85c653d...); both test clean, `build-number.txt` 0279,
+  patches-applied.txt ends with 0276, 0278 and 0279; 0279's strings (`RB_SAVE_EVERY`) read in Cemu.exe.
+- Not yet confirmed in game: the skipped-save share and the save ms on the Smash Run field, the moved-back restores' hitches.
+
 ### Build record: 0276-0278 Actions build, in the build repository (V lines formatted lazily; equal pages skipped, pre-images streamed, five more pass-profile sites)
 
 - The build repository's run 53248197203 (workflow_dispatch, to_release; the push run cancelled) succeeded and published
@@ -13239,7 +13248,7 @@ Confirmed and inferred:
   fighters' reads of +0x1C8 - +0x1CE.
 - Inferred: the waiting stage's PLAYERINFO entry for this PC's own player has the same +0x168 - +0x29F as the battle's build (both
   from the same SEL and table; if the game builds it again between M1 and P1, P1 writes again and logs it); M1 is before anything in the
-  battle reads the Mii (0197 relies on the same point); how the Mii's head is drawn is FFL's (the picture only, no game state); a PC with FFL working (the Mii system files) against one without differs only in the head drawn (logged as a WARNING).
+  battle reads the Mii (0197 relies on the same point); how the Mii's head is drawn is FFL's (the picture only, no game state); a PC with FFL working (the Mii system files) against one without differs only in the head drawn (logged as a WARNING). **Corrected by 0280:** not only the head: without FFL 0x02E11B30 gives a Mii Fighter the default height / build (64 / 64), an FFL PC the Mii's own, so the fighters' size differed between such PCs; 0280 gives the PC without FFL the same values through FFL's own conversion.
 - Not covered: the Smash-mode online select path (F2's match copy, `CEMU_SMASH4_NET_FRIENDS_PROBE` off: the F3 / F4 test bats). The
   room (With Friends, F6) is normal play.
 
@@ -15027,6 +15036,86 @@ both by the page. Only 15 rollbacks came in 18,351 frames: nearly every save is 
   a 12 ms one): with =2 and auto the same checksums on both sides and every frame's final taken G the same as the =1 run's, no
   desync, refused token or declined correction; saves skipped (one run, =2: 78 of 221 a side), corrections moved back (16 / 19), skipped saves
   made at restores (34 / 12). The settings (unset: on only with 0274's cap set). TestDefaults0144 (0144's reach with the 2 frames, and exactly 0144's with =1).
+
+### 0280: Mii Fighters on a PC without FFL's resources (the size as an FFL PC's, the hat with the Mii's hair)
+
+The user: "Can you fix Mii heads being placed on the ground on netplay for those who don't have Mii Maker files/Miis set up on their
+Cemu?" Read in cross_f (the Dark Sigma Gyro exe's base, Cemu hash 0xecac9404) and the vanilla v288: every word 0280 reads the same in
+both (tools/rollback/check_gameplay_sites.py has them), none at an import relocation (three carry the data section's ADDR16
+relocations, the values as loaded).
+
+- **FFL without its resource.** The boot's FFL start 0x033F79EC: FFLGetResourcePath 0x0378DC80 (0x033F7AC0), the game's open
+  0x032D15F4 of FFLResHigh.dat / FFLResMiddle.dat (system title 0005001B10056000, not in a Cemu mlc unless dumped); without the file
+  FFLInitRes with no resource (0x033F7B90 -> 0x037863E0 -> 0x037862E4) makes the manager, its init 0x03785CAC fails (0x12: the file
+  not found) and FFL exits (0x037863BC -> 0x03786258: [0x1044D348] = 0 at 0x037862C4). Every FFL call then returns 4 (0x0377DC24 -
+  0x0377DC40); the game's FFLIsAvailable 0x033F7C78 (-> 0x03785C98) says no.
+- **The heads.** A Mii Fighter's head request 0x02E4DE10 returns before the head's make 0x030C03A4 without FFL (0x02E4DE78 -> beq
+  0x02E4DFDC): the slot's head (+0x44) stays 0, the fighter's +0x753C (0x02E13268) 0, and the head attach 0x02E1484C (-> 0x02007240
+  -> 0x032FF6C0 -> 0x03424FF4, the model object's +0x6E8, placed at the body's "HeadN" by 0x034236F0) is skipped. The Fighting Mii
+  Team's heads (0x02825CA8, from 0x02FF6D7C) are FFL's too: none made without FFL (0x02825D74; 0x033052F4 returns 0 at 0x03305324),
+  and their Miis come from FFL's middle database (random Miis, 0x033F7FD0 at 0x0282604C, source 2 at 0x02826258) or the Mii table;
+  the preset Miis a Mii Fighter can be made from are FFL's default / middle-database Miis as well. **No head path in the exe draws
+  without FFL's resource**, so routing netplay's Mii Fighters through the Fighting Mii Team's path wouldn't help; the team's path
+  differs from the player's only in calling 0x030C03A4 anyway (0x02E4DF90, with no store data: provider 0x02825A10), which without
+  FFL makes nothing either. FFL's resource is Nintendo's (a system title): 0280 neither ships, builds nor sends it.
+- **The size: a gameplay difference.** The fighter's init 0x02E12B3C calls 0x02E11B30, which for a Mii (0x02E694AC(kind, 1)) asks
+  FFL for the Mii's FFLAdditionalInfo (0x033F7F6C the check, 0x033F7F28 the info: 0x0377DC00, source 4 = store data, the Mii table
+  [0x102F7350]'s entry for the fighter's Mii id, entry +0x38): height `+0x48 >> 11 & 0x7F` and build `+0x48 >> 4 & 0x7F` -> the entry
+  +0x628 / +0x624 and 0x02E692FC's scale (fighter +0x7674 - +0x767C, into the fighter's module at 0x02E137E0; read by the Mii
+  specializers 0x02F27BF4 - 0x02F2EA40 and 0x023E56C8), the hair type +0x4D -> +0x62C (the hat type, 0x02943350), the faceline type
+  +0x4C -> +0x62E. The Fighting Mii Team's kinds (0x3E - 0x40, 0x02E694E8) and a Mii FFL refuses keep the defaults (64 / 64 / 0 / 0);
+  without FFL every Mii Fighter does. So a PC with FFL and one without built the same Mii Fighter at two sizes (0235's "differs only
+  in the head drawn" was wrong): a desync whenever the Mii's height / build isn't 64 / 64.
+- **FFL's conversion needs no manager.** FFLGetAdditionalInfo 0x0377DC00 = the manager test, then 0x03783C2C(mgr + 0x1958, tmp, source,
+  buffer, index) and 0x0377DD7C (the info from the FFLiCharInfo). For source 4, 0x03783C2C -> 0x03783B10 -> 0x03787FB0: the CRC
+  0x0379048C (0x037903FC over the 0x60 bytes = 0), the swap 0x037881D4 (table 0x10215A94: the store data is little endian), the
+  FFLiCharInfo 0x03787BF0 (+0xAC height = byte 0x2E, +0xB0 build = byte 0x2F, +4 the faceline type, +0x14 the hair type); then
+  0x03781348 (a create id not all zero) and 0x0378EAD4 -> 0x0378DFBC (FFLiVerifyCharInfo: 42 part ranges, height / build <= 0x80, the
+  names, the birthday, the platform 1 - 7, the create id). The manager is used only for source 3 (0x03783B50); 0x0377DD7C clamps
+  height / build to 0x7F (0x0377DEE0 - 0x0377DF2C) and reads the manager only for the names (0x0377DDAC: 0x0378CA60).
+- **The fix (no exe change).** Two hooks, all or none, words checked first (s_mnWords, 61):
+  - **S** 0x02E11BA0 `bl 0x033F7C78` (0x02E11B30's FFL check). FFL up: the bl as it was (LR past it, on at 0x033F7C78: the game's
+    own). FFL not started: the entry's Mii id checked against the table's count (as 0x033F7F80), then FFL's own 0x03783C2C(0, ci, 4,
+    the entries, id) as a guest call (PPCCoreCallback) with the FFLiCharInfo on the guest stack below the hook's frame (the registers
+    kept and put back); valid and not the team's kinds: r28 / r30 / r29 / r31 = min(+0xAC, 0x7F) / min(+0xB0, 0x7F) / +0x14 / +4, on at
+    0x02E11C00 (the stores and the scale as the game makes them); otherwise the defaults. Both PCs' table entries hold the owner's Mii
+    (0235's 'F'), so both get the same size. The call is pure (FFL's code, it writes only below the stack pointer) and the same on both
+    PCs: deterministic, nothing kept between frames.
+  - **H** 0x030C02C8 `bl 0x033F7C78` (the hat's model 0x030C0280: `model/miihat/%s/body/c%02d/` at 0x10158C24, c = the hair type).
+    FFL not started: the same conversion, r26 the hair type, on at 0x030C0308: the hat model with the Mii's own hair (what an FFL PC
+    loads; a file that isn't there is the game's own c00 fallback, 0x030C0340 - 0x030C0350). Presentation only.
+- **What a player sees.** On a PC with FFL: nothing changes. On a PC without it: the Mii Fighters have their Mii's height and build
+  (as on the FFL PC: the same fighter, so no desync from it), and the hat / headgear model carries the Mii's own hairstyle instead of
+  style 0; still no FFL face (it needs FFL's resource). Not changed: the skin colour (0x02E12CC8, FFL's colour table 0x033F7504) and
+  the icons (0x033006EC) keep the defaults without FFL.
+- **The thing on the ground: not settled statically.** No FFL head is made without FFL, so it isn't FFL's head; the hat model is
+  loaded either way (0x030C0280) and placed by its own model object, whose placement wasn't traced to the end (the model object class
+  0x03423xxx: its parent +0x73C / +0x740 at 0x03424414, the head's "HeadN" 0x03419E88 only for +0x6E8). If what lies on the ground is
+  the hat / hair model, 0280 makes it the Mii's own hairstyle (compare a Mii whose hair isn't style 0 with `CEMU_SMASH4_MII_FALLBACK=0`
+  and without): that, and whether it still lies on the ground, settles it; the `[rm] 0280: the hat N (Mii id I): model/miihat/.../cHH/`
+  line says which model was asked for. Neither hides anything (no object is known to be the one).
+- **Lines.** `[rm] 0280: on (2 hooks: S 0x02E11BA0, H 0x030C02C8; 61 words as read): ...` at the install (or `NOT placed (...)`, or
+  `CEMU_SMASH4_MII_FALLBACK=0: nothing placed ...`); `FFL up on this PC: ...` / `FFL not started on this PC (no FFLResHigh.dat): ...`
+  once each time it changes; per Mii Fighter `the fighter (kind K, Mii id I): its size from the Mii's own data through FFL's check:
+  height H, build B, hair type T, faceline type F (an FFL PC's the same)`, or `FFL's check refuses the Mii (...): the default size 64 /
+  64, as an FFL PC's`, or `the Fighting Mii Team's: the default size`; per hat `the hat N (Mii id I): model/miihat/.../cHH/ ...` (120
+  lines at most). The probe's summary: `0280 (Mii Fighters without FFL): on (CEMU_SMASH4_MII_FALLBACK=1); FFL up / not started; sizes:
+  FFL's own N, from the Mii's data N, refused by FFL's check N, the Fighting Mii Team's N, not read N; hats with the Mii's hair N`.
+- **Settings.** `CEMU_SMASH4_MII_FALLBACK=1` (default) / `0` (also `off`, `no`, `game`: nothing placed; the base game's default size
+  without FFL). Placed wherever the probe's hooks are (offline too: a PC without FFL then plays Mii Fighters at their real size, as the
+  console does).
+- **Tests.** rollback_store_test TestMiiNoFfl0280: the install (a word not as read: nothing; the switch off: nothing; as read: the two
+  hooks); S on FFL down for 9 fighters (valid Miis, heights 0x7F / 0 / 0x80 clamped, 0x81 and a bad Mii refused, an id past the count
+  with no FFL call, the team's kinds) equal to an FFL PC's path, the FFLiCharInfo on the guest stack below the hook's frame with its
+  back chain, the registers put back; three of them differ from the base game's default without the fix; FFL up: the bl as it was, no
+  call; H: the hair type, refused: 0, FFL up: the bl; the switch off. `python3 -I cemu/tests/mii_no_ffl_exe_test.py CROSS_F.rpx 2000`
+  (unicorn on the exe; made-up
+  Miis from FFL's own charinfo -> store data 0x037880B8, never a real one): 0x03783C2C with no manager == FFLGetAdditionalInfo with
+  one for 2,000 Miis (855 accepted, the rest refused: their CRC, a part, a height / build past 0x80), the manager never read; the
+  game's 0x02E11B30 run whole, FFL down with S == FFL up for 64 Mii Fighters (the entry +0x624 - +0x62E and the scale), without S 25
+  of them differ; the team's kind the defaults everywhere; 0x030C0280 with H == FFL up (r26) for 64.
+- Unconfirmed in game: the look on a PC without FFL (the hat with the Mii's hair), what lies on the ground, and a two-PC match with a
+  Mii Fighter whose height / build isn't 64 / 64 (FFL on one PC only: now the same checksums; before, a desync).
 
 ## Updating the base
 
