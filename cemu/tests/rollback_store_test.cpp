@@ -4663,6 +4663,11 @@ static void NetSetup(uint64 frames)
 	s_rbSaveReachOn = true;
 	s_rbMergeBase = -1;
 	s_rbMergedRefused = 0;
+#ifdef SMASH4_SPARSE_0279
+	s_rbSparsePending = false;                        // 0279: as the session's set-up
+	s_rbSparseForceTo = s_rbSparseBatchAt = 0;
+	s_rbSp = RbSparseStats();
+#endif
 	s_rbFrom = 0;
 	s_rbAttrib = false;
 	s_matchOver = false;
@@ -5562,6 +5567,11 @@ static std::string GameSideText()
 	}
 	for (auto& [f, h] : g_ran)
 		t += fmt::format("L {} {:08x} {:08x}\n", f, h.first, h.second);
+#ifdef SMASH4_SPARSE_0279
+	t += fmt::format("K spLive {}\nK spSkipped {}\nK spFlushes {}\nK spPicks {}\nK spMoved {}\nK spMoved3 {}\nK spOtherHalf {}\nK spNone {}\n"
+		"K mergedRefused {}\n", s_rbSp.live, s_rbSp.skipped, s_rbSp.flushes, s_rbSp.picks, s_rbSp.moved, s_rbSp.movedFrames[2] + s_rbSp.movedFrames[3] +
+		s_rbSp.movedFrames[4], s_rbSp.otherHalf, s_rbSp.none, s_rbMergedRefused);   // 0279
+#endif
 	const auto& st = s_net.GetStats();
 	t += fmt::format("K loads {}\nK batches {}\nK desyncs {}\nK tokenBad {}\nK declinedNeeded {}\nK predicted {}\nK portReads {}\nK localTape {}\n"
 		"K localLive {}\nK tapeMissing {}\nK unknownReads {}\nK fails {}\nK over {}\nK f0 {}\nK started {}\nK declined {}\n", st.loads, s_netSt.batches,
@@ -10354,11 +10364,25 @@ static void TestDefaults0144()
 	s_rbMode = RB_NET;
 	s_rbDepth = 2;
 	s_netReach = 6;
-	CHECK(RbTdReach() == 10);                         // GekkoNet's window 6 + 0123's 2 + 2
+#ifdef SMASH4_SPARSE_0279
+	const uint64 spx = RbSparseExtra();               // 0279: + RB_SPARSE_EXTRA with sparse live saves (CEMU_SMASH4_RB_SAVE_EVERY != 1)
+#else
+	const uint64 spx = 0;
+#endif
+	CHECK(RbTdReach() == 10 + spx);                   // GekkoNet's window 6 + 0123's 2 + 2
 	s_netReach = 8;
-	CHECK(RbTdReach() == 12);
+	CHECK(RbTdReach() == 12 + spx);
 	s_netReach = 1;
-	CHECK(RbTdReach() == 6);                          // never below max(depth, delay) + 2
+	CHECK(RbTdReach() == std::max<uint64>(4, 1 + 2 + spx) + 2);   // never below max(depth, delay) + 2
+#ifdef SMASH4_SPARSE_0279
+	{
+		const int sp0 = s_rbSparseMode;              // 0279: with every save made, 0144's reach exactly
+		s_rbSparseMode = RB_SPARSE_EVERY;
+		s_netReach = 6;
+		CHECK(RbTdReach() == 10);
+		s_rbSparseMode = sp0;
+	}
+#endif
 	s_netReach = 6;
 	printf("0144: %s\n", Rb144ReachText().c_str());
 	s_rbDepth = depth0;
@@ -44876,6 +44900,254 @@ static void TestGVLines0276()
 }
 #endif
 
+#ifdef SMASH4_SPARSE_0279
+// 0279: sparse live saves (CEMU_SMASH4_RB_SAVE_EVERY). (a) The store: a netplay session's live saves with two in four skipped, the
+// restores of corrections asked at random save points (GekkoNet's p0, 1 - 6 frames back) through the probe's own flush and pick, and
+// the re-runs: every restore's bytes (the snapshot's spans) are the state of the save point it went to, every re-run save point's and
+// every live one's are the run without skipping's, in the same order; the picks keep an even number of re-run passes (0123's rule where
+// the half can't be read), none refused; a heap / loading change makes the save points after it (0279's forced saves) and no pick crosses
+// it. (b) Two processes over GekkoNet (the simulated link of 0137: 50 ms +- 10, 1 % lost) with CEMU_SMASH4_RB_SAVE_EVERY=2 and =auto
+// against =1: the same checksums on both sides, the same final taken G per frame as the run that made every save, no desync, token
+// refused or correction declined; saves skipped, corrections moved back to a made save point, the skipped saves made at a restore.
+static uint64 Hash279()
+{
+	uint64 h = 0x279;
+	for (auto& r : s_rbRegions)
+		for (uint32 p = r.pstart; p < r.pend; p += RB_PAGE)
+			RbSpans(p, [&](uint32 off, uint32 len) { h = HashBytes(memory_base + p + off, len, h ^ p ^ off); });
+	return h;
+}
+
+static void TestSparse0279()
+{
+	const int fail0 = s_fail;
+	const int mode0 = s_rbSparseMode;
+	const uint32 from0 = s_rbFrom;
+	struct Out
+	{
+		std::vector<std::pair<uint64, uint64>> seq;   // (save point, the snapshot's bytes' hash) in order: live, restored, re-run
+		std::map<uint64, uint64> live;                // the live save points' hashes
+		uint64 skipped = 0, flushes = 0, moved = 0, movedFar = 0, none = 0, odd = 0, restores = 0, crossed = 0, forced = 0;
+	};
+	const uint64 N = 420, workAt = 211;
+	const auto session = [&](int mode, bool evenOn, Out& o) {
+		Setup202();
+		s_rbMode = RB_NET;
+		s_rbSparseMode = mode;
+		s_rbSparseSet = true;                         // as the setting given (unset: Smash Run sessions only)
+		s_rbFrom = 0;
+		s_rbEvenMode = evenOn ? RB_EVEN_ON : RB_EVEN_OFF;
+		s_rbNuCm = 0;
+		s_rbNuCmFixed = true;                         // no command manager: the frame count decides (0123)
+		s_rbParkNames.clear();
+		s_rbAttrib = false;
+		s_rbHuntAt = 0;
+		s_rbRingSize = 16;
+		s_rbRingBuf.assign(s_rbRingSize, RbFrame());
+		s_rbSaveReachOn = true;
+		s_rbMergeBase = -1;
+		s_rbSparsePending = false;
+		s_rbSparseForceTo = s_rbSparseBatchAt = 0;
+		s_rbSp = RbSparseStats();
+		s_rbWork.store(0);
+		s_netReach = 6;
+		std::mt19937 r(0x279);
+		uint64 k = 1;
+		s_frame = 0;
+		RbSave(1, true);
+		o.live[1] = Hash279();
+		while (k < N)
+		{
+			s_frame = k;
+			Frame202(0x279, k);                       // the frame's writes: the same for a frame whatever ran before it
+			if (k == workAt)
+				s_rbWork.fetch_add(1);                // a loading thread's slice in frame 211 (0032): save points 211 / 212 differ
+			RbSave(k + 1, true);
+			o.seq.push_back({ k + 1, Hash279() });
+			o.live[k + 1] = Hash279();
+			const uint64 K = k;
+			k++;
+			if (K > 12 && r() % 5 == 0)
+			{
+				const uint64 P = K + 1, p0g = P - (1 + r() % 6);
+				RbSparseFlush(P);
+				// as RbBegin: the pick, then its checks
+				const uint64 e = RbSparseNear(p0g) ? RbSparsePick(p0g, K) : RbEvenPick(p0g, K);
+				bool whole = RbHave(e) && !RbRec(e).merged;
+				for (uint64 j = e; j <= P && whole; j++)
+					whole = RbHave(j) && (j == P || RbRec(j).deltaValid) && RbRec(j).haveStart;
+				if (!whole)
+				{
+					o.none++;
+					continue;
+				}
+				o.crossed += e <= workAt && p0g > workAt;
+				o.odd += evenOn && ((K - e + 1) & 1);
+				if (e < p0g)
+				{
+					o.moved++;
+					o.movedFar += p0g - e > 2;
+				}
+				uint64 pages = 0;
+				CHECK(RbRestore(e, P, pages));
+				o.restores++;
+				o.seq.push_back({ e, Hash279() });
+				CHECK(Hash279() == o.live[e]);
+				s_rbRerun = true;
+				s_rbToFrame = K;
+				s_rbFromFrame = e;
+				s_rbSaveReachMin = P > s_netReach + RB_REACH_EVEN + RbSparseExtra() ? P - s_netReach - RB_REACH_EVEN - RbSparseExtra() : 0;
+				for (uint64 j = e; j <= K; j++)
+				{
+					s_frame = j;
+					Frame202(0x279, j);
+					if (j == workAt)
+						s_rbWork.fetch_add(0);        // (the slice's count isn't the snapshot's: it stays)
+					RbSave(j + 1, false);
+					o.seq.push_back({ j + 1, Hash279() });
+					CHECK(Hash279() == o.live[j + 1]);
+				}
+				s_rbRerun = false;
+				s_rbSparseBatchAt = K;
+				s_rbEvenP0 = 0;
+			}
+		}
+		o.skipped = s_rbSp.skipped;
+		o.flushes = s_rbSp.flushes;
+		o.none += s_rbSp.none;
+		o.forced = s_rbSp.notForced;
+	};
+	for (int even = 0; even < 2; even++)
+	{
+		Out every, two, aut;
+		session(RB_SPARSE_EVERY, even, every);
+		session(RB_SPARSE_TWO, even, two);
+		session(RB_SPARSE_AUTO, even, aut);
+		// every save point the same bytes in every mode (the live ones; the restored and re-run ones are the live ones' too, checked above)
+		CHECK(every.live == two.live && every.live == aut.live && every.live.size() == N);
+		CHECK(every.skipped == 0 && every.flushes == 0 && (even || every.moved == 0));   // (0123 on: its own frame added)
+		CHECK(two.skipped > N / 4 && two.moved > 0 && two.flushes > 0 && aut.skipped > 0 && aut.skipped < two.skipped);
+		CHECK(every.none == 0 && two.none == 0 && aut.none == 0 && two.crossed == 0 && aut.crossed == 0 && every.crossed == 0);
+		CHECK(two.forced >= 3 && aut.forced >= 3);    // the change at 211: save points 212 - 214 made
+		if (even)
+			CHECK(two.odd <= every.odd && aut.odd <= every.odd);   // an even number of re-run passes wherever the run without skipping had one
+		else
+			CHECK(two.movedFar == 0 && aut.movedFar == 0);        // without 0123 the nearest made save point: 2 frames back at most
+		printf("0279 (a) the store, 0123 %s: live saves %llu; skipped: =2 %llu, auto %llu; restores %llu / %llu / %llu, moved back %llu / %llu "
+			"(more than 2 frames %llu / %llu), odd re-runs %llu / %llu / %llu; every restore and re-run save the state of its save point\n",
+			even ? "on" : "off", (unsigned long long)N, (unsigned long long)two.skipped, (unsigned long long)aut.skipped,
+			(unsigned long long)every.restores, (unsigned long long)two.restores, (unsigned long long)aut.restores, (unsigned long long)two.moved,
+			(unsigned long long)aut.moved, (unsigned long long)two.movedFar, (unsigned long long)aut.movedFar, (unsigned long long)every.odd,
+			(unsigned long long)two.odd, (unsigned long long)aut.odd);
+	}
+	s_rbMode = RB_OFF;
+	s_rbWork.store(0);
+	s_rbEvenMode = RB_EVEN_ON;
+	s_rbSparsePending = false;
+	s_rbMergeBase = -1;
+
+	// (b) two processes over GekkoNet
+	{
+		using Smash4Net::Kind;
+		g_fakeFiles = { { "/internal/current_title/code/cross_f.rpx", std::string(5000, 'r') }, { "/internal/current_title/code/app.xml", "<app/>" },
+			{ "/vol/content/patch/data/fighter/donkey.bin", std::string(300, 'd') }, { "/vol/content/patch/data/stage.bin", "stage" } };
+		s_netHashes.clear();
+		PPCInterpreter_t cpu{};
+		const uint64 GN = 220, M = GN - 30;
+		Smash4Net::SimLink sims[2];                   // N4's link for =1 / =2; auto on a nearer one (its trips mostly within the delay)
+		CHECK(Smash4Net::SimLink::Parse("50,10,1", sims[0]) && Smash4Net::SimLink::Parse("12,6,1", sims[1]));
+		GameSide g[3][2];                             // [1, 2, auto][host, guest]
+		g_gameTagFrame = false;
+		g_guestTaps = true;
+		const int modes[3] = { RB_SPARSE_EVERY, RB_SPARSE_TWO, RB_SPARSE_AUTO };
+		for (int m = 0; m < 3; m++)
+		{
+			g_gamePort = (uint16)(48600 + (getpid() % 1000) * 8 + m * 2);
+			const Smash4Net::SimLink& sim = sims[m == 2];
+			ForkSides([&](bool host) {
+				GameSetup(host ? Kind::Host : Kind::Join, GN, sim, "");
+				s_rbSparseMode = modes[m];
+				s_rbSparseSet = true;                 // the setting given on both PCs (a match, not a Smash Run run)
+				s_rbFrom = 60;
+				GameRun(cpu, 1, GN, 16);
+				RbNetEnd("the match ended");
+			}, g[m]);
+			const uint64 same = SameFrames(g[m][0], g[m][1], 3, M), tsame = TakenSame(g[m][0], g[m][1], 3, M);
+			CHECK(same == M - 2 && tsame == M - 2);
+			for (int p = 0; p < 2; p++)
+			{
+				GameSide& sd = g[m][p];
+				CHECK(sd.k.at("started") == 1 && sd.k.at("desyncs") == 0 && sd.k.at("tokenBad") == 0 && sd.k.at("declinedNeeded") == 0);
+				CHECK(sd.k.at("closeMismatch") == 0 && sd.result.find("with no desync") != std::string::npos);
+				CHECK(sd.k["spNone"] == 0 && sd.k["mergedRefused"] == 0 && sd.k["declined"] == 0);
+				if (m == 0)
+					CHECK(sd.k["spSkipped"] == 0 && sd.k["spMoved"] == 0);
+				// the final taken G of every frame the same as the run that made every save (the game is its inputs')
+				CHECK(TakenSame(g[0][p], sd, 3, M) == M - 2);
+			}
+			printf("game (0279): CEMU_SMASH4_RB_SAVE_EVERY=%s over %s: %llu frames the same on both sides, the final taken G the same %llu (and as =1's); "
+				"live saves %lld / %lld, skipped %lld / %lld, loads %lld / %lld, batches %lld / %lld, moved back %lld / %lld (3+ frames %lld / %lld), "
+				"made at a restore %lld / %lld, none with the half %lld / %lld\n", m == 0 ? "1" : m == 1 ? "2" : "auto", sim.Text().c_str(),
+				(unsigned long long)same, (unsigned long long)tsame, (long long)g[m][0].k["spLive"], (long long)g[m][1].k["spLive"],
+				(long long)g[m][0].k["spSkipped"], (long long)g[m][1].k["spSkipped"], (long long)g[m][0].k["loads"], (long long)g[m][1].k["loads"],
+				(long long)g[m][0].k["batches"], (long long)g[m][1].k["batches"], (long long)g[m][0].k["spMoved"], (long long)g[m][1].k["spMoved"],
+				(long long)g[m][0].k["spMoved3"], (long long)g[m][1].k["spMoved3"], (long long)g[m][0].k["spFlushes"], (long long)g[m][1].k["spFlushes"],
+				(long long)g[m][0].k["spOtherHalf"], (long long)g[m][1].k["spOtherHalf"]);
+		}
+		const auto sum = [&](int m, const char* key) { return g[m][0].k[key] + g[m][1].k[key]; };
+		CHECK(sum(1, "spSkipped") > sum(1, "spLive") / 6 && sum(1, "spMoved") > 0 && sum(1, "spFlushes") > 0 && sum(0, "batches") > 0);
+		CHECK(sum(2, "spSkipped") > 0);
+		g_guestTaps = false;
+		g_gameTagFrame = true;
+		std::error_code ec;
+		for (int si = 1; si <= 9; si++)
+			for (uint64 f = 0; f <= GN; f++)
+				fs::remove(ActiveSettings::GetUserDataPath(fmt::format("smash4_dump_s{}_f{}.bin", si, f)), ec);
+		fs::remove(ActiveSettings::GetUserDataPath("smash4_net_result.txt"), ec);
+		s_netChecksumFn = nullptr;
+		s_rbMode = RB_OFF;
+		s_tapeMode = 0;
+		s_replayOn = false;
+		s_active = false;
+		s_session = false;
+		s_frame = 0;
+		s_matchOver = false;
+	}
+	// the setting
+	unsetenv("CEMU_SMASH4_RB_SAVE_EVERY");
+	RbCopySettings();
+	CHECK(s_rbSparseMode == RB_SPARSE_AUTO && !s_rbSparseSet);
+	{
+		// unset: on in a Smash Run run's session only (0274's cap set), the ring's 2 frames kept either way
+		const int rb0 = s_rbMode;
+		const uint32 cap0 = s_netCfg.delayCap;
+		s_rbMode = RB_NET;
+		s_netCfg.delayCap = 0;
+		CHECK(!RbSparseOn() && RbSparseExtra() == 0);
+		s_netCfg.delayCap = Smash4Net::SMASHRUN_DELAY_CAP;
+		CHECK(RbSparseOn() && RbSparseExtra() == RB_SPARSE_EXTRA);
+		s_netCfg.delayCap = cap0;
+		s_rbMode = rb0;
+	}
+	setenv("CEMU_SMASH4_RB_SAVE_EVERY", "1", 1);
+	RbCopySettings();
+	CHECK(s_rbSparseMode == RB_SPARSE_EVERY);
+	setenv("CEMU_SMASH4_RB_SAVE_EVERY", "2", 1);
+	RbCopySettings();
+	CHECK(s_rbSparseMode == RB_SPARSE_TWO && s_rbSparseSet);
+	setenv("CEMU_SMASH4_RB_SAVE_EVERY", "auto", 1);
+	RbCopySettings();
+	CHECK(s_rbSparseMode == RB_SPARSE_AUTO);
+	unsetenv("CEMU_SMASH4_RB_SAVE_EVERY");
+	RbCopySettings();
+	s_rbSparseMode = mode0;
+	s_rbSparseSet = false;
+	s_rbFrom = from0;
+	s_rbSp = RbSparseStats();
+	printf("0279 sparse live saves: %s\n", s_fail == fail0 ? "ok" : "FAILED");
+}
+#endif
+
 static void TestSmashRunDelay0274()
 {
 	const std::string lp = ActiveSettings::GetUserDataPath("rbtest_0274_srd.log").string();
@@ -45013,6 +45285,14 @@ int main()
 		std::error_code ec;                              // 0227: no lobby delay saved by an earlier run (the tests before TestDelaySetting0227: Auto)
 		fs::remove(ActiveSettings::GetConfigPath("smash4_net_delay.txt"), ec);
 	}
+#ifdef SMASH4_SPARSE_0279
+	if (const char* only = getenv("RB_TEST_ONLY"); only && !strcmp(only, "0279"))   // a quick run of 0279's own test
+	{
+		TestSparse0279();
+		printf(s_fail ? "%d FAILED\n" : "all passed\n", s_fail);
+		return s_fail ? 1 : 0;
+	}
+#endif
 	TestSpans();
 	TestStore();                                         // 0110: the delta store only (the full store removed)
 	TestTags();
@@ -45658,6 +45938,9 @@ int main()
 #ifdef SMASH4_GV_0276
 	TestGVLines0276();                                   // 0276: the V lines formatted only when written
 	TestSaveSame0278();                                  // 0278: a save's pages equal to the mirror taken out, the pre-images streamed
+#endif
+#ifdef SMASH4_SPARSE_0279
+	TestSparse0279();                                    // 0279: sparse live saves
 #endif
 	TestHotReload0244();                                 // 0244
 	TestHotReload0245();                                 // 0245

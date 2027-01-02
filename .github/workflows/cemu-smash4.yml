@@ -331,6 +331,13 @@ jobs:
                         b"the game's ground manager update 0x02D48510 (after the pickel / Cementoss hooks' own work)"):
                   assert s in b, s.decode() + " isn't in Cemu_release.exe"
               print("Cemu_release.exe: a save's equal pages taken out and the pass profile's field split (0278) are in")
+          # 0279: sparse live saves in a netplay session (two in four skipped while calm; a correction moved to the nearest made one)
+          if int(last) >= 279:
+              for s in (b"CEMU_SMASH4_RB_SAVE_EVERY",
+                        b"0279: live saves {}: made {} ({:.0f} pages avg), skipped {}",
+                        b"[rb] 0279: the live saves in a netplay session: {}"):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              print("Cemu_release.exe: sparse live saves (0279) are in")
           PY
 
       - name: Package

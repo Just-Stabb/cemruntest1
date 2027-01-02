@@ -4,7 +4,7 @@ Rollback netplay for Smash 4 runs in Cemu (docs/rollback-netplay.md). The Cemu c
 as patches against one pinned Cemu commit; you build Cemu yourself.
 
 - Base: `cemu-project/Cemu` commit `29f2f1fae4631e2317977debd9eacd55cc28dd7d` (2026-10-22).
-- Patches, applied in order: every `patches/0*.patch` at the top level, 0101 - 0268, 0270 - 0272, 0274 - 0276 and 0278 (phase 3's fold, "The folded stack
+- Patches, applied in order: every `patches/0*.patch` at the top level, 0101 - 0268, 0270 - 0272, 0274 - 0276, 0278 and 0279 (phase 3's fold, "The folded stack
   (0101 - 0119)" below, and GekkoNet, "GekkoNet (0120 - 0121)" below, with run 66's fix 0122, run 67's 0123 and run 68's 0124; stage 2's
   two Cemus, "Two Cemus (0125 - 0127)" below, with run 70's fix 0128, run 71's diagnostics 0129, run 72's replay fix 0130 and run 72's
   N4 crash fix 0131, with run 73's fix for its choppy picture, 0132, and run 74's fix for 0132's crash, 0133, and run 75's fix for its choppy tags and effects and its GPU crash, 0134, and run 76's fix for the fighters a frame behind after the 4-frame batches, 0135, and run 77's fix for its rollback rate (both fighters choppy on both sides), 0136, and run 78's input delay from the link (DK still choppy), 0137, and run 79's fixes to it with the N4K A/B (run 72's draw path), 0138, and run 82's lower delay (Orca's rule), the press-to-use probe and a cheaper heap check per rollback, 0139, and run 83's N7A crash fix (a model's per-bone buffers) with the head / face lag probe, 0140, and run 84's head lag measurement with a wait for the faces' palettes after a batch, 0141, and run 85's N9A crash fix (a model's member in the rendering area) with the rendering heap's frees quarantined and the faces measured on the GPU, 0142, and run 87's less delay (the local input taken at the game's read, the other side's late records caught off a side channel, the display path measured), 0143, and run 86's crash family's fix (run 72's draw path by default for host / join, NU's command manager's update nodes retired once, the faces' measurement at the DMA'd block), 0144, and run 88's countdown without lockstep (the start held until a stable round trip and agreed, the auto delay decided there), 0145, and run 89's N13C crash fix (the effect manager's end marker kept off the pending display lists, the GPU's indirect buffers checked, the GPU waits bounded), 0146, and the friend kit for run 91 (two PCs over a VPN: each side's own controller, the results screen confirming only the local player, the hello's exe and mod files check, run 90's bad GPU call cut at its list's end), 0147; 0148 - 0227 each in its own section below; and two optimizations ported from Cemu-Poyo (`AlephZeroChill/Cemu-Poyo`, MPL 2.0, credited in `THIRD_PARTY_NOTICES.txt`): more of a re-run pass's draw side skipped, 0228, and the main loop's loop-top order, 0229; and R229 run 3's fix for Sudden Death's lost effects (0182's net at a session's start skipped when the battle carries on), 0230; and the stutter at a match's start and end with the slow-pass diagnostic, 0231; and a player who leaves never hanging the other PC, 0232; and the game paced at an even 60 a second on any refresh rate, 0233; and Cemu-Poyo's AX hold stall breaker, 0234; and Mii Fighters the same on both PCs in a room's rollback battle, 0235; and Smash 4 forced onto the single-core recompiler, the two PCs' setups compared in the room before any match and a match whose rollback can't run on one PC ended on both, 0236; and the With Friends room for 3 - 4 players, 0237; and the texture table of 4095 (0196's profile picture and 0199's friend heart on a tex_slots exe), 0238; and only this PC's own controller in netplay (every other controller the user set in Cemu set aside for the session, the stand-ins always virtual and never saved), 0239; and Sudden Death in a With Friends room match played on its own netplay session (it was played on each PC alone), 0240; and the modpack and exe update / sharing system (the sync's core and its `smash4_modsync` tool, 0241; the room host's update offered when the room check finds the files differ, applied at a restart, 0242; `docs/modpack-sync.md`); and hot reload of mod files for local testing (its Cemu-free core, 0243; the
@@ -110,6 +110,7 @@ as patches against one pinned Cemu commit; you build Cemu yourself.
 | `patches/0275-smash4-pad-edges.patch` | (Smash Run over 2 - 4 PCs: fewer rollbacks at no delay) GekkoNet predicts a remote player's record as the last one repeated; a press's trig (and a release's release) is then predicted again on the next frame, a second correction for every press and release (the 12-29 Smash Run log's host: 61 of 571 late catches, 10.7 %, were only that). `CEMU_SMASH4_NET_EDGES=on` (the default): trig / release go on the wire XORed with the hold's change against the player's previous record (`EdgeCode`, its own inverse; `Session::LocalAdd` codes, `Session::EdgeDecode` decodes every GekkoNet input before the game or the probe sees it, with the previous frame's decoded record), so a repeat predicts the buttons held and no new edge. The bytes the game reads are exactly the read's (sticks never rounded). Agreed in the hello (`edges=on`), a replay decodes as its recording; 0137's corrections line gains a `0275:` line. Test: net_mapping_test TestEdges0275 (6000 frames of pad reads: 1708 -> 985 frames mispredicted; two sessions: GekkoNet loads 225 -> 176), rollback_store_test TestEdges0275 |
 | `patches/0276-smash4-vlines-lazy.patch` | (Smash Run netplay: less work per saved frame, live and re-run) Every save point's gameplay checksum (GFrame, which GekkoNet compares) also made the frame's V lines, the values of up to 64 objects formatted as text, for a desync's report. In a Smash Run field run (40 - 60 enemies, items, weapons) that text was most of the G line's cost: the user's logs 0.115 - 0.136 ms a G line against 0.032 ms in a 2-player match; the same formatting of 64 objects measured 0.125 - 0.135 ms here. Each save (the live one and every re-run frame's) now keeps the objects' values (`GVLines`: the world line, the objects' GObj copies, the fm / e lines) and formats them only when a line is written: a desync's report (V / VF), a reference mismatch, the sync check's W lines, the descriptor, the V lines every `CEMU_SMASH4_GAMEPLAY_VALUES` frames. The same lines in the same order; the checksum and everything compared unchanged (no hook, no game word, the hello and the wire unchanged). `[det] gameplay checksum: ... 0276: V lines formatted for N`. rollback_store_test TestGVLines0276 |
 | `patches/0278-smash4-save-same-pf-split.patch` | (Smash Run room run 0102c, the user: "We were holding 32-50fps"; a steady 60 on the field) Two parts. **The save:** the guest's field saves were 1.92 ms (1,419 pages: the write watch 0.87, the copies 0.72 - 0.85 at 0.0006 ms a page against 0.0002 in a match: past the last-level cache, bound by memory bandwidth), and 32 % of the written pages held the mirror's bytes. A written page equal to the mirror (the last save's bytes) is taken out of the save before its copies and its delta entry (no change to keep: a restore, RbWordAt, 0024 and the byte check find the same bytes without it; the mirror stays the last save's bytes); the check on the copy pool, the list's order kept. The pre-images (read back only by a restore) are written with non-temporal stores (SSE2, 16-byte aligned, fenced per job; else memcpy): the same bytes. `CEMU_SMASH4_RB_SAVE_SAME=skip` (default) / `copy`, `CEMU_SMASH4_RB_PRE_STREAM=on` (default) / `off`. The 0202 line adds `0278: the live saves' pages equal to the mirror taken out N of M a save (P %...), the check X ms avg`. **The pass profile (0270) split:** five more sites (each word checked; a tail `b` / `bctr` leaves LR): 0x04BFC518 / 0x04BFC63C (Cementoss's cave's tail branches into the game's ground manager update 0x02D48510 and pair pass 0x02C117F4: the field's "phase at 0x02ff4f04: 0x04cd80c4" 1.2 ms and "0x02ff5108: 0x04cd814c" 0.6 ms were those, not the pickel / Cementoss hooks, ~700 / ~790 instructions with no block), the stage update's two stage calls 0x03164E3C / 0x03164E5C (vtable +0x2C / +0x4C) and 0x02FBE65C, the tail `bctr` of 0x02FBE64C (the 2D half's virtual call 2's target, 3.9 ms on the field: a thunk to [[[r3 + 0x8C] + 0x37C] + 0x34], its target logged beside the virtual calls'). rollback_store_test TestSaveSame0278, TestPassProfile0270 |
+| `patches/0279-smash4-sparse-saves.patch` | (Smash Run room run 0102c: the field at 43 fps, the guest's live save 1.96 ms a frame at 1,419 pages: the write watch 0.87 and the copies ~0.8, both by the page; 15 rollbacks in 18,351 frames) **Sparse live saves** in a netplay session: a live save no correction is likely to go back to is skipped, its pages left with the write watch (the union since the last made save) and put into that save's delta at the next made one, the save points between marked merged (0063's re-run merge, now for live saves too). At most two in four (save points k % 4 == 2, 3; k % 4 == 0, 1 always made, so a save point of each half of NU's command buffer, 0123, lies within 3 frames of any frame). Made anyway: the first saves of a session and before RB_FROM + 4; 3 save points from one a restore can't cross (taken with a render thread busy, or a heap / file / loading / sound-stream change in the frame before: 0122, 0032 / 0033, 0054); and with `auto` when the frame before ran on a prediction or a batch came in the last 8 frames. A correction whose save point was skipped goes back to the nearest made one with the half in use (`RbSparsePick`, 1 - 4 frames further; the frames before GekkoNet's re-run with the records they ran with, their tokens kept, as 0123's added frame); the skipped save a restore starts from is made first, at the top of RbBegin (`RbSparseFlush`: no guest code ran on the logic thread since). The ring holds 2 more frames, and while it is on 0144's teardown reach and 0063's re-run merge reach grow by them (`RB_SPARSE_EXTRA`). `CEMU_SMASH4_RB_SAVE_EVERY=auto` (default) / `2` (the pattern always) / `1` (every save made: 0278's); unset, it is on in a Smash Run run's sessions only (0274's cap set: the field and the final), given, in every netplay session. Lines: `[rb] 0279: the live saves in a netplay session: ...` at the start; every 600 frames and at the session's end `0279: live saves N: made M (P pages avg), skipped S (...); made for: ...; skipped saves made at a restore ...; restores near a skipped save point ...: moved back ... (1 / 2 / 3 / 4 / 5+ frames), none with the half in use ..., none made ...`. rollback_store_test TestSparse0279 |
 
 Phase 2's patches (0001 - 0070) are in `patches/phase2-history/` as text: the workflow doesn't apply them; 0101 - 0106 are the same
 tree. Each one's section below stays as its history:
@@ -12079,6 +12080,14 @@ judged from R229's restore timings first. (Judged in 0234's section: R229 run 3'
 - Not yet confirmed in game: the pause's timing in a real room's menus, a node the game holds when the room opens, the game reading
   the modpack's bytes after a put-back, a reload after the resume in the same run.
 
+### Build record: 0276-0278 Actions build, in the build repository (V lines formatted lazily; equal pages skipped, pre-images streamed, five more pass-profile sites)
+
+- The build repository's run 53248197203 (workflow_dispatch, to_release; the push run cancelled) succeeded and published
+  prerelease `cemu-build-0278-53248197203`; sent as `cemu-smash4-0276-0278.zip` 37,271,120 bytes (sha1 4328576a...) and
+  `cemu-smash4-friend-kit-0276-0278.zip` 35,770,898 bytes (sha1 6cbb25e6...); both test clean, `build-number.txt` 0278,
+  patches-applied.txt ends with 0275, 0276 and 0278 (no 0277); 0276's and 0278's strings read in Cemu.exe.
+- Not yet confirmed in game: 0276's and 0278's savings on the Smash Run field, the new [pf] sites' split.
+
 ### Build record: 0274-0275 Actions build, in the build repository (Smash Run delay cap 4; pad edges)
 
 - The build repository's run 53219441781 (workflow_dispatch, to_release; the push run cancelled) succeeded and published
@@ -14958,6 +14967,66 @@ ms a pass, so about 16 ms of work a pass against 16.7 available), 15 rollbacks i
   written with their own bytes, with skip / stream off, each on, both on and on the pool: the regions and the mirror the same after
   every step; no kept page equal to its pre-image; the lists the others' less the equal pages, in order; a restore's pages fewer;
   the settings), TestPassProfile0270 (20 sites; a `b` / `bctr` site leaves LR, the tail call's target noted).
+
+### 0279: sparse live saves (less save work on every live frame of a netplay session)
+
+The 0102c room run's field (the guest: a Ryzen 7 5700G): presents 22.95 ms avg (43 fps), the logic thread's work about 16 ms a
+pass against 16.7; the live save ("step return") 1.96 ms a pass against 0.64 - 0.81 in a match, at 1,419 pages a save: the write
+watch 0.87 ms (Windows resets each written page) and the pre-image / mirror copies ~0.8 ms (0.0006 ms a page: past the cache),
+both by the page. Only 15 rollbacks came in 18,351 frames: nearly every save is never restored.
+
+- **What changes.** A live save is skipped when no correction is likely to go back to it. Its pages stay with the write watch (a
+  page written in frames k - 1 and k is one page of the union); at the next made save they go into the delta of the last made save
+  point (their pre-images are the mirror's bytes: that save point's), and the save points between get an empty delta marked merged,
+  exactly as 0063 has done since run 38 for re-run saves no later rollback can reach (`RbSaveMade`, shared by both). The hooks at the
+  top of a save (sound references, held teardowns, the quarantine, the effect heap's blocks, 0053's binds) and everything a save
+  point records (the checksum GekkoNet gets, its token, the world frame, 0122's heap hash, 0123's half, 0131's kept part) are made
+  for a skipped save as for a made one: only the pages' collection and copies wait.
+- **Which saves.** At most two in four: save points k % 4 == 2 and 3. The made ones (k % 4 == 0, 1) are consecutive, so save
+  points of both halves of NU's command buffer (0123: a restore must leave an even number of re-run draw passes) lie within 3 frames
+  before any frame. Always made: the first 4 saves of a session and those before RB_FROM + 4; a save point a restore can't cross
+  (taken with a render thread busy, or after a frame with another thread's heap operation, a loading slice / file command, the
+  sound stream's work or the file resource heap's change: RbBegin's checks 0009, 0032 / 0033, 0054, 0122) and the 2 after it, so
+  every correction after such a point has a made save point of either half after it. `auto` (the default) also makes every save
+  while the frame before ran on a prediction (GekkoNet had no record of the other PC's yet: a correction back to here may come) and
+  for 8 frames after a batch (corrections come in runs); `2` skips by the pattern alone.
+- **A correction back to a skipped save point** (`RbSparsePick`, at RbBegin in place of 0123 / 0124's pick when a save point within
+  4 frames before GekkoNet's is merged): the nearest made save point at or before GekkoNet's, up to 2 + `RB_SPARSE_EXTRA` (2) frames
+  back, with the half in use (where it can't be read: an even number of re-run passes), every save point from it to the batch's
+  whole, none across a heap / file / loading change; none with the half: the nearest made one (counted). The frames it adds re-run
+  with the records they ran with and keep their tokens (RbNetAfterSave's 0123 rule: the same checksum, the same token), as 0123's
+  added frame does: GekkoNet sees the same corrections, the same checksums. The ring holds 2 more frames, and the reaches that
+  bound a restore's depth (0144's held teardowns, 0063's re-run merge) grow by the same 2.
+- **The save a restore starts from** (P, just made at the step return) may itself be skipped: RbBegin makes it first, before 0039's
+  wait for the live render (`RbSparseFlush`: the logic thread has run no guest code since the save, so the same bytes). One
+  difference from a made save: a page another thread wrote between the save and the restore's start (microseconds; before 0039's
+  wait) is put back by the restore, where a made save's write watch would have let it be (reset at the restore). 0029's undo and
+  0046 / 0131 / 0132 run after it, unchanged.
+- **Expected.** Per 4 frames two saves collect the union of 3 frames and of 1 instead of four of 1; on the field the pages a frame
+  writes are largely the same pages frame after frame (the enemies' and items' state and animation), so about 2.2 - 2.6 frames'
+  pages instead of 4: roughly 0.6 - 0.8 ms less per live frame with `2` (of 1.96), about as much with `auto` while the inputs come in
+  on time (its line says how many it made for predictions). A correction onto a skipped save point re-runs 1 - 4 more frames (~7 -
+  8 ms each on the field) and makes the skipped save first (about one save's cost): rare (15 rollbacks a run), but that hitch is
+  longer. Unconfirmed in game.
+- **Lines.** The start: `[rb] 0279: the live saves in a netplay session: ...`; every 600 frames and the session's totals:
+  `[rb] ... 0279: live saves N: made M (P pages avg), skipped S (X %; CEMU_SMASH4_RB_SAVE_EVERY=...); made for: the pattern ..., a
+  save point a restore can't cross near ..., a prediction the frame before ..., a batch in the last 8 frames ..., the session's
+  start / the attribution ...; skipped saves made at a restore ... (... pages avg, ... ms avg, ... max); restores near a skipped save
+  point ...: moved back ... (1 / 2 / 3 / 4 / 5+ frames: ...), none with the half in use ..., none made ...`. The `[rb] session N
+  totals` save ms avg then counts the skipped saves too (a frame's save cost). `none made` should stay 0 (a correction that found
+  no save point is declined: a desync).
+- **Settings.** `CEMU_SMASH4_RB_SAVE_EVERY=auto` (default), `2`, `1` (every live save made, as 0278). Only in a netplay session
+  (CEMU_SMASH4_NET); unset, only in a Smash Run run's sessions (the field and the final: 0274's delay cap set; a match saves every
+  frame as before), given, in every netplay session; off under the attribution and a hunt. The ring's 2 frames are kept whenever the
+  mode isn't 1.
+- Test: rollback_store_test TestSparse0279: (a) the store (RB_NET, 420 frames, corrections asked 1 - 6 frames back at random
+  through RbSparseFlush / RbSparsePick / RbRestore, then the re-runs), with =1, =2 and auto, 0123 off and on: every restore's bytes
+  (the snapshot's spans) are the state of the save point it went to, every re-run and live save point's the run without skipping's;
+  no restore crosses a loading slice at frame 211, whose save points 212 - 214 are made; no correction without a save point; an even
+  number of re-run passes wherever =1's had one. (b) two processes over GekkoNet (0137's link, 50 ms +- 10, 1 % lost, and auto on
+  a 12 ms one): with =2 and auto the same checksums on both sides and every frame's final taken G the same as the =1 run's, no
+  desync, refused token or declined correction; saves skipped (one run, =2: 78 of 221 a side), corrections moved back (16 / 19), skipped saves
+  made at restores (34 / 12). The settings (unset: on only with 0274's cap set). TestDefaults0144 (0144's reach with the 2 frames, and exactly 0144's with =1).
 
 ## Updating the base
 

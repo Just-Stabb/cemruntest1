@@ -1,0 +1,491 @@
+diff --git a/src/Cafe/Smash4/Smash4Probe.cpp b/src/Cafe/Smash4/Smash4Probe.cpp
+index 12b3df4..8b0681a 100644
+--- a/src/Cafe/Smash4/Smash4Probe.cpp
++++ b/src/Cafe/Smash4/Smash4Probe.cpp
+@@ -2885,6 +2885,7 @@ namespace Smash4Probe
+ 	// CEMU_SMASH4_GAMEPLAY_VALUES frames. The objects' values are the ones GValues read (GReadObj's GObj, copied): the same lines
+ 	// in the same order, whenever they are formatted.
+ #define SMASH4_GV_0276 1                              // (the store test's TestGVLines0276)
++#define SMASH4_SPARSE_0279 1                          // (the store test's TestSparse0279)
+ 	static uint64 s_gvFormatted = 0;                  // 0276: V line sets formatted (of s_gFrames made)
+ 	struct GVLines
+ 	{
+@@ -6112,6 +6113,41 @@ namespace Smash4Probe
+ 		bool m_open = false, m_stop = false;
+ 	};
+ 	static RbCopyPool s_rbPool;
++	// 0279: sparse live saves (Smash Run room run 0102c, the field at 32 - 50 fps; the guest's live save 1.96 ms a frame, 1,419 pages:
++	// the write watch 0.87 ms, the copies ~0.8, both by the page; 15 rollbacks in 18,351 frames). In a netplay session a live save no
++	// rollback is likely to go back to is skipped: its pages stay with the write watch (the union since the last made save) and go into
++	// that save's delta at the next made one, the frames between marked merged (0063's re-run merge, now for live saves too). A save
++	// point is skipped two frames in four at most (frames k % 4 == 2, 3: the made ones k % 4 == 0, 1 keep a save point of each half of
++	// NU's command buffer, 0123, within 3 frames of any frame). A correction whose save point was skipped goes back to the nearest made
++	// one with the half in use (RbSparsePick: 1 - 4 frames further, the frames before GekkoNet's re-run with the records they ran with,
++	// as 0123's added frame). The save a restore starts from (P, the one just before it) is made at the restore when it was skipped
++	// (RbSparseFlush: nothing ran since, so the same bytes). Made anyway: before RB_FROM + 4, the first saves of a session, after a
++	// batch (8 frames), when the frame before ran on a prediction (auto), and 3 saves from any save point a restore can't cross (taken
++	// with a render thread busy, or a heap / file / loading change in the frame before: 0122, 0032 / 0033, 0054). The restore's bytes,
++	// the checksums and the tokens are the same. CEMU_SMASH4_RB_SAVE_EVERY=1 (every save made), 2 (the pattern always), auto (default:
++	// the pattern while the last frame ran on confirmed inputs and no batch in the last 8 frames)
++	enum { RB_SPARSE_EVERY = 0, RB_SPARSE_TWO = 1, RB_SPARSE_AUTO = 2 };
++	static int s_rbSparseMode = RB_SPARSE_AUTO;
++	constexpr uint64 RB_SPARSE_EXTRA = 2;             // frames a restore may go back past 0123 / 0124's two (the ring and the reaches grow by it)
++	static bool s_rbSparsePending = false;            // the last live save was skipped (its save point s_rbSparsePendingK, the last one)
++	static uint64 s_rbSparsePendingK = 0;
++	static uint64 s_rbSparseForceTo = 0;              // saves made up to this save point (a save point a restore can't cross, and 2 after)
++	static uint64 s_rbSparseBatchAt = 0;              // the last batch's frame K (auto: made for 8 frames after it)
++	static bool s_rbSaveParkedNow = true;             // the live save being made was taken with the render threads parked (Rb_OnStepEnd)
++	struct RbSparseStats
++	{
++		uint64 live = 0, skipped = 0, madePages = 0, made = 0;
++		uint64 notPattern = 0, notPredicted = 0, notBatch = 0, notForced = 0, notOther = 0;
++		uint64 flushes = 0, flushNs = 0, flushMaxNs = 0, flushPages = 0;
++		uint64 picks = 0, moved = 0, movedFrames[5] = {}, otherHalf = 0, none = 0;
++	};
++	static RbSparseStats s_rbSp, s_rbSpAll;
++	static bool s_rbSparseSet = false;                // CEMU_SMASH4_RB_SAVE_EVERY given: its mode in every netplay session (unset: Smash Run's only)
++	// on in this session: a netplay session; unless the setting is given, a Smash Run run's only (0274's cap set: the field or the final)
++	static bool RbSparseSmashRun();                   // a Smash Run run's session (0274's cap set; below, with s_netCfg)
++	static bool RbSparseOn() { return s_rbSparseMode != RB_SPARSE_EVERY && s_rbMode == RB_NET && (s_rbSparseSet || RbSparseSmashRun()); }
++	static uint64 RbSparseExtra() { return RbSparseOn() ? RB_SPARSE_EXTRA : 0; }
++	static bool RbSparseSkip(uint64 k);               // (below, with 0123's pick)
+ 	static uint32 s_rbCopyThreads = 0;                // CEMU_SMASH4_RB_COPY_THREADS as taken (the threads copying, this one included)
+ 	static uint32 s_rbCopyThreadsDefault = 0;
+ 	static bool s_rbCopyThreadsSet = false;
+@@ -6156,6 +6192,10 @@ namespace Smash4Probe
+ 		if (const char* t = Setting("CEMU_SMASH4_RB_SAVE_SAME"); t && *t)
+ 			s_rbSkipSame = !(IEq(t, "copy") || !strcmp(t, "0") || IEq(t, "off"));
+ 		s_rbPreStream = !Setting("CEMU_SMASH4_RB_PRE_STREAM") || SettingOn("CEMU_SMASH4_RB_PRE_STREAM");
++		s_rbSparseMode = RB_SPARSE_AUTO;              // 0279: CEMU_SMASH4_RB_SAVE_EVERY=auto (default: Smash Run sessions) / 2 / 1
++		s_rbSparseSet = false;
++		if (const char* t = Setting("CEMU_SMASH4_RB_SAVE_EVERY"); t && *t && (s_rbSparseSet = true))
++			s_rbSparseMode = !strcmp(t, "1") || IEq(t, "all") || IEq(t, "off") ? RB_SPARSE_EVERY : !strcmp(t, "2") ? RB_SPARSE_TWO : RB_SPARSE_AUTO;
+ 		s_rbDrop.clear();
+ 		s_rbDropOn = false;
+ 		if (const char* d = Setting("CEMU_SMASH4_RB_DROP_PAGES"))
+@@ -6978,6 +7018,52 @@ namespace Smash4Probe
+ 	static std::string RbCgCrashNote(const PPCInterpreter_t* h); // 0131: a crash report's note on a call into data (below); 0133: the item walk
+ 	[[maybe_unused]] static std::string RbLlCrashNote(const uint64* regs, const char* const* names, int n); // 0134: 0xCAFEBEEF in a host register
+ 
++	// the save's pages: the region pages written since the last made save into the delta of that save (0063: after merged saves,
++	// theirs too), their pre-images copied and the mirror brought up to date (0279: also a skipped live save made at a restore)
++	static uint64 RbSaveMade(uint64 k, bool live)
++	{
++		std::vector<uint32>& pages = s_rbDirtyTmp;
++		pages.clear();
++		RbCollectDirty(pages, live && s_rbVerifyEvery && k % s_rbVerifyEvery == 0);
++		const uint64 npages = pages.size();
++		// 0063: after merged saves the pages since the last made one go into its delta; the frames between keep an empty one
++		const uint64 base = s_rbMergeBase >= 0 ? (uint64)s_rbMergeBase : k - 1;
++		// (0279: the save point before a skipped one whose save was dropped holds no delta of its own: none is made for it)
++		RbFrame* d = k > 0 && RbHave(base) && (s_rbMergeBase >= 0 || !RbRec(base).merged) ? &RbRec(base) : nullptr;
++		if (s_rbMergeBase >= 0)
++		{
++			for (uint64 j = base + 1; j < k; j++)
++				if (RbHave(j))
++				{
++					RbFrame& m = RbRec(j);
++					m.pages.clear();
++					m.pre.clear();
++					m.deltaValid = d != nullptr;  // a restore across them takes the merged delta
++					m.merged = true;
++				}
++			s_rbMergeBase = -1;
++			s_rbSaveMergedSpans++;
++			s_rbSaveMergedPages += npages;
++		}
++		if (RbHave(k))
++			RbRec(k).merged = false;
++		if (live && s_rbPageStatsEvery && k % s_rbPageStatsEvery == 0)
++			Rb202PageStats(pages);                // 0202: sampled, before the copies
++		Rb278SkipSame(pages, live);               // 0278: the pages equal to the mirror taken out (before the delta's list)
++		if (d)
++		{
++			d->pages.assign(pages.begin(), pages.end());
++			d->pre.resize(pages.size() * (size_t)RB_PAGE);
++		}
++		Rb202SaveCopy(pages, d ? d->pre.data() : nullptr); // 0202: the same copies, on the pool from CEMU_SMASH4_RB_COPY_MIN pages
++		if (d)
++			d->deltaValid = true;
++		if (live && s_rbScanEvery && k % s_rbScanEvery == 0)
++			for (uint32 p : pages)
++				RbScanOsObjects(p, p + RB_PAGE, true);
++		return npages;
++	}
++
+ 	static void RbSave(uint64 k, bool live)
+ 	{
+ 		SpScope _sp(SPW_SAVE);                        // 0231
+@@ -7007,46 +7093,24 @@ namespace Smash4Probe
+ 				s_rbMergeBase = (sint64)k - 1;
+ 			s_rbSaveMerged++;
+ 		}
++		else if (live && RbSparseSkip(k))
++		{
++			// 0279: a live save no rollback is likely to go back to: its pages wait with the write watch for the next made save
++			if (s_rbMergeBase < 0)
++				s_rbMergeBase = (sint64)k - 1;
++			s_rbSparsePending = true;
++			s_rbSparsePendingK = k;
++			s_rbSp.skipped++;
++		}
+ 		else
+ 		{
+-			std::vector<uint32>& pages = s_rbDirtyTmp;
+-			pages.clear();
+-			RbCollectDirty(pages, live && s_rbVerifyEvery && k % s_rbVerifyEvery == 0);
+-			npages = pages.size();
+-			// 0063: after merged saves the pages since the last made one go into its delta; the frames between keep an empty one
+-			const uint64 base = s_rbMergeBase >= 0 ? (uint64)s_rbMergeBase : k - 1;
+-			RbFrame* d = k > 0 && RbHave(base) ? &RbRec(base) : nullptr;
+-			if (s_rbMergeBase >= 0)
++			npages = RbSaveMade(k, live);
++			s_rbSparsePending = false;
++			if (live)
+ 			{
+-				for (uint64 j = base + 1; j < k; j++)
+-					if (RbHave(j))
+-					{
+-						RbFrame& m = RbRec(j);
+-						m.pages.clear();
+-						m.pre.clear();
+-						m.deltaValid = d != nullptr;  // a restore across them takes the merged delta
+-						m.merged = true;
+-					}
+-				s_rbMergeBase = -1;
+-				s_rbSaveMergedSpans++;
+-				s_rbSaveMergedPages += npages;
+-			}
+-			if (RbHave(k))
+-				RbRec(k).merged = false;
+-			if (live && s_rbPageStatsEvery && k % s_rbPageStatsEvery == 0)
+-				Rb202PageStats(pages);                // 0202: sampled, before the copies
+-			Rb278SkipSame(pages, live);               // 0278: the pages equal to the mirror taken out (before the delta's list)
+-			if (d)
+-			{
+-				d->pages.assign(pages.begin(), pages.end());
+-				d->pre.resize(pages.size() * (size_t)RB_PAGE);
++				s_rbSp.made++;
++				s_rbSp.madePages += npages;
+ 			}
+-			Rb202SaveCopy(pages, d ? d->pre.data() : nullptr); // 0202: the same copies, on the pool from CEMU_SMASH4_RB_COPY_MIN pages
+-			if (d)
+-				d->deltaValid = true;
+-			if (live && s_rbScanEvery && k % s_rbScanEvery == 0)
+-				for (uint32 p : pages)
+-					RbScanOsObjects(p, p + RB_PAGE, true);
+ 		}
+ 		RbFrame& r = RbRec(k);
+ 		if (live)
+@@ -7073,8 +7137,9 @@ namespace Smash4Probe
+ 				r.netPrevG.clear();
+ 			}
+ 			r.haveStart = true;
+-			r.merged = false;
++			r.merged = s_rbSparsePending && s_rbSparsePendingK == k;   // 0279: a skipped save point (no state of its own until made)
+ 			r.kind = RBK_LIVE;
++			s_rbSp.live++;
+ 		}
+ 		if (r.frame == (sint64)k)
+ 		{
+@@ -9788,7 +9853,7 @@ namespace Smash4Probe
+ 	static uint64 RbTdReach()
+ 	{
+ 		const uint64 base = (uint64)std::max(s_rbDepth, s_rbDelay);
+-		return (s_rbMode == RB_NET ? std::max<uint64>(base, s_netReach + RB_REACH_EVEN) : base) + 2;
++		return (s_rbMode == RB_NET ? std::max<uint64>(base, s_netReach + RB_REACH_EVEN + RbSparseExtra()) : base) + 2;   // (0279: + its frames)
+ 	}
+ 
+ 	// 0044: what save k's top made, for a restore that goes back past it
+@@ -13051,6 +13116,35 @@ namespace Smash4Probe
+ 		s_rbLcMaxBlocks = std::max<uint64>(s_rbLcMaxBlocks, used);
+ 	}
+ 	// 0202: where the save's and the restore's time goes, every 600 frames (ms per call; the copies with their pages and threads)
++	// 0279: the setting as the log says it
++	static std::string RbSparseModeText()
++	{
++		return s_rbSparseMode == RB_SPARSE_EVERY ? "every one made (CEMU_SMASH4_RB_SAVE_EVERY=1)" : s_rbSparseMode == RB_SPARSE_TWO ?
++			"two in four skipped (frames k % 4 == 2, 3) unless a restore couldn't cross a save point near them (CEMU_SMASH4_RB_SAVE_EVERY=2)" :
++			"two in four skipped (frames k % 4 == 2, 3) while the last frame ran on confirmed inputs and no batch came in the last 8 frames, "
++			"unless a restore couldn't cross a save point near them (CEMU_SMASH4_RB_SAVE_EVERY=auto, the default)";
++	}
++	static std::string RbSparseWhere()
++	{
++		return s_rbSparseMode == RB_SPARSE_EVERY ? std::string() : s_rbSparseSet ? std::string("; in every netplay session (the setting given)") :
++			std::string("; in Smash Run runs only (the field and the final; set CEMU_SMASH4_RB_SAVE_EVERY for every netplay session)");
++	}
++	static void Rb279Log(const char* when)
++	{
++		const RbSparseStats& p = s_rbSp;
++		if (!RbSparseOn() && !p.skipped)
++			return;
++		const auto avg = [](uint64 ns, uint64 n) { return n ? ns / 1e6 / n : 0.0; };
++		Log("[rb] {} session {} frame {}: 0279: live saves {}: made {} ({:.0f} pages avg), skipped {} ({:.1f} %; {}); made for: the pattern {}, "
++			"a save point a restore can't cross near {}, a prediction the frame before {}, a batch in the last 8 frames {}, the session's start / "
++			"the attribution {}; skipped saves made at a restore {} ({:.0f} pages avg, {:.3f} ms avg, {:.3f} max); restores near a skipped save "
++			"point {}: moved back {} (1 / 2 / 3 / 4 / 5+ frames: {} / {} / {} / {} / {}), none with the half in use {}, none made {}", when, s_sessionIndex,
++			s_frame, p.live, p.made, p.made ? (double)p.madePages / p.made : 0.0, p.skipped, p.live ? 100.0 * p.skipped / p.live : 0.0,
++			s_rbSparseMode == RB_SPARSE_EVERY ? "CEMU_SMASH4_RB_SAVE_EVERY=1" : s_rbSparseMode == RB_SPARSE_TWO ? "CEMU_SMASH4_RB_SAVE_EVERY=2" :
++			"CEMU_SMASH4_RB_SAVE_EVERY=auto", p.notPattern, p.notForced, p.notPredicted, p.notBatch, p.notOther, p.flushes,
++			p.flushes ? (double)p.flushPages / p.flushes : 0.0, avg(p.flushNs, p.flushes), p.flushMaxNs / 1e6, p.picks, p.moved, p.movedFrames[0],
++			p.movedFrames[1], p.movedFrames[2], p.movedFrames[3], p.movedFrames[4], p.otherHalf, p.none);
++	}
+ 	static void Rb202Log(const char* when)
+ 	{
+ 		Rb202Stats& s = s_rb202;
+@@ -13114,6 +13208,7 @@ namespace Smash4Probe
+ 		NcLog(when);                                  // 0186
+ 		RbPsLog(when);                                // 0065
+ 		Rb202Log(when);                               // 0202
++		Rb279Log(when);                               // 0279
+ 	}
+ 	static void RbLcLog(const char* when)
+ 	{
+@@ -16113,6 +16208,164 @@ namespace Smash4Probe
+ 		return p0;
+ 	}
+ 
++	// ---- 0279: sparse live saves (s_rbSparseMode above, with 0063's merge) ----
++	// whether live save k is skipped (its pages left with the write watch for the next made save)
++	static bool RbSparseSkip(uint64 k)
++	{
++		if (!RbSparseOn())
++			return false;
++		if (s_rbAttrib || s_rbHuntAt || k < s_rbFirstFrame + 4 || k < (uint64)s_rbFrom + 4 || !RbHave(k - 1) || !RbRec(k - 1).haveStart)
++		{
++			s_rbSp.notOther++;
++			return false;
++		}
++		const RbFrame& b = RbRec(k - 1);
++		// a save point a restore can't cross (RbBegin's and RbSparseUsable's checks): this one and the 2 after it made, so a correction
++		// back to any later one has a made save point of either half after it
++		if ((!s_rbParkNames.empty() && !s_rbSaveParkedNow) || b.foreignAtStart != s_rbForeign.load() || b.workAtStart != s_rbWork.load() ||
++			b.streamAtStart != s_rbStreamWork.load() || b.resHeapAtStart != RbResHeapHash() || (!s_rbParkNames.empty() && !b.parked))
++			s_rbSparseForceTo = k + 2;
++		if (k <= s_rbSparseForceTo)
++		{
++			s_rbSp.notForced++;
++			return false;
++		}
++		if ((k & 3) < 2)
++		{
++			s_rbSp.notPattern++;
++			return false;
++		}
++		if (s_rbSparseMode == RB_SPARSE_AUTO)
++		{
++			if (b.netInOk && b.netPredicted)
++			{
++				s_rbSp.notPredicted++;            // the frame before ran on a prediction: a correction may come back to here
++				return false;
++			}
++			if (s_rbSparseBatchAt && k <= s_rbSparseBatchAt + 9)
++			{
++				s_rbSp.notBatch++;                // a batch in the last 8 frames: corrections come in runs
++				return false;
++			}
++		}
++		return true;
++	}
++
++	// the skipped live save made at a restore (the save point the restore starts from: nothing ran since it)
++	static void RbSparseFlush(uint64 P)
++	{
++		if (!s_rbSparsePending)
++			return;
++		if (s_rbSparsePendingK != P)
++		{
++			// not the save point the restore starts from (never expected): nothing is made for it; the frames from the last made save
++			// point on have no delta then, so RbBegin refuses a restore across them
++			s_rbSparsePending = false;
++			s_rbMergeBase = -1;
++			s_rbSp.none++;
++			Log("[rb] 0279: a restore at save point {} found the skipped save of save point {} waiting: dropped", P, s_rbSparsePendingK);
++			return;
++		}
++		const sint64 t0 = NowNs();
++		const uint64 n = RbSaveMade(P, false);
++		s_rbSparsePending = false;
++		const uint64 dt = (uint64)(NowNs() - t0);
++		s_rbSp.flushes++;
++		s_rbSp.flushPages += n;
++		s_rbSp.flushNs += dt;
++		s_rbSp.flushMaxNs = std::max(s_rbSp.flushMaxNs, dt);
++	}
++
++	// why save point e can't be restored to in place of p0 (nullptr: it can): as 0124's RbEvenUnusable, but the save points between may be
++	// merged (the made one before them holds their pages); e itself made
++	static const char* RbSparseUnusable(uint64 e, uint64 p0, uint64 P)
++	{
++		if (e < s_rbFirstFrame || !RbHave(e))
++			return "no save point there";
++		if (P - e >= s_rbRingSize)
++			return "the ring holds no earlier one";
++		if (RbRec(e).merged)
++			return "skipped";
++		for (uint64 j = e; j <= P; j++)
++			if (!RbHave(j) || (j < P && !RbRec(j).deltaValid) || !RbRec(j).haveStart)
++				return "a save point after it isn't whole";
++		if (!s_rbParkNames.empty() && !RbRec(e).parked)
++			return "taken with a render thread busy";
++		const RbFrame& b = RbRec(p0);
++		for (uint64 j = e; j < p0; j++)
++		{
++			const RbFrame& a = RbRec(j);
++			if (a.foreignAtStart != b.foreignAtStart || a.workAtStart != b.workAtStart || a.resHeapAtStart != b.resHeapAtStart)
++				return "a heap, file or loading change in that frame";
++		}
++		return nullptr;
++	}
++
++	// the save point a correction back to p0 restores when a save near it was skipped: p0 or the nearest made one before it (up to 0123 /
++	// 0124's 2 + RB_SPARSE_EXTRA frames back) with the half of NU's command buffer in use (0123: where it can't be read, an even number of
++	// re-run passes); none with it: the nearest made one (counted). The frames added re-run with the records they ran with (0123's)
++	static uint64 RbSparsePick(uint64 p0, uint64 K)
++	{
++		s_rbEvenP0 = 0;
++		s_rbEvenKind = RB_EVEN_ASKED;
++		s_rbSp.picks++;
++		const uint64 P = K + 1;
++		if (p0 > K)
++			return p0;
++		const int h = s_rbEvenMode == RB_EVEN_ON ? RbNuCmHalf() : -1;
++		const auto halfOk = [&](uint64 e) {
++			if (s_rbEvenMode != RB_EVEN_ON)
++				return true;
++			const int hs = RbRec(e).cmHalf;
++			return h >= 0 && hs >= 0 ? hs == h : ((K - e + 1) & 1) == 0;
++		};
++		const uint64 back = RB_REACH_EVEN + RB_SPARSE_EXTRA, lo = p0 > back ? p0 - back : 0;
++		sint64 pick = -1, nearest = -1;
++		for (uint64 e = p0 + 1; e-- > lo;)
++		{
++			if (RbSparseUnusable(e, p0, P))
++				continue;
++			if (nearest < 0)
++				nearest = (sint64)e;
++			if (halfOk(e))
++			{
++				pick = (sint64)e;
++				break;
++			}
++		}
++		if (pick < 0 && nearest >= 0)
++		{
++			pick = nearest;
++			s_rbSp.otherHalf++;
++		}
++		if (pick < 0)
++		{
++			s_rbSp.none++;
++			return p0;                                // RbBegin refuses it (a skipped save point), counted
++		}
++		const uint64 e = (uint64)pick;
++		if (e < p0)
++		{
++			s_rbEvenP0 = p0;                          // the save points between keep their tokens (RbNetAfterSave, 0123)
++			s_rbEvenKind = p0 - e == 1 ? RB_EVEN_ONE : p0 - e == 2 ? RB_EVEN_TWO : RB_EVEN_ANCHOR;
++			s_rbSp.moved++;
++			s_rbSp.movedFrames[std::min<uint64>(p0 - e, 5) - 1]++;
++		}
++		return e;
++	}
++
++	// a save near p0 skipped (0279): RbSparsePick decides instead of 0123 / 0124's pick
++	static bool RbSparseNear(uint64 p0)
++	{
++		if (!RbSparseOn())
++			return false;
++		const uint64 back = RB_REACH_EVEN + RB_SPARSE_EXTRA;
++		for (uint64 j = p0 > back ? p0 - back : 0; j <= p0; j++)
++			if (RbHave(j) && RbRec(j).merged)
++				return true;
++		return false;
++	}
++
+ 	// 0124: after a restore, the half in use against the save point's: a slip opens at a restore on the other half after one on the
+ 	// save point's, and is recovered at the next restore on the save point's half
+ 	static void RbEvenAfterRestore(uint64 K, uint64 p0, bool same)
+@@ -21625,6 +21878,10 @@ namespace Smash4Probe
+ 	static bool RbBegin(uint64 p0, uint64 K, bool corrected)
+ 	{
+ 		RbStageSet(RBS_BEGIN);                        // 0037
++		// 0279: the save this restore starts from made first if it was skipped (before 0039's wait lets the render threads run: the bytes
++		// as the save found them, the logic thread having run no guest code since)
++		if (s_rbMode == RB_NET)
++			RbSparseFlush(K + 1);
+ 		// 0039: the wait for the live frame's render comes first, before the checks: other threads run while it waits (the sound
+ 		// stream's reads among them), and the checks below then see their work (0032 - 0038 waited after the checks and the kills)
+ 		s_rbRenderObj = s_rbRenderObjKick;
+@@ -21642,7 +21899,8 @@ namespace Smash4Probe
+ 			RbStreamTakeEx();
+ 			s_rbStreamExAtRb += s_rbStreamExAdded + s_rbStreamExOutside - before;
+ 		}
+-		p0 = RbEvenPick(p0, K);                       // 0123: one frame further back where the re-run would end on the other half
++		p0 = RbSparseNear(p0) ? RbSparsePick(p0, K)   // 0279: the nearest made save point with the half in use
++			: RbEvenPick(p0, K);                      // 0123: one frame further back where the re-run would end on the other half
+ 		if (p0 > K || p0 < s_rbFirstFrame || P - p0 >= s_rbRingSize)
+ 		{
+ 			RbSkip("not enough saved frames", s_rbSt.skipRecords);
+@@ -21711,6 +21969,7 @@ namespace Smash4Probe
+ 		}
+ 		s_rbEverRolled = true;
+ 		s_rbFlushAll = true;
++		s_rbSparseBatchAt = K;                        // 0279: auto makes every save for 8 frames
+ 		if (s_csLog.is_open())
+ 		{
+ 			s_csLog << fmt::format("KB {} {} {} begin\n", s_sessionIndex, P, p0);
+@@ -21850,6 +22109,7 @@ namespace Smash4Probe
+ 				: (Ln > depth ? Ln - depth : 0);
+ 			if (s_rbEvenMode == RB_EVEN_ON)           // 0123: the next batch may go back one frame further (0124: two)
+ 				s_rbSaveReachMin = s_rbSaveReachMin > 2 ? s_rbSaveReachMin - 2 : 0;
++			s_rbSaveReachMin = s_rbSaveReachMin > RbSparseExtra() ? s_rbSaveReachMin - RbSparseExtra() : 0;   // 0279: RbSparsePick's frames
+ 		}
+ 		s_rbCorrecting = corrected;
+ 		s_rbRbStartNs = t0;
+@@ -22063,6 +22323,7 @@ namespace Smash4Probe
+ 	// save point taken with a render thread busy, loading work, ...). Defaults with NET in the net mode: the first attribution at 120
+ 	// (in the countdown) and rollbacks from the frame after it (RB_ATTRIB_AT / RB_FROM given win). The match's end closes the session.
+ 	static Smash4Net::Config s_netCfg;
++	static bool RbSparseSmashRun() { return s_netCfg.delayCap != 0; }   // 0279
+ 	static Smash4Net::Session s_net;
+ 	static sint64 s_netF0 = -1;                       // battle frame of session frame 0 (-1: not started this battle session)
+ 	static bool s_netTried = false;                   // the session was started (or failed to) this battle session
+@@ -30855,6 +31116,7 @@ namespace Smash4Probe
+ 		RbStreamTakeEx();                             // 0054
+ 		if (s_rbHuntAt && k == s_rbHuntAt)
+ 			RbHuntEnd(k);                             // 0011: the pass of frame k is over
++		s_rbSaveParkedNow = parked;                   // 0279: a save taken with a render thread busy is made (and the 2 after it)
+ 		RbSave(k + 1, true);
+ 		RbLcAtSave();                                 // 0042
+ 		RbDvAtSave(k);                                // 0045
+@@ -31710,6 +31972,11 @@ namespace Smash4Probe
+ 			: std::max<uint32>(s_rbMode == RB_MISPREDICT ? s_rbDelay : s_rbDepth, 1) + 3;
+ 		if (s_rbEvenMode == RB_EVEN_ON)
+ 			s_rbRingSize += 2;                        // 0123: a batch may go back one frame further (0124: two)
++		if (s_rbMode == RB_NET && s_rbSparseMode != RB_SPARSE_EVERY)
++			s_rbRingSize += (uint32)RB_SPARSE_EXTRA;  // 0279: RbSparsePick may go back RB_SPARSE_EXTRA frames further (kept whether it's on or not)
++		s_rbSparsePending = false;                    // 0279
++		s_rbSparseForceTo = s_rbSparseBatchAt = 0;
++		s_rbSp = RbSparseStats();
+ 		s_rbRingBuf.assign(s_rbRingSize, RbFrame());
+ 		s_rbStamp.assign(s_rbPages, 0);
+ 		s_rbStampGen = 1;
+@@ -32308,7 +32575,8 @@ namespace Smash4Probe
+ 	}
+ 	static std::string Rb144ReachText()
+ 	{
+-		return s_rbMode == RB_NET ? fmt::format("{} frames (GekkoNet's window {} + 0123's {} + 2)", RbTdReach(), s_netReach, RB_REACH_EVEN) :
++		return s_rbMode == RB_NET ? fmt::format("{} frames (GekkoNet's window {} + 0123's {}{} + 2)", RbTdReach(), s_netReach, RB_REACH_EVEN,
++			RbSparseExtra() ? fmt::format(" + 0279's {}", RbSparseExtra()) : std::string()) :
+ 			fmt::format("{} frames (max(RB_DEPTH {}, RB_DELAY {}) + 2)", RbTdReach(), s_rbDepth, s_rbDelay);
+ 	}
+ 	static void Rb144InstallLog()
+@@ -38369,6 +38637,7 @@ namespace Smash4Probe
+ 				"(no copies, no delta entry: CEMU_SMASH4_RB_SAVE_SAME=skip, the default)" : "copied as 0202 (CEMU_SMASH4_RB_SAVE_SAME=copy)",
+ 				s_rbPreStream ? "written with non-temporal stores (CEMU_SMASH4_RB_PRE_STREAM=on, the default)" : "copied with memcpy "
+ 				"(CEMU_SMASH4_RB_PRE_STREAM=off)");
++			Log("[rb] 0279: the live saves in a netplay session: {}{}", RbSparseModeText(), RbSparseWhere());
+ 			Log("[rb] 0060: the model instances of render data 0046 tears down {}; heap checks {}; a rollback's parts timed", s_rbRdDeferFrames ?
+ 				fmt::format("released {} frames after the rollback (CEMU_SMASH4_RB_RD_DEFER={})", s_rbRdDeferFrames, s_rbRdDeferFrames) :
+ 				std::string("released at the teardown (CEMU_SMASH4_RB_RD_DEFER=0)"), !s_rbHeapCheckOn ? "off (CEMU_SMASH4_RB_HEAP_CHECK=0)" :
