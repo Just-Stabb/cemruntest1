@@ -44413,19 +44413,20 @@ static void TestPassProfile0270()
 		memory_writeU32(0x02FF4E68, 0x48000001 | ((0x02E4F314 - 0x02FF4E68) & 0x03FFFFFC));   // the phase after the check 0x02FF4E54
 		memory_writeU32(0x02FF4E80, 0x48000001 | ((0x02C118C4 - 0x02FF4E80) & 0x03FFFFFC));   // after 0x02FF4E70
 	};
-	CHECK(RB_PF_NSITES == 15);
+	CHECK(RB_PF_NSITES == 20);                          // 0270's 15 and 0278's 5
 	// 1. the install: every word as read: all hooked; one of the phase function's words not as read: it isn't; off: nothing
 	words();
 	s_pfOn = true;
 	PfInstall();
-	CHECK(s_pfPhaseHooked && s_pfSitesHooked == 0x7FFF && (memory_readU32(RB_PF_PHASE_FN) >> 26) == 1 && (memory_readU32(0x023A8164) >> 26) == 1);
-	CHECK(has("BattleApp's phase check 0x02fefdd0 hooked (its 11 words as read); the scene draw's call sites 15 of 15 hooked;"));
+	CHECK(s_pfPhaseHooked && s_pfSitesHooked == 0xFFFFF && (memory_readU32(RB_PF_PHASE_FN) >> 26) == 1 && (memory_readU32(0x023A8164) >> 26) == 1);
+	CHECK((memory_readU32(0x04BFC518) >> 26) == 1 && (memory_readU32(0x02FBE65C) >> 26) == 1);   // 0278's: a cave's `b`, a bctr
+	CHECK(has("BattleApp's phase check 0x02fefdd0 hooked (its 11 words as read); the scene draw's call sites 20 of 20 hooked;"));
 	words();
 	memory_writeU32(RB_PF_PHASE_FN + 0x18, 0x7D8C002F);
 	memory_writeU32(0x033B9D14, 0x4E800420);
 	PfInstall();
-	CHECK(!s_pfPhaseHooked && s_pfSitesHooked == 0x3FFF && memory_readU32(RB_PF_PHASE_FN) == 0x2C030009 && memory_readU32(0x033B9D14) == 0x4E800420);
-	CHECK(has("NOT hooked (its words aren't the expected ones); the scene draw's call sites 14 of 15 hooked (the others' words aren't as read)"));
+	CHECK(!s_pfPhaseHooked && s_pfSitesHooked == (0xFFFFF & ~(1u << 14)) && memory_readU32(RB_PF_PHASE_FN) == 0x2C030009 && memory_readU32(0x033B9D14) == 0x4E800420);
+	CHECK(has("NOT hooked (its words aren't the expected ones); the scene draw's call sites 19 of 20 hooked (the others' words aren't as read)"));
 	words();
 	s_pfOn = false;
 	PfInstall();
@@ -44460,6 +44461,18 @@ static void TestPassProfile0270()
 	h.spr.CTR = 0x02FFA000;
 	HLE_PfSite<13>(&h);
 	CHECK(h.spr.LR == 0x033B9CFC && h.instructionPointer == 0x02FFA000 && s_pfVcTarget[1] == 0x02FFA000);
+	// 0278: a cave's tail `b` (Cementoss's cem_frame_hook -> the game's ground manager update): LR left as it was; the others'
+	h.spr.LR = 0x02FF4F1C;
+	HLE_PfSite<15>(&h);
+	CHECK(h.spr.LR == 0x02FF4F1C && h.instructionPointer == 0x02D48510);
+	HLE_PfSite<16>(&h);
+	CHECK(h.spr.LR == 0x02FF4F1C && h.instructionPointer == 0x02C117F4);
+	h.spr.CTR = 0x02FFB000;
+	HLE_PfSite<17>(&h);
+	CHECK(h.spr.LR == 0x03164E40 && h.instructionPointer == 0x02FFB000 && s_pfVcTarget[1] == 0x02FFA000);  // not a vc site
+	h.spr.CTR = 0x02FFC000;                              // 0x02FBE64C's tail bctr: LR left, the target noted
+	HLE_PfSite<19>(&h);
+	CHECK(h.spr.LR == 0x03164E40 && h.instructionPointer == 0x02FFC000 && s_pfVcTarget[3] == 0x02FFC000);
 
 	// 4. the spans: a live pass (the step, two phases, the step's return), then a re-run pass
 	s_rbMode = RB_SYNC;
@@ -44502,7 +44515,7 @@ static void TestPassProfile0270()
 	// 6. the lines
 	PfLog("every 600 frames:");
 	CHECK(has("0270: the logic thread's time by span (from a mark to the next; marks ") && has("live passes (2 passes, ") &&
-		has("phase at 0x02ff4e54: 0x02e4f314 ") && has("re-run passes (1 passes, ") && has("0x033B9C98's virtual calls went to 0x00000000 / 0x02ffa000"));
+		has("phase at 0x02ff4e54: 0x02e4f314 ") && has("re-run passes (1 passes, ") && has("0x033B9C98's virtual calls went to 0x00000000 / 0x02ffa000 / 0x00000000; 0x02FBE64C's tail call to 0x02ffc000"));
 	CHECK(s_pfPasses[0] == 0 && a.n[0] == 0 && a.allN[0] == 1 && s_pfAllPasses[0] == 2);
 	PfSessionEnd();
 	CHECK(has("0270: the whole session's time by span: live passes (2 passes, ") && a.allN[0] == 0 && s_pfOpen == -1);
@@ -44514,7 +44527,7 @@ static void TestPassProfile0270()
 		}
 		std::ifstream f(sp);
 		const std::string t((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-		CHECK(t == "0270 (the pass profile): the phase check hooked, the draw's call sites 15 of 15 hooked; the \"[pf]\" lines\n");
+		CHECK(t == "0270 (the pass profile): the phase check hooked, the draw's call sites 20 of 20 hooked; the \"[pf]\" lines\n");
 	}
 
 	// put back
@@ -44670,6 +44683,199 @@ static void TestEdges0275()
 }
 
 // 0274: Smash Run's input delay at most 4 (the room's field: the smashrun_online cave's sro +5 / +0x14; the final: 0267's session)
+#ifdef SMASH4_GV_0276
+// 0276: a frame's V lines kept as values (GVLines), formatted only when a line is written: the same lines in the same order as the
+// eager GValues strings, nothing formatted by the checksum a save takes, the tests' checksum lines carried through RbNetChecksum
+static std::vector<std::string> g_gvTest;
+static uint32 GvTestChecksum(std::vector<std::string>* v)
+{
+	if (v)
+		*v = g_gvTest;
+	return 0x0276;
+}
+// 0278: a save's written pages whose bytes equal the mirror's taken out; the pre-images streamed. The same random sessions (saves,
+// restores of random depth, re-runs that write other bytes) with both off, skip on, stream on, both on and both on the pool: the
+// regions' bytes and the mirror after every step the same in all; the deltas with skip on hold no page equal to its pre-image and
+// are the others' lists less those pages; a restore's pages fewer. Pages written with the same bytes are fed as the write watch
+// would report them (s_rbPending)
+static void TestSaveSame0278()
+{
+	const bool skip0 = s_rbSkipSame, stream0 = s_rbPreStream;
+	struct Out { std::vector<uint64> st; std::vector<std::vector<uint32>> lists; uint64 skipped = 0, checked = 0, restored = 0, bad = 0; };
+	const auto session = [&](bool skip, bool stream, uint32 threads, Out& o) {
+		Setup202();
+		s_rbMode = RB_SYNC;
+		s_rbSkipSame = skip;
+		s_rbPreStream = stream;
+		s_rbCopyMin = threads > 1 ? 1 : 64;
+		if (threads > 1)
+			s_rbPool.Start(threads);
+		else
+			s_rbPool.Stop();
+		s_rb202 = Rb202Stats();
+		std::mt19937 r(0x278);
+		const auto same = [&](uint64 seed) {          // pages written with the bytes they hold (some touched and put back)
+			std::mt19937 q((uint32)seed);
+			for (int i = 0, n = 1 + q() % 40; i < n; i++)
+			{
+				const RbRegion& g = s_rbRegions[q() % s_rbRegions.size()];
+				const uint32 a = (g.pstart + (q() % ((g.pend - g.pstart) / RB_PAGE)) * RB_PAGE) + q() % RB_PAGE;
+				const uint8 b = memory_base[a];
+				memory_base[a] = b ^ 0x5A;
+				memory_base[a] = b;
+				s_rbPending.push_back(a & ~(RB_PAGE - 1));
+			}
+		};
+		const auto state = [&] {
+			uint64 h = 0x278;
+			for (auto& g : s_rbRegions)
+				h = HashBytes(memory_base + g.pstart, g.pend - g.pstart, h);
+			return HashBytes(s_rbMirror.data(), s_rbMirror.size(), h);
+		};
+		const auto note = [&](uint64 k) {
+			if (RbHave(k - 1) && RbRec(k - 1).deltaValid)
+			{
+				const RbFrame& d = RbRec(k - 1);
+				o.lists.push_back(d.pages);
+				for (size_t i = 0; i < d.pages.size(); i++)   // a kept page differs from its pre-image now (the save's bytes)
+					o.bad += skip && memcmp(d.pre.data() + i * RB_PAGE, RbMirror(RbPageIndex(d.pages[i])), RB_PAGE) == 0;
+			}
+		};
+		uint64 k = 1;
+		s_frame = 1;
+		RbSave(1, true);
+		o.st.push_back(state());
+		for (int step = 0; step < 150; step++)
+		{
+			Frame202(11, k);
+			same(k * 3 + 1);
+			RbSave(k + 1, true);
+			note(k + 1);
+			k++;
+			o.st.push_back(state());
+			if (k > 6 && r() % 3 == 0)
+			{
+				const uint64 back = 1 + r() % 5;
+				uint64 pages = 0;
+				CHECK(RbRestore(k - back, k, pages));
+				o.restored += pages;
+				o.st.push_back(state());
+				for (uint64 j = k - back; j < k; j++)
+				{
+					Frame202(13, j);
+					same(j * 5 + 2);
+					RbSave(j + 1, false);
+					o.st.push_back(state());
+				}
+			}
+		}
+		o.skipped = s_rb202.sameSkipped;
+		o.checked = s_rb202.sameChecked;
+		s_rbPool.Stop();
+		s_rbCopyMin = 64;
+	};
+	Out off, sk, st, both, pool;
+	session(false, false, 1, off);
+	session(true, false, 1, sk);
+	session(false, true, 1, st);
+	session(true, true, 1, both);
+	session(true, true, 4, pool);
+	CHECK(off.st.size() > 200 && off.st == sk.st && off.st == st.st && off.st == both.st && off.st == pool.st);
+	CHECK(off.skipped == 0 && off.checked == 0 && sk.skipped > 0 && sk.skipped == both.skipped && both.skipped == pool.skipped);
+	CHECK(sk.bad == 0 && both.bad == 0 && pool.bad == 0 && sk.restored < off.restored && off.restored == st.restored && sk.restored == pool.restored);
+	CHECK(off.lists.size() == sk.lists.size() && sk.lists == pool.lists);
+	uint64 notSub = 0, fewer = 0;
+	for (size_t i = 0; i < off.lists.size(); i++)
+	{
+		notSub += !std::includes(off.lists[i].begin(), off.lists[i].end(), sk.lists[i].begin(), sk.lists[i].end()) &&
+			!std::is_sorted(off.lists[i].begin(), off.lists[i].end());
+		fewer += sk.lists[i].size() < off.lists[i].size();
+	}
+	CHECK(fewer > 0);
+	// a save's list keeps its order (the pages as collected, less the equal ones)
+	{
+		uint64 order = 0;
+		for (size_t i = 0; i < off.lists.size(); i++)
+		{
+			size_t j = 0;
+			for (uint32 p : off.lists[i])
+				if (j < sk.lists[i].size() && sk.lists[i][j] == p)
+					j++;
+			order += j != sk.lists[i].size();
+		}
+		CHECK(order == 0);
+	}
+	// the settings
+	unsetenv("CEMU_SMASH4_RB_SAVE_SAME");
+	unsetenv("CEMU_SMASH4_RB_PRE_STREAM");
+	RbCopySettings();
+	CHECK(s_rbSkipSame && s_rbPreStream);
+	setenv("CEMU_SMASH4_RB_SAVE_SAME", "copy", 1);
+	setenv("CEMU_SMASH4_RB_PRE_STREAM", "off", 1);
+	RbCopySettings();
+	CHECK(!s_rbSkipSame && !s_rbPreStream);
+	unsetenv("CEMU_SMASH4_RB_SAVE_SAME");
+	unsetenv("CEMU_SMASH4_RB_PRE_STREAM");
+	RbCopySettings();
+	s_rbSkipSame = skip0;
+	s_rbPreStream = stream0;
+	printf("0278 the save's equal pages: %zu states the same with skip / stream off, on and on the pool; %llu of %llu written pages "
+		"taken out, a restore's pages %llu against %llu\n", off.st.size(), (unsigned long long)sk.skipped, (unsigned long long)sk.checked,
+		(unsigned long long)sk.restored, (unsigned long long)off.restored);
+	(void)notSub;
+}
+
+static void TestGVLines0276()
+{
+	const int fail0 = s_fail;
+	GObj f, e, n;
+	f.cat = 0; f.index = 1; f.id = 0x10001; f.kind = 0x2A; f.status = 3; f.motion = 0x1234; f.frame = 0x41200000;
+	f.posture = true; f.pos[0] = 0xC2C80000; f.pos[1] = 0x42480000; f.lr = 0xBF800000; f.damage = 0x41F00000; f.shield = 0x42480000;
+	f.nEnergy = 2; f.energy[0][0] = 0x3F800000; f.energy[0][2] = 1; f.energy[1][1] = 0xBF000000; f.energy[1][2] = 1;
+	e = f;
+	e.cat = 3; e.index = 7; e.id = 0x3000C; e.nEnergy = 3; e.energy[2][0] = 0x40000000; e.energy[2][2] = 0;
+	n.cat = 4; n.index = 2;                            // no posture, no energy
+	GVLines gv;
+	CHECK(gv.empty() && gv.size() == 0 && gv.Lines().empty());
+	gv.pre = { "world speed=1.0000" };
+	gv.objs = { f, e, n };
+	gv.post = { "fm entries=2", "e0 dmg=30.000" };
+	const uint64 before = s_gvFormatted;
+	const std::vector<std::string> l = gv.Lines();
+	CHECK(s_gvFormatted == before + 1);
+	const std::vector<std::string> want = { "world speed=1.0000", GValues(f), GValues(e), GValues(n), "fm entries=2", "e0 dmg=30.000" };
+	CHECK(l == want && gv.size() == 6 && !gv.empty());
+	CHECK(l[1].rfind("fighter", 0) == 0 || l[1].find(" kind=42") != std::string::npos);
+	CHECK(l[2].find(" en=3f800000,00000000,1;00000000,bf000000,1;40000000,00000000,0 id16=0x3") != std::string::npos);
+	GVLines copy = gv;                                 // a save's netV0 = v: the values copied, the same lines
+	CHECK(copy.Lines() == want);
+	GVLines moved = std::move(copy);
+	CHECK(moved.Lines() == want);
+	gv.clear();
+	CHECK(gv.empty() && gv.Lines().empty());
+	// the tests' checksum (s_netChecksumFn): its lines go to pre, nothing formatted; no lines asked for: none made
+	auto fn0 = s_netChecksumFn;
+	s_netChecksumFn = GvTestChecksum;
+	g_gvTest = { "test frame=1 h=0", "a second" };
+	GVLines v;
+	v.objs = { f };                                     // (a stale value cleared)
+	const uint64 b2 = s_gvFormatted;
+	CHECK(RbNetChecksum(&v) == 0x0276);
+	CHECK(v.objs.empty() && v.post.empty() && v.pre == g_gvTest && s_gvFormatted == b2);
+	CHECK(RbNetChecksum(nullptr) == 0x0276);
+	CHECK(v.Lines() == g_gvTest);
+	s_netChecksumFn = fn0;
+	// the desync report's history: the values kept per save point, formatted when read
+	s_netHist.clear();
+	GVLines h;
+	h.objs = { e };
+	s_netHist[5] = { 0x1234u, h };
+	CHECK(s_netHist[5].second.Lines() == std::vector<std::string>{ GValues(e) });
+	s_netHist.clear();
+	std::printf("0276 the V lines formatted only when written: %s\n", s_fail == fail0 ? "ok" : "FAILED");
+}
+#endif
+
 static void TestSmashRunDelay0274()
 {
 	const std::string lp = ActiveSettings::GetUserDataPath("rbtest_0274_srd.log").string();
@@ -45448,6 +45654,10 @@ int main()
 	TestPassProfile0270();                               // 0270: the pass profile
 	TestSmashRunDelay0274();                             // 0274: Smash Run's input delay at most 4
 	TestEdges0275();                                     // 0275: the button edges as the hold's change
+#endif
+#ifdef SMASH4_GV_0276
+	TestGVLines0276();                                   // 0276: the V lines formatted only when written
+	TestSaveSame0278();                                  // 0278: a save's pages equal to the mirror taken out, the pre-images streamed
 #endif
 	TestHotReload0244();                                 // 0244
 	TestHotReload0245();                                 // 0245

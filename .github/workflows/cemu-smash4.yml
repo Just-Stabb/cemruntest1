@@ -319,6 +319,18 @@ jobs:
                         b"0275: the records' button edges {}; corrections by buttons {}, of them a press's or release's edge only"):
                   assert s in b, s.decode() + " isn't in Cemu_release.exe"
               print("Cemu_release.exe: the pad records' button edges as the hold's change (0275) are in")
+          # 0276: the V lines kept as values, formatted only when written (the G line's text no longer made at every save)
+          if int(last) >= 276:
+              for s in (b"; 0276: V lines formatted for {}",):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              print("Cemu_release.exe: the V lines formatted only when written (0276) are in")
+          # 0278: a save's pages equal to the mirror taken out, the pre-images streamed; the field's phases split in the pass profile
+          if int(last) >= 278:
+              for s in (b"CEMU_SMASH4_RB_SAVE_SAME",
+                        b"CEMU_SMASH4_RB_PRE_STREAM",
+                        b"the game's ground manager update 0x02D48510 (after the pickel / Cementoss hooks' own work)"):
+                  assert s in b, s.decode() + " isn't in Cemu_release.exe"
+              print("Cemu_release.exe: a save's equal pages taken out and the pass profile's field split (0278) are in")
           PY
 
       - name: Package

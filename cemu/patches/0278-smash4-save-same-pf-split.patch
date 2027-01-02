@@ -1,0 +1,247 @@
+diff --git a/src/Cafe/Smash4/Smash4PassProfile.inl b/src/Cafe/Smash4/Smash4PassProfile.inl
+index 3ec7d13..aee256e 100644
+--- a/src/Cafe/Smash4/Smash4PassProfile.inl
++++ b/src/Cafe/Smash4/Smash4PassProfile.inl
+@@ -48,8 +48,18 @@ constexpr RbPfSite RB_PF_SITES[] = {
+ 	{ 0x033B9CC4, 0x4E800421, "0x033B9C98's virtual call 1" },
+ 	{ 0x033B9CF8, 0x4E800421, "0x033B9C98's virtual call 2" },
+ 	{ 0x033B9D14, 0x4E800421, "0x033B9C98's virtual call 3" },
++	// 0278: the field's phases split (the 0102 room run: the ground update phase 1.2 ms a pass, the pair pass phase 0.6, the stage's
++	// update 1.05 and the 2D half's virtual call 2 3.9, against 0.02 - 1.5 in a match). A site in a cave is taken only as read
++	{ 0x04BFC518, 0x4A14BFF8, "the game's ground manager update 0x02D48510 (after the pickel / Cementoss hooks' own work)" },
++	{ 0x04BFC63C, 0x4A0151B8, "the game's collision pair pass 0x02C117F4 (after the pickel / Cementoss hooks' own work)" },
++	{ 0x03164E3C, 0x4E800421, "the stage update's stage call (vtable +0x2C)" },
++	{ 0x03164E5C, 0x4E800421, "the stage update's stage call (vtable +0x4C)" },
++	{ 0x02FBE65C, 0x4E800420, "virtual call 2's target 0x02FBE64C: its tail call ([[[r3 + 0x8C] + 0x37C] + 0x34])" },
+ };
++constexpr size_t RB_PF_VC0 = 12;                      // the three virtual calls' sites: RB_PF_SITES[12 .. 14]
+ constexpr size_t RB_PF_NSITES = std::size(RB_PF_SITES);
++constexpr size_t RB_PF_TAIL = 19;                     // 0278: 0x02FBE64C's bctr (its target logged with the virtual calls')
++static_assert(RB_PF_SITES[RB_PF_VC0].site == 0x033B9CC4 && RB_PF_SITES[RB_PF_VC0 + 2].site == 0x033B9D14 && RB_PF_SITES[RB_PF_TAIL].site == 0x02FBE65C && RB_PF_NSITES <= 32);
+ constexpr size_t RB_PF_MAX = 160;                     // spans: 0065's marks, the sites, the phases' call sites seen
+ static bool s_pfOn = true, s_pfPhaseHooked = false;
+ static uint32 s_pfSitesHooked = 0;
+@@ -59,7 +69,7 @@ static std::unordered_map<uint32, uint32> s_pfByKey;  // a phase's call site ->
+ static int s_pfOpen = -1, s_pfOpenKind = 0;
+ static sint64 s_pfOpenT = 0;
+ static uint64 s_pfPasses[2] = {}, s_pfAllPasses[2] = {}, s_pfMarks = 0, s_pfFull = 0;
+-static uint32 s_pfVcTarget[3] = {};                   // the three virtual calls' last targets (the log's names)
++static uint32 s_pfVcTarget[4] = {};                   // the three virtual calls' last targets (the log's names); 0278: 0x02FBE65C's
+ 
+ static void PfReadSettings()
+ {
+@@ -163,12 +173,15 @@ static void HLE_PfSite(PPCInterpreter_t* h)
+ {
+ 	const RbPfSite& s = RB_PF_SITES[I];
+ 	PfMark((int)(RBPS_N + I));
+-	h->spr.LR = s.site + 4;
+-	if (s.word == 0x4E800421)
++	if (s.word & 1)                                   // bl / bctrl (0278: a cave's tail `b` leaves LR as it is)
++		h->spr.LR = s.site + 4;
++	if ((s.word & ~1u) == 0x4E800420)                  // bctrl; 0278: bctr
+ 	{
+ 		h->instructionPointer = h->spr.CTR;
+-		if (I >= RB_PF_NSITES - 3)
+-			s_pfVcTarget[I - (RB_PF_NSITES - 3)] = h->spr.CTR;
++		if (I >= RB_PF_VC0 && I < RB_PF_VC0 + 3)
++			s_pfVcTarget[I - RB_PF_VC0] = h->spr.CTR;
++		else if (I == RB_PF_TAIL)
++			s_pfVcTarget[3] = h->spr.CTR;
+ 	}
+ 	else
+ 		h->instructionPointer = s.site + (uint32)((sint32)((s.word & 0x03FFFFFC) << 6) >> 6);
+@@ -262,9 +275,9 @@ static void PfLog(const char* when)
+ 	if (!s_pfOn || s_pfSpans.empty())
+ 		return;
+ 	Log("[pf] {} session {} frame {}: 0270: the logic thread's time by span (from a mark to the next; marks {}{}): live passes{}; re-run passes{}; "
+-		"0x033B9C98's virtual calls went to 0x{:08x} / 0x{:08x} / 0x{:08x}", when, s_sessionIndex, s_frame, s_pfMarks,
++		"0x033B9C98's virtual calls went to 0x{:08x} / 0x{:08x} / 0x{:08x}; 0x02FBE64C's tail call to 0x{:08x}", when, s_sessionIndex, s_frame, s_pfMarks,
+ 		s_pfFull ? fmt::format(", phases not counted (the table full) {}", s_pfFull) : std::string(), PfTable(0, false), PfTable(1, false),
+-		s_pfVcTarget[0], s_pfVcTarget[1], s_pfVcTarget[2]);
++		s_pfVcTarget[0], s_pfVcTarget[1], s_pfVcTarget[2], s_pfVcTarget[3]);
+ 	for (RbPfSpan& s : s_pfSpans)
+ 		for (int k = 0; k < 2; k++)
+ 		{
+diff --git a/src/Cafe/Smash4/Smash4Probe.cpp b/src/Cafe/Smash4/Smash4Probe.cpp
+index 94cb741..12b3df4 100644
+--- a/src/Cafe/Smash4/Smash4Probe.cpp
++++ b/src/Cafe/Smash4/Smash4Probe.cpp
+@@ -56,6 +56,9 @@ bool LatteTiming_StartVblankMeasure();                // patch 0233: Cemu's vbla
+ #if defined(_MSC_VER)
+ #include <intrin.h>                                  // patch 0202: _mm_pause / _mm_prefetch (the copy pool, the heap walks)
+ #endif
++#if defined(_M_X64) || defined(__x86_64__)
++#include <emmintrin.h>                               // patch 0278: the pre-images' non-temporal stores (_mm_stream_si128)
++#endif
+ #include <vector>
+ #include <random>                                    // patch 0172: the made-up id
+ 
+@@ -6117,6 +6120,8 @@ namespace Smash4Probe
+ 	static bool s_rbWwJoin = true;                    // CEMU_SMASH4_RB_WW_JOIN
+ 	static uint32 s_rbWwSplit = 1;                    // CEMU_SMASH4_RB_WW_SPLIT
+ 	static uint32 s_rbPageStatsEvery = 60;            // CEMU_SMASH4_RB_PAGE_STATS
++	static bool s_rbSkipSame = true;                  // 0278: CEMU_SMASH4_RB_SAVE_SAME=skip (the default) / copy
++	static bool s_rbPreStream = true;                 // 0278: CEMU_SMASH4_RB_PRE_STREAM=on (the default) / off
+ 	struct RbDropRange
+ 	{
+ 		uint32 start, end;                            // whole pages
+@@ -6147,6 +6152,10 @@ namespace Smash4Probe
+ 		s_rbPageStatsEvery = 60;
+ 		if (ParseEnv("CEMU_SMASH4_RB_PAGE_STATS", v))
+ 			s_rbPageStatsEvery = v;
++		s_rbSkipSame = true;                          // 0278
++		if (const char* t = Setting("CEMU_SMASH4_RB_SAVE_SAME"); t && *t)
++			s_rbSkipSame = !(IEq(t, "copy") || !strcmp(t, "0") || IEq(t, "off"));
++		s_rbPreStream = !Setting("CEMU_SMASH4_RB_PRE_STREAM") || SettingOn("CEMU_SMASH4_RB_PRE_STREAM");
+ 		s_rbDrop.clear();
+ 		s_rbDropOn = false;
+ 		if (const char* d = Setting("CEMU_SMASH4_RB_DROP_PAGES"))
+@@ -6193,6 +6202,7 @@ namespace Smash4Probe
+ 		uint64 tieRanges = 0, tieBlocks = 0;
+ 		uint64 statSaves = 0, statPages = 0, statWholeOut = 0, statSame = 0, statRegion[16] = {};
+ 		uint64 dropped = 0, dropCountSaves = 0;
++		uint64 sameSaves = 0, sameChecked = 0, sameSkipped = 0, sameNs = 0, sameMaxNs = 0; // 0278
+ 	};
+ 	static Rb202Stats s_rb202;
+ 	static void Rb202Max(uint64& m, uint64 v) { m = (std::max)(m, v); }
+@@ -6352,6 +6362,35 @@ namespace Smash4Probe
+ 		const uint32* pages;
+ 		uint8* pre;
+ 	};
++	// 0278: a pre-image page written with non-temporal stores (it is read back only by a restore, rare: the field's saves were 1,400
++	// pages of 4 KiB a frame, over the host's last-level cache, so each ordinary store first read the line it wrote); the same bytes.
++	// Both pages 16-byte aligned (the mirror's and the delta's vectors are; else memcpy). The writer fences before its job ends
++	static inline void RbCopyPagePre(uint8* dst, const uint8* src)
++	{
++#if defined(_M_X64) || defined(__x86_64__)
++		if (s_rbPreStream && !(((uintptr_t)dst | (uintptr_t)src) & 15))
++		{
++			for (size_t o = 0; o < RB_PAGE; o += 64)
++			{
++				const __m128i a = _mm_load_si128((const __m128i*)(src + o)), b = _mm_load_si128((const __m128i*)(src + o + 16));
++				const __m128i c = _mm_load_si128((const __m128i*)(src + o + 32)), d = _mm_load_si128((const __m128i*)(src + o + 48));
++				_mm_stream_si128((__m128i*)(dst + o), a);
++				_mm_stream_si128((__m128i*)(dst + o + 16), b);
++				_mm_stream_si128((__m128i*)(dst + o + 32), c);
++				_mm_stream_si128((__m128i*)(dst + o + 48), d);
++			}
++			return;
++		}
++#endif
++		memcpy(dst, src, RB_PAGE);
++	}
++	static inline void RbStreamFence()
++	{
++#if defined(_M_X64) || defined(__x86_64__)
++		if (s_rbPreStream)
++			_mm_sfence();
++#endif
++	}
+ 	static void RbSaveCopyRange(void* c, size_t b, size_t e)
+ 	{
+ 		const RbSaveCopyJob& j = *(const RbSaveCopyJob*)c;
+@@ -6359,9 +6398,53 @@ namespace Smash4Probe
+ 		{
+ 			uint8* m = RbMirror(RbPageIndex(j.pages[i]));
+ 			if (j.pre)
+-				memcpy(j.pre + i * RB_PAGE, m, RB_PAGE);
++				RbCopyPagePre(j.pre + i * RB_PAGE, m);  // 0278 (0202: memcpy)
+ 			memcpy(m, memory_base + j.pages[i], RB_PAGE);
+ 		}
++		if (j.pre)
++			RbStreamFence();
++	}
++	// 0278: a written page whose bytes are the mirror's (the last save's) has no change to keep: its pre-image would be the bytes it
++	// holds and the mirror would get the bytes it has. It is taken out of the save's list (no copies, no delta entry). Every use of a
++	// delta holds without it: a restore puts back the oldest pre-image of each page the frames changed, and a page no frame changed
++	// holds its bytes of then (RbRestore, RbWordAt, 0024, the byte check's pages alike); the mirror stays the regions' bytes at the
++	// last save. The check on the copy pool (each page one thread's); the list keeps its order. CEMU_SMASH4_RB_SAVE_SAME=copy: 0202's.
++	// The field's saves (1231 room runs: 1,400 pages, 32 % of them equal) were bound by memory bandwidth (0.0006 ms a page against
++	// 0.0002 in a match)
++	static std::vector<uint8> s_rbSameTmp;
++	static void RbSameRange(void* c, size_t b, size_t e)
++	{
++		const uint32* pages = (const uint32*)c;
++		for (size_t i = b; i < e; i++)
++		{
++			const sint32 idx = RbPageIndex(pages[i]);
++			s_rbSameTmp[i] = idx >= 0 && memcmp(memory_base + pages[i], RbMirror(idx), RB_PAGE) == 0;
++		}
++	}
++	static void Rb278SkipSame(std::vector<uint32>& pages, bool live)
++	{
++		if (!s_rbSkipSame || pages.empty())
++			return;
++		const sint64 t0 = NowNs();
++		s_rbSameTmp.assign(pages.size(), 0);
++		if (pages.size() >= s_rbCopyMin && s_rbPool.Threads() > 1)
++			s_rbPool.Run(pages.size(), RB_COPY_PIECE, RbSameRange, pages.data());
++		else
++			RbSameRange(pages.data(), 0, pages.size());
++		size_t n = 0;
++		for (size_t i = 0; i < pages.size(); i++)
++			if (!s_rbSameTmp[i])
++				pages[n++] = pages[i];
++		if (live)
++		{
++			const uint64 dt = (uint64)(NowNs() - t0);
++			s_rb202.sameSaves++;
++			s_rb202.sameChecked += pages.size();
++			s_rb202.sameSkipped += pages.size() - n;
++			s_rb202.sameNs += dt;
++			Rb202Max(s_rb202.sameMaxNs, dt);
++		}
++		pages.resize(n);
+ 	}
+ 	static void Rb202SaveCopy(const std::vector<uint32>& pages, uint8* pre)
+ 	{
+@@ -6950,13 +7033,14 @@ namespace Smash4Probe
+ 			}
+ 			if (RbHave(k))
+ 				RbRec(k).merged = false;
++			if (live && s_rbPageStatsEvery && k % s_rbPageStatsEvery == 0)
++				Rb202PageStats(pages);                // 0202: sampled, before the copies
++			Rb278SkipSame(pages, live);               // 0278: the pages equal to the mirror taken out (before the delta's list)
+ 			if (d)
+ 			{
+ 				d->pages.assign(pages.begin(), pages.end());
+ 				d->pre.resize(pages.size() * (size_t)RB_PAGE);
+ 			}
+-			if (live && s_rbPageStatsEvery && k % s_rbPageStatsEvery == 0)
+-				Rb202PageStats(pages);                // 0202: sampled, before the copies
+ 			Rb202SaveCopy(pages, d ? d->pre.data() : nullptr); // 0202: the same copies, on the pool from CEMU_SMASH4_RB_COPY_MIN pages
+ 			if (d)
+ 				d->deltaValid = true;
+@@ -12988,7 +13072,8 @@ namespace Smash4Probe
+ 			"{:.3f} ms avg ({:.3f} max, {:.0f} pages avg), on the pool {} of {}; the pool's jobs {} (pieces by its workers {}, the workers slept "
+ 			"{} times, this thread {}); 0025's ties {} ranges at {} blocks ({:.1f} ranges a block); the heap walks' blocks prefetched {}; pages at {} sampled live saves "
+ 			"(CEMU_SMASH4_RB_PAGE_STATS={}): {:.1f} avg, by region {}; wholly left out {:.1f}, the same bytes as the mirror {:.1f}; "
+-			"CEMU_SMASH4_RB_DROP_PAGES {}",
++			"CEMU_SMASH4_RB_DROP_PAGES {}; 0278: the live saves' pages equal to the mirror taken out {:.1f} of {:.1f} a save ({:.1f} %; "
++			"CEMU_SMASH4_RB_SAVE_SAME={}), the check {:.3f} ms avg ({:.3f} max); pre-images {}",
+ 			when, s_sessionIndex, s_frame, s.queries, s.queries ? (double)s.queryCalls / s.queries : 0.0, s_rbWwRuns.size(), s_rbRegions.size(),
+ 			s_rbWwJoin ? "on" : "0", s_rbWwSplit, avg(s.queryNs, s.queries), s.queryMaxNs / 1e6, s.queryRetries, s.resets,
+ 			s.resets ? (double)s.resetCalls / s.resets : 0.0, avg(s.resetNs, s.resets), s.resetMaxNs / 1e6, s.saveCopies,
+@@ -13001,7 +13086,10 @@ namespace Smash4Probe
+ 			s.statSaves ? (double)s.statWholeOut / s.statSaves : 0.0, s.statSaves ? (double)s.statSame / s.statSaves : 0.0,
+ 			s_rbDrop.empty() ? std::string("unset (nothing dropped)") : fmt::format("{} (pages a save in each: {}; {} dropped in all, about "
+ 			"{:.3f} ms a save of copies at this period's rate)", s_rbDropOn ? "on" : "count:", drop, s.dropped,
+-			s_rb202Collects ? msPage * s.dropped / s_rb202Collects : 0.0));
++			s_rb202Collects ? msPage * s.dropped / s_rb202Collects : 0.0),
++			s.sameSaves ? (double)s.sameSkipped / s.sameSaves : 0.0, s.sameSaves ? (double)s.sameChecked / s.sameSaves : 0.0,
++			s.sameChecked ? 100.0 * s.sameSkipped / s.sameChecked : 0.0, s_rbSkipSame ? "skip" : "copy", avg(s.sameNs, s.sameSaves),
++			s.sameMaxNs / 1e6, s_rbPreStream ? "streamed (CEMU_SMASH4_RB_PRE_STREAM=on)" : "copied as 0202 (CEMU_SMASH4_RB_PRE_STREAM=off)");
+ 		s_rb202 = Rb202Stats();
+ 		s_rb202Collects = 0;
+ 		s_rbPrefetched = 0;
+@@ -38277,6 +38365,10 @@ namespace Smash4Probe
+ 				std::string("unset (nothing dropped)") : fmt::format("{} {} ranges ({} pages): {}", s_rbDropOn ? "DROPS the whole pages of" :
+ 				"counts (count:) the pages of", s_rbDrop.size(), [] { uint64 n = 0; for (auto& d : s_rbDrop) n += (d.end - d.start) / RB_PAGE; return n; }(),
+ 				[] { std::string t; for (auto& d : s_rbDrop) t += fmt::format(" 0x{:08x}-0x{:08x}", d.start, d.end); return t; }()));
++			Log("[rb] 0278: a save's written pages whose bytes equal the mirror's {}; the pre-images {}", s_rbSkipSame ? "taken out of the save "
++				"(no copies, no delta entry: CEMU_SMASH4_RB_SAVE_SAME=skip, the default)" : "copied as 0202 (CEMU_SMASH4_RB_SAVE_SAME=copy)",
++				s_rbPreStream ? "written with non-temporal stores (CEMU_SMASH4_RB_PRE_STREAM=on, the default)" : "copied with memcpy "
++				"(CEMU_SMASH4_RB_PRE_STREAM=off)");
+ 			Log("[rb] 0060: the model instances of render data 0046 tears down {}; heap checks {}; a rollback's parts timed", s_rbRdDeferFrames ?
+ 				fmt::format("released {} frames after the rollback (CEMU_SMASH4_RB_RD_DEFER={})", s_rbRdDeferFrames, s_rbRdDeferFrames) :
+ 				std::string("released at the teardown (CEMU_SMASH4_RB_RD_DEFER=0)"), !s_rbHeapCheckOn ? "off (CEMU_SMASH4_RB_HEAP_CHECK=0)" :

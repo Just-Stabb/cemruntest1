@@ -1,0 +1,245 @@
+diff --git a/src/Cafe/Smash4/Smash4Probe.cpp b/src/Cafe/Smash4/Smash4Probe.cpp
+index 3f2f7d2..94cb741 100644
+--- a/src/Cafe/Smash4/Smash4Probe.cpp
++++ b/src/Cafe/Smash4/Smash4Probe.cpp
+@@ -2875,6 +2875,35 @@ namespace Smash4Probe
+ 		return s;
+ 	}
+ 
++	// 0276: a frame's V lines kept as the objects' values and formatted only when a line is written. GFrame made up to 64
++	// objects' GValues strings at every G line (every save, live and re-run: RbNetAfterSave keeps them for a desync's report),
++	// 0.08 - 0.1 ms of a Smash Run field run's 0.115 - 0.136 ms G line (a 2-player match: 0.032 ms; its few objects); they are read
++	// only by a desync's report, a reference mismatch, the sync check's W lines, the descriptor and the V lines every
++	// CEMU_SMASH4_GAMEPLAY_VALUES frames. The objects' values are the ones GValues read (GReadObj's GObj, copied): the same lines
++	// in the same order, whenever they are formatted.
++#define SMASH4_GV_0276 1                              // (the store test's TestGVLines0276)
++	static uint64 s_gvFormatted = 0;                  // 0276: V line sets formatted (of s_gFrames made)
++	struct GVLines
++	{
++		std::vector<std::string> pre;              // before the objects' lines (the world line; a test checksum's lines)
++		std::vector<GObj> objs;                    // the objects' values, formatted by GValues
++		std::vector<std::string> post;             // after them (fm, e<i>)
++		void clear() { pre.clear(); objs.clear(); post.clear(); }
++		bool empty() const { return pre.empty() && objs.empty() && post.empty(); }
++		size_t size() const { return pre.size() + objs.size() + post.size(); }
++		std::vector<std::string> Lines() const
++		{
++			std::vector<std::string> v;
++			v.reserve(size());
++			v.insert(v.end(), pre.begin(), pre.end());
++			for (const GObj& o : objs)
++				v.push_back(GValues(o));
++			v.insert(v.end(), post.begin(), post.end());
++			s_gvFormatted++;
++			return v;
++		}
++	};
++
+ 	// a pool of the ground manager: every element in use (u16 at freeOff != 0xFFFF), its index and the given words
+ 	template<size_t N>
+ 	static uint64 GPool(uint32 gm, uint32 capOff, uint32 atOff, uint32 size, uint32 freeOff, const uint32 (&words)[N], const uint32 byteOff, uint32& used)
+@@ -3004,7 +3033,7 @@ namespace Smash4Probe
+ 	static sint64 s_lastGFrame = -1;
+ 	static bool SroDigest(uint64& h);                  // patch 0262 (Smash4SmashRunRoom.inl): the Smash Run run's digest
+ 
+-	static std::string GFrame(std::vector<std::string>& vlines, std::string* fieldsOut = nullptr, bool write = true)
++	static std::string GFrame(GVLines& vlines, std::string* fieldsOut = nullptr, bool write = true)
+ 	{
+ 		const sint64 t0 = NowNs();
+ 		uint64 total = 0x47414D4553ull; // "GAMES"
+@@ -3036,8 +3065,8 @@ namespace Smash4Probe
+ 					add(fmt::format("f{}", i), h);   // one field per fighter
+ 				else
+ 					catHash = Mix64(catHash ^ h) + i;
+-				if (cat == 0 || vlines.size() < 64)
+-					vlines.push_back(GValues(o));
++				if (cat == 0 || vlines.objs.size() < 64)
++					vlines.objs.push_back(o);          // 0276: formatted when written (GVLines::Lines)
+ 			}
+ 			if (cat != 0)
+ 				add(G_CAT[cat].field, Mix64(catHash ^ live));
+@@ -3053,7 +3082,7 @@ namespace Smash4Probe
+ 		if (GOk(fm, 0x200))
+ 		{
+ 			add("fm", HashBytes(memory_base + fm + G_FM_WORDS, G_FM_WORDS_END - G_FM_WORDS, 0x464D));
+-			vlines.push_back(fmt::format("fm entries={}{}", GU32(fm + 0x18), GNonZero(fm, G_FM_WORDS, G_FM_WORDS_END)));
++			vlines.post.push_back(fmt::format("fm entries={}{}", GU32(fm + 0x18), GNonZero(fm, G_FM_WORDS, G_FM_WORDS_END)));
+ 			uint32 ent[8];
+ 			const uint32 n = GEntries(ent);           // 0200: the one enumeration (the descriptor's words and E1's take use it too)
+ 			for (uint32 i = 0; i < n; i++)
+@@ -3062,7 +3091,7 @@ namespace Smash4Probe
+ 				if (!e)
+ 					continue;                          // (an empty slot: no "e<i>")
+ 				add(fmt::format("e{}", i), HashBytes(memory_base + e + G_FE_RECORD, G_FE_RECORD_END - G_FE_RECORD, 0x454E5452ull + i)); // "ENTR"
+-				vlines.push_back(fmt::format("e{} dmg={:.3f}{}", i, GBitsF(GU32(e + 0xB4)), GNonZero(e, G_FE_RECORD, 0x150, 0xB4)));
++				vlines.post.push_back(fmt::format("e{} dmg={:.3f}{}", i, GBitsF(GU32(e + 0xB4)), GNonZero(e, G_FE_RECORD, 0x150, 0xB4)));
+ 			}
+ 		}
+ 		const std::string totalStr = fmt::format("{:016x}", total);
+@@ -3070,7 +3099,7 @@ namespace Smash4Probe
+ 			s_csLog << fmt::format("G {} {} {}{}\n", s_sessionIndex, s_frame, totalStr, fields);
+ 		if (fieldsOut)
+ 			*fieldsOut = fields;
+-		vlines.insert(vlines.begin(), fmt::format("world speed={:.4f} battle_frames={} counter20={} timer={} grounds={} vertices={} handles={} pools={:08x},{:08x},{:08x}",
++		vlines.pre.insert(vlines.pre.begin(), fmt::format("world speed={:.4f} battle_frames={} counter20={} timer={} grounds={} vertices={} handles={} pools={:08x},{:08x},{:08x}",
+ 			GBitsF(GU32(G_BATTLE + 0x1C)), GU32(G_BATTLE + 0x14), GU32(G_BATTLE + 0x20), GU32(G_MATCH_CLOCK), grounds, vertices, handles,
+ 			(uint32)s_gGroundSub[0], (uint32)s_gGroundSub[1], (uint32)s_gGroundSub[2]));
+ 		s_gFrames++;
+@@ -3751,7 +3780,7 @@ namespace Smash4Probe
+ 			s_csLog.flush();
+ 		// the gameplay checksum (0004)
+ 		std::string gTotal;
+-		std::vector<std::string> vlines;
++		GVLines vlines;                               // 0276: formatted only when written
+ 		const bool gRef = s_gOn && s_csRefLoaded && !s_csRefG.empty(); // the reference has G lines: they decide (memory differs anyway)
+ 		if (s_gOn)
+ 		{
+@@ -3785,7 +3814,7 @@ namespace Smash4Probe
+ 				}
+ 			}
+ 			if (values || mismatch)
+-				for (auto& v : vlines)
++				for (auto& v : vlines.Lines())
+ 					s_csLog << fmt::format("V {} {} {}\n", s_sessionIndex, s_frame, v);
+ 			if (mismatch)
+ 			{
+@@ -4320,7 +4349,7 @@ namespace Smash4Probe
+ 		// from GekkoNet's live Advance (the pad reads are fed from truth)
+ 		uint32 netGen = 0, netCs = 0, netCs0 = 0;
+ 		bool netCsOk = false, netFed = false;
+-		std::vector<std::string> netV, netV0;
++		GVLines netV, netV0;                         // 0276: formatted only by a desync's report
+ 		// 0127 (two Cemus): the frame's input, both ports' records (GekkoNet's Advance), and whether one is a prediction (0220: 3 - 4 players,
+ 		// every port's: RbNetInBytes() of them)
+ 		uint8 netIn[128] = {};
+@@ -21859,11 +21888,12 @@ namespace Smash4Probe
+ 	static void Rb_CompareG()
+ 	{
+ 		RbFrame& r = RbRec(s_frame);
+-		std::vector<std::string> vlines;
++		GVLines gv;                                   // 0276: formatted only on a mismatch
+ 		std::string fields;
+-		const std::string g = GFrame(vlines, &fields, false);
++		const std::string g = GFrame(gv, &fields, false);
+ 		if (g == r.g)
+ 			return;
++		const std::vector<std::string> vlines = gv.Lines();
+ 		s_rbRbGMis++;
+ 		s_rbSt.gMismatch++;
+ 		std::string which;
+@@ -21922,7 +21952,7 @@ namespace Smash4Probe
+ 			return;
+ 		if (s_lastGFrame != (sint64)s_frame)
+ 		{
+-			std::vector<std::string> vlines;
++			GVLines vlines;
+ 			s_lastG = GFrame(vlines, &s_lastGFields, false);
+ 			s_lastGFrame = (sint64)s_frame;
+ 		}
+@@ -21966,15 +21996,23 @@ namespace Smash4Probe
+ 	static bool RbNetOn() { return s_rbMode == RB_NET && s_netCfg.kind != Smash4Net::Kind::Off; }
+ 
+ 	// the checksum GekkoNet compares: the state's G checksum (at the step return) folded to 32 bits
+-	static uint32 RbNetChecksum(std::vector<std::string>* vlines)
++	static uint32 RbNetChecksum(GVLines* vlines)
+ 	{
+ 		const sint64 t0 = NowNs();
+ 		uint32 cs;
+ 		if (s_netChecksumFn)
+-			cs = s_netChecksumFn(vlines);
++		{
++			std::vector<std::string> tv;
++			cs = s_netChecksumFn(vlines ? &tv : nullptr);
++			if (vlines)
++			{
++				vlines->clear();
++				vlines->pre = std::move(tv);
++			}
++		}
+ 		else
+ 		{
+-			std::vector<std::string> v;
++			GVLines v;                                // 0276: the values kept, formatted by a desync's report
+ 			const std::string g = GFrame(v, nullptr, false);
+ 			const uint64 h = std::strtoull(g.c_str(), nullptr, 16);
+ 			cs = (uint32)(h ^ (h >> 32));
+@@ -22174,7 +22212,7 @@ namespace Smash4Probe
+ 	static std::set<uint32> s_netConnected;           // pads Cemu has a controller on (live reads)
+ 	static uint64 s_netSeenFrame = ~0ull;
+ 	static uint32 s_netSeenKpad = 0;                  // KPAD channels read in the frame (a second read: no sample)
+-	static std::map<uint64, std::pair<uint32, std::vector<std::string>>> s_netHist; // save point -> checksum, V lines (a desync's report)
++	static std::map<uint64, std::pair<uint32, GVLines>> s_netHist; // save point -> checksum, V lines (a desync's report)
+ 	static std::string s_netHashes;                   // the hello's hashes (once per Cemu run)
+ 	static std::string s_netResult;                   // the result written to smash4_net_result.txt
+ 	static fs::path s_netReplayPath;                  // CEMU_SMASH4_NET_REPLAY (a replay's recording)
+@@ -23463,9 +23501,10 @@ namespace Smash4Probe
+ 	}
+ 	static std::string RbNetDescriptor()
+ 	{
+-		std::vector<std::string> v;
++		GVLines gv;
+ 		std::string fields;
+-		const std::string g = GFrame(v, &fields, false);
++		const std::string g = GFrame(gv, &fields, false);
++		const std::vector<std::string> v = gv.Lines();
+ 		std::string d = "g=" + g + "\n";
+ 		size_t at = 0;
+ 		while (at < fields.size())
+@@ -24064,7 +24103,7 @@ namespace Smash4Probe
+ 						remote, rep ? "recorded" : "the other side's");
+ 					auto it = s_netHist.find(sp);
+ 					if (it != s_netHist.end())
+-						for (auto& v : it->second.second)
++						for (auto& v : it->second.second.Lines())
+ 							s_csLog << fmt::format("V {} {} {}\n", s_sessionIndex, F, v);
+ 					else
+ 						s_csLog << "# (the frame's values aren't in the history)\n";
+@@ -24084,9 +24123,9 @@ namespace Smash4Probe
+ 					local, remote);
+ 				if (RbHave(sp))
+ 				{
+-					for (auto& v : RbRec(sp).netV)
++					for (auto& v : RbRec(sp).netV.Lines())
+ 						s_csLog << fmt::format("V {} {} {}\n", s_sessionIndex, F, v);
+-					for (auto& v : RbRec(sp).netV0)
++					for (auto& v : RbRec(sp).netV0.Lines())
+ 						s_csLog << fmt::format("VF {} {} {}\n", s_sessionIndex, F, v);
+ 				}
+ 				s_csLog.flush();
+@@ -24257,7 +24296,7 @@ namespace Smash4Probe
+ 		if (!RbNetOn() || s_netF0 < 0 || !s_net.Active() || !RbHave(k + 1))
+ 			return;
+ 		RbFrame& r = RbRec(k + 1);
+-		std::vector<std::string> v;
++		GVLines v;
+ 		const uint32 cs = RbNetChecksum(&v);
+ 		if (s_rbEvenP0 && s_rbRerun && k + 1 <= s_rbEvenP0 && k + 1 > s_rbFromFrame && r.netCsOk)
+ 		{
+@@ -38671,7 +38710,8 @@ namespace Smash4Probe
+ 				: s_tapeMode == 2 ? fmt::format("replayed {} reads{}", s_tapeRecordsReplayed, s_replayOn ? "" : " (stopped)") : std::string("off"),
+ 			s_stCsCount, s_stCsCount ? s_stCsNs / 1e6 / s_stCsCount : 0.0, s_stCsMaxNs / 1e6);
+ 		if (s_gOn && s_gFrames)
+-			Log("[det] gameplay checksum: {} G lines, {:.3f} ms avg (inside the checksum time); {} mismatches with the reference", s_gFrames, s_gNs / 1e6 / s_gFrames, s_gMismatches);
++			Log("[det] gameplay checksum: {} G lines, {:.3f} ms avg (inside the checksum time); {} mismatches with the reference; 0276: V lines formatted for {}",
++				s_gFrames, s_gNs / 1e6 / s_gFrames, s_gMismatches, s_gvFormatted);
+ 		if (s_stHolds || s_stHoldWaits || s_stHoldLate)
+ 			Log("[det] load hold: {} loads released on their fixed frame ({} waited for in real time, {} still late)", s_stHolds, s_stHoldWaits, s_stHoldLate);
+ 		s_stHolds = s_stHoldWaits = s_stHoldLate = 0;
+@@ -38679,7 +38719,7 @@ namespace Smash4Probe
+ 			Log("[det] re-make hold: {} fighters re-made on their fixed frame, {} of them late", s_stRemakes, s_stRemakeLate);
+ 		s_stRemakes = s_stRemakeLate = 0;
+ 		TfLogStats();                                 // 0165
+-		s_gFrames = 0;
++		s_gFrames = s_gvFormatted = 0;
+ 		s_gNs = 0;
+ 		std::fill(std::begin(s_stPass), std::end(s_stPass), 0);
+ 		std::fill(std::begin(s_stVReads), std::end(s_stVReads), 0);
+@@ -41283,7 +41323,7 @@ namespace Smash4Probe
+ 		s_gOn = !Setting("CEMU_SMASH4_GAMEPLAY") || SettingOn("CEMU_SMASH4_GAMEPLAY");
+ 		s_dumpGameplayOnly = s_gOn && SettingOn("CEMU_SMASH4_DUMP_GAMEPLAY");
+ 		s_gValuesEvery = 60;
+-		s_gMismatches = s_gFrames = 0;
++		s_gMismatches = s_gFrames = s_gvFormatted = 0;
+ 		s_gNs = 0;
+ 		s_tapeMode = TapeModeSetting();
+ 		uint32 v = 0;
